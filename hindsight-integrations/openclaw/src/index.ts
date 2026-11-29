@@ -33,11 +33,7 @@ import {
   oldToolNamesIn,
   RENAMED_TOOL_NAMES,
 } from "./tools.js";
-import {
-  compileSessionPatterns,
-  isOperationalSessionKey,
-  matchesSessionPattern,
-} from "./session-patterns.js";
+import { compileSessionPatterns, matchesSessionPattern } from "./session-patterns.js";
 import { parseSessionFile } from "./session-file.js";
 import { createHash, randomUUID } from "crypto";
 import { dirname, join } from "path";
@@ -1624,9 +1620,12 @@ export function resolveAndCacheIdentity(options: ResolveAndCacheIdentityOptions)
   return { effectiveCtx, resolvedCtx: identityCtx, skipReason };
 }
 
-/** Cron, heartbeat and subagent runs: OpenClaw's own work, not a conversation. */
+/**
+ * Cron and heartbeat runs: OpenClaw's own work, not a conversation. Subagent sessions are
+ * ordinary sessions (R36.3, review 36 r2) - skip them with ignoreSessionPatterns if wanted.
+ */
 export function isOperationalSessionKey(sessionKey: string): boolean {
-  return /^agent:[^:]+:(cron|heartbeat|subagent):/.test(sessionKey);
+  return /^agent:[^:]+:(cron|heartbeat):/.test(sessionKey);
 }
 
 export function getIdentitySkipReason(
@@ -2733,11 +2732,6 @@ export default function (api: MoltbotPluginAPI) {
           }
         })();
 
-        // OpenClaw (2026.11+) fails a service whose start() runs past ~5s, stops it
-        // and drops every later turn. A health check against a down API, or a
-        // booting local daemon, takes longer, so finish in the background: the
-        // hooks wait on initPromise and recover lazily on their own. (#6196)
-        void (async () => {
         // Wait for initialization to complete
         try {
           await lifecycle.initPromise;
@@ -2876,7 +2870,7 @@ export default function (api: MoltbotPluginAPI) {
             debug("[Hindsight] Reinitialization complete");
           }
         }
-        })();
+      }),
 
       stop: scoped(async () => {
         // e8cb F1/R1: only the registration that started the current lifecycle (or any
@@ -3773,10 +3767,6 @@ ${memoriesFormatted}
         // Get client configured for this context's bank (async to handle mission setup)
         const client = await clientGlobal.getClientForContext(resolvedCtxForRetain);
         if (!retainLifecycleIsCurrent()) return;
-        if (!client) {
-          log.warn("client not initialized, skipping retain");
-          return;
-        }
 
         // Use the cached capability, and only pay for a /version round trip while
         // it is still unknown. Probing on every retain would put an extra
@@ -3808,26 +3798,16 @@ ${memoriesFormatted}
         if (!client) {
           // No client means the API was unreachable at start or at lazy init: the
           // exact case the queue exists for, so don't drop the turn. (#6196)
-          if (retainQueue) {
-            retainQueue.enqueue(bankId, retainRequest, retainRequest.metadata);
+          if (lifecycle.queue) {
+            lifecycle.queue.enqueue(bankId, retainRequest, retainRequest.metadata);
             log.warn(
-              `API unreachable — retain queued (${retainQueue.size()} pending, bank: ${bankId}): client not initialized`
+              `API unreachable - retain queued (${lifecycle.queue.size()} pending, bank: ${bankId}): client not initialized`
             );
           } else {
             log.warn("client not initialized and no retain queue, skipping retain");
           }
           return;
         }
-
-        // Use the cached capability, and only pay for a /version round trip while
-        // it is still unknown. Probing on every retain would put an extra
-        // request in front of every turn, and the answer changes at most once
-        // per server restart — the queue flush re-probes on its own timer.
-        const retainOperationIdCapability =
-          asyncRetainOperationIdCapability === "unknown"
-            ? await refreshQueueOperationIdCapability(retainGeneration, retainSignal)
-            : asyncRetainOperationIdCapability;
-        if (!retainLifecycleIsCurrent()) return;
 
         // Retain to Hindsight
         debug(
