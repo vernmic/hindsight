@@ -165,7 +165,7 @@ Details worth knowing:
 - **Retain and recall both follow the map** — they resolve the bank through the same path.
 - **Bank defaults still apply.** A mapped bank is stamped with the configured missions, extraction mode, entity labels and so on when it is first used, exactly like a derived bank.
 - **Agent ids match exactly** — the lookup is case-sensitive and not fuzzy, so `Inbound` is not `inbound`. Keys are trimmed, values too.
-- **Mapped agents are exempt from the sender/surface skips.** A session whose sender cannot be resolved, or whose dispatch surface differs from the session's provider, is normally skipped rather than routed into a bank keyed by the wrong thing. A mapped agent's bank depends on neither, so those sessions are retained as intended. Operational sessions (`cron`, `heartbeat`, `subagent`, `temp:`) are still skipped for mapped agents, exactly as before.
+- **Mapped agents are exempt from the sender/surface skips.** A session whose sender cannot be resolved, or whose dispatch surface differs from the session's provider, is normally skipped rather than routed into a bank keyed by the wrong thing. A mapped agent's bank depends on neither, so those sessions are retained as intended. Operational sessions (`cron`, `heartbeat`, `temp:`) are still skipped for mapped agents, exactly as before.
 - **Entries with a blank or non-string bank are ignored** (and logged), rather than routing an agent to a bank named `""`.
 
 ### Per-user dynamic bank defaults
@@ -216,7 +216,7 @@ Glob syntax:
 | Retain | Skipped                 | Always skipped                                  |
 | Recall | Skipped                 | Skipped only when `skipStatelessSessions: true` |
 
-Cron, heartbeat and subagent sessions are skipped entirely by default, whatever these patterns say. Set `skipOperationalSessions: false` to let the patterns decide for them too.
+Cron and heartbeat sessions are skipped entirely by default, whatever these patterns say. Set `skipOperationalSessions: false` to let the patterns decide for them too. Subagent sessions recall and retain by default; add `agent:*:subagent:**` to `ignoreSessionPatterns` (or `statelessSessionPatterns` for read-only) to exclude them.
 
 **Example config** — give cron jobs full memory, and let heartbeats and subagents read but not write memories:
 
@@ -235,7 +235,7 @@ JavaScript regular expression sources, matched case-insensitively against the se
 `agent:main:...` and sanitized `agent_main_...` forms).
 
 - Default (no `retainScope`): skip keys with a `heartbeat`, `cron`, `keepalive`, `ping`, `poll`,
-  `dashboard` or `status` segment; retain everything else, including subagent sessions.
+  `dashboard` or `status` segment; retain everything else, including subagent sessions. This is the same default as the session filters above: subagents are retained unless excluded with `ignoreSessionPatterns`.
 - `skipSessionPatterns`: replaces the default skip list.
 - `allowSessionPatterns` (nonempty): takes precedence over the skip list; only matching keys queue.
   Invalid entries are ignored, and a list with no valid entry matches nothing (it never falls back
