@@ -73,9 +73,7 @@ def test_a_subclass_sees_auto_from_prefetch_and_tool_from_hindsight_recall(herme
             seen.append(origin)
             return super()._recall_request_kwargs(query, origin=origin)
 
-    instance = _started(
-        Recording, hermes_env, monkeypatch, {"recall_sync": True}, FakeClient(recall_texts=["fact"])
-    )
+    instance = _started(Recording, hermes_env, monkeypatch, {"recall_sync": True}, FakeClient(recall_texts=["fact"]))
     instance.prefetch("from prefetch")
     instance.handle_tool_call("hindsight_recall", {"query": "from the tool"})
     assert seen == ["auto", "tool"]
