@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 import agent.secret_scope as _secret_scope
 from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_thread
@@ -2114,16 +2114,12 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Prefetch: skipped (%s)", why)
         return why is not None
 
-    def _recall(self, query: str) -> list:
-        """Semantic recall across the write set (primary bank first, then
-        mirrors/additional banks), then any recall-only banks. A result whose text an
-        earlier bank already returned is dropped.
+    def _recall_request_kwargs(self, query: str, *, origin: Literal["auto", "tool"]) -> dict:
+        """The one override point for recall request arguments.
 
-        All banks are queried concurrently, each with the configured budget and
-        ``recall_max_tokens`` (an even share of it when ``recall_max_tokens_mode``
-        is ``split``). A primary-bank failure raises, exactly as the single-bank
-        recall does; a failing extra bank is skipped with a warning.
-        Single-bank configs query exactly ``_bank_id``.
+        A subclass replaces this instead of copying ``_recall``. ``origin`` is
+        ``"auto"`` when prefetch calls and ``"tool"`` when ``hindsight_recall``
+        calls. Either origin gets today's arguments.
         """
         bank_ids = [
             bank_id
@@ -2150,6 +2146,25 @@ class HindsightMemoryProvider(MemoryProvider):
             kwargs["types"] = self._recall_types
         if self._recall_min_scores:
             kwargs["min_scores"] = self._recall_min_scores
+        return kwargs
+
+    def _recall(self, query: str, *, origin: Literal["auto", "tool"] = "auto") -> list:
+        """Semantic recall across the write set (primary bank first, then
+        mirrors/additional banks), then any recall-only banks. A result whose text an
+        earlier bank already returned is dropped.
+
+        All banks are queried concurrently, each with the configured budget and
+        ``recall_max_tokens`` (an even share of it when ``recall_max_tokens_mode``
+        is ``split``). A primary-bank failure raises, exactly as the single-bank
+        recall does; a failing extra bank is skipped with a warning.
+        Single-bank configs query exactly ``_bank_id``.
+        """
+        bank_ids = [
+            bank_id
+            for i, bank_id in enumerate(self._build_recall_bank_ids())
+            if i == 0 or self._extra_bank_available("recall", bank_id)
+        ]
+        kwargs = self._recall_request_kwargs(query, origin=origin)
 
         async def _recall_all(client):
             extra_timeout = float(self._timeout or _DEFAULT_TIMEOUT) * _EXTRA_BANK_TIMEOUT_SHARE
@@ -2661,7 +2676,7 @@ class HindsightMemoryProvider(MemoryProvider):
     def _tool_recall(self, args: dict) -> str:
         query = args["query"]
         logger.debug("Tool hindsight_recall: bank=%s, query_len=%d, budget=%s", self._bank_id, len(query), self._budget)
-        results = self._recall(query)
+        results = self._recall(query, origin="tool")
         logger.debug("Tool hindsight_recall: %d results", len(results))
         tz = _hermes_now().tzinfo
         return (
