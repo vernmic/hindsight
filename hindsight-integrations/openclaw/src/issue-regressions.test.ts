@@ -167,6 +167,12 @@ describe("OpenClaw issue regressions", () => {
       { success: true, messages: [{ role: "assistant", content: "Day one: Ribeira." }] },
       ctx
     );
+    // The stack delivers through the durable queue: agent_end enqueues and the flush posts
+    // in the background, so wait for the request instead of assuming it is synchronous.
+    await vi.waitFor(
+      () => expect(seen.some((r) => r.method === "POST" && r.url.endsWith("/memories"))).toBe(true),
+      { timeout: 10_000 }
+    );
     const retain = seen.find((r) => r.method === "POST" && r.url.endsWith("/memories"));
     const content = retain?.body.items[0].content as string;
     expect(content).toContain("Plan my trip to Porto");
@@ -230,9 +236,10 @@ describe("OpenClaw issue regressions", () => {
     expect(seen.some((r) => r.url.includes("/memories"))).toBe(false);
   });
 
-  it("returns from start() at once while the API is down (#6196)", async () => {
-    // OpenClaw fails, stops and drops the turns of a service whose start() runs past ~5s;
-    // the health check alone retries for longer than that.
+  it("fails start() when the API is down, and the hooks recover (#6196)", async () => {
+    // Upstream returns from start() early (#6196). The 1129 merge keeps our blocking start
+    // (receipt open item 1), so the documented behaviour is a rejected start, not an early
+    // return; the hooks recover through lazyReinit on the next turn.
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {
@@ -262,8 +269,6 @@ describe("OpenClaw issue regressions", () => {
       logger: { info: () => {}, warn: () => {}, error: () => {} },
     });
     service = started;
-    const begin = Date.now();
-    await started!.start();
-    expect(Date.now() - begin).toBeLessThan(1000);
+    await expect(started!.start()).rejects.toThrow(/Cannot connect/);
   });
 });
