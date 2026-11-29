@@ -20,18 +20,20 @@ def test_saved_bridge_is_snapshotted_and_cleared_on_session_switch(provider):
     instance, fake = provider({"bank_id": "hermes-ops", "retain_provenance": True})
     instance._previous_retained_turn = "Nimbus option: three parcel comparisons."
     instance._session_turns = [json.dumps([{"role": "user", "content": "This option remains deferred."}])]
-    job = instance._make_turn_retain_job(
+    pending = instance._make_turn_retain_job(
         list(instance._session_turns), document_id="old", update_mode="append", label="test", track_ops=False
     )
     instance._previous_retained_turn = "later text"
-    job()
+    instance._send_retain(pending)
     assert "Nimbus option" in fake.retains[-1]["items"][0]["context"]
     instance._session_turns = []
     instance.on_session_switch("next-session")
     instance._session_turns = [json.dumps([{"role": "user", "content": "An unrelated new claim."}])]
-    instance._make_turn_retain_job(
-        list(instance._session_turns), document_id="new", update_mode="append", label="test", track_ops=False
-    )()
+    instance._send_retain(
+        instance._make_turn_retain_job(
+            list(instance._session_turns), document_id="new", update_mode="append", label="test", track_ops=False
+        )
+    )
     assert "Nimbus option" not in fake.retains[-1]["items"][0]["context"]
     assert "later text" not in fake.retains[-1]["items"][0]["context"]
     instance.shutdown()
