@@ -200,6 +200,7 @@ describe("backfill planning", () => {
     const sessions = [
       session("agent:main:cron:nightly"),
       session("agent:main:heartbeat:1"),
+      // R36.3: subagent sessions are ordinary sessions, so the plan keeps them.
       session("agent:main:subagent:abc"),
       session("agent:main:secret:1"),
       session("agent:main:telegram:direct:42"),
@@ -212,8 +213,11 @@ describe("backfill planning", () => {
       opts,
       sessions
     );
-    expect(plan.entries.map((e) => e.sessionId)).toEqual(["agent:main:telegram:direct:42"]);
-    expect(plan.skippedFiltered).toBe(4);
+    expect(plan.entries.map((e) => e.sessionId)).toEqual([
+      "agent:main:subagent:abc",
+      "agent:main:telegram:direct:42",
+    ]);
+    expect(plan.skippedFiltered).toBe(3);
 
     const optedIn = buildBackfillPlan({ ...base, skipOperationalSessions: false }, opts, sessions);
     expect(optedIn.entries).toHaveLength(5);

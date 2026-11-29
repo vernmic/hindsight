@@ -1,7 +1,8 @@
 import { homedir } from "os";
 import { dirname, join, resolve } from "path";
 import { readFileSync, existsSync, mkdirSync, writeFileSync, readdirSync } from "fs";
-import { deriveBankId, isOperationalSessionKey, prepareRetentionTranscript } from "./index.js";
+import { deriveBankId, prepareRetentionTranscript } from "./index.js";
+import { isOperationalSessionKey } from "./session-patterns.js";
 import { compileSessionPatterns, matchesSessionPattern } from "./session-patterns.js";
 import type { PluginConfig, PluginHookAgentContext } from "./types.js";
 import { parseSessionFile } from "./session-file.js";

@@ -33,7 +33,11 @@ import {
   oldToolNamesIn,
   RENAMED_TOOL_NAMES,
 } from "./tools.js";
-import { compileSessionPatterns, matchesSessionPattern } from "./session-patterns.js";
+import {
+  compileSessionPatterns,
+  isOperationalSessionKey,
+  matchesSessionPattern,
+} from "./session-patterns.js";
 import { parseSessionFile } from "./session-file.js";
 import { createHash, randomUUID } from "crypto";
 import { dirname, join } from "path";
@@ -1618,14 +1622,6 @@ export function resolveAndCacheIdentity(options: ResolveAndCacheIdentityOptions)
   }
 
   return { effectiveCtx, resolvedCtx: identityCtx, skipReason };
-}
-
-/**
- * Cron and heartbeat runs: OpenClaw's own work, not a conversation. Subagent sessions are
- * ordinary sessions (R36.3, review 36 r2) - skip them with ignoreSessionPatterns if wanted.
- */
-export function isOperationalSessionKey(sessionKey: string): boolean {
-  return /^agent:[^:]+:(cron|heartbeat):/.test(sessionKey);
 }
 
 export function getIdentitySkipReason(

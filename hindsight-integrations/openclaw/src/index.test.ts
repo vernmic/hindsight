@@ -1448,7 +1448,7 @@ describe("session identity helpers", () => {
     expect(result.reason).toBeUndefined();
   });
 
-  it("still skips cron/heartbeat/subagent providers when agent banking is enabled", () => {
+  it("still skips cron/heartbeat providers when agent banking is enabled", () => {
     const result = getIdentitySkipReason(
       { sessionKey: "agent:main:cron:nightly:cleanup" },
       { dynamicBankGranularity: ["agent"] }
@@ -1677,8 +1677,8 @@ describe("resolveAndCacheIdentity dispatch-surface gate (#1541)", () => {
   });
 
   it("still skips operational sessions for a mapped agent", () => {
-    // The map widens allowCliSessions; cron/heartbeat/subagent and temp:
-    // sessions return before that is consulted and must stay skipped.
+    // The map widens allowCliSessions; cron/heartbeat and temp: sessions return
+    // before that is consulted and must stay skipped (subagent sessions are ordinary, R36.3).
     for (const sessionKey of ["agent:inbound:cron:job-1", "temp:inbound:scratch"]) {
       const { skipReason } = resolveAndCacheIdentity({
         sessionKey,
