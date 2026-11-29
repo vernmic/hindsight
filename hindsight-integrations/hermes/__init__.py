@@ -1145,6 +1145,11 @@ class HindsightMemoryProvider(MemoryProvider):
                 "choices": ["per_bank", "split"],
             },
             {
+                "key": "recall_max_results",
+                "description": "Total recall result count cap; zero is uncapped",
+                "default": 0,
+            },
+            {
                 "key": "recall_max_input_chars",
                 "description": "Maximum input query length for auto-recall",
                 "default": 800,
@@ -1942,6 +1947,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._recall_sync = bool(cfg.get("recall_sync", False))
         self._recall_max_tokens = _parse_int_setting(cfg.get("recall_max_tokens"), 4096)
         self._recall_split_tokens = cfg.get("recall_max_tokens_mode") == "split"
+        self._recall_max_results = max(0, _parse_int_setting(cfg.get("recall_max_results"), 0))
         self._recall_max_input_chars = _parse_int_setting(cfg.get("recall_max_input_chars"), 800)
         self._recall_query_strip_patterns = _compile_line_patterns(cfg.get("recall_query_strip_patterns"))
         self._session_context_refs = _parse_session_context(cfg.get("session_context"))
@@ -2190,7 +2196,8 @@ class HindsightMemoryProvider(MemoryProvider):
             kept = [r for r in bank_results if getattr(r, "text", None) not in seen]
             results.extend(kept)
             seen.update(text for r in kept if (text := getattr(r, "text", None)))
-        return results
+        cap = self._recall_max_results
+        return results[:cap] if cap else results
 
     def _reflect(self, query: str) -> str | None:
         kwargs: Dict[str, Any] = {"bank_id": self._bank_id, "query": query, "budget": self._reflect_budget}
