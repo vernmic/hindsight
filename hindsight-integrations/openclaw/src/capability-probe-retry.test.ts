@@ -22,7 +22,7 @@ import plugin, {
   isAppendModeSupported,
 } from "./index.js";
 import { RetainQueue } from "./retain-queue.js";
-import type { MoltbotPluginAPI, ServiceConfig } from "./types.js";
+import type { MoltbotPluginAPI, PluginHookAgentContext, ServiceConfig } from "./types.js";
 
 const API_URL = "https://hindsight.test";
 const VERSION_BODY = {
@@ -132,11 +132,34 @@ describe("capability probe retry", () => {
 interface Harness {
   api: MoltbotPluginAPI;
   service: () => ServiceConfig;
+  agentEnd: () => (event: unknown, ctx?: PluginHookAgentContext) => Promise<void>;
   warnLines: string[];
+}
+
+function conversation(text: string, session: string) {
+  return {
+    event: {
+      success: true,
+      messages: [
+        { role: "user", content: text },
+        { role: "assistant", content: "Noted." },
+      ],
+    },
+    ctx: {
+      agentId: "main",
+      sessionKey: `agent:main:discord:direct:${session}`,
+      messageProvider: "discord",
+      channelId: `direct:${session}`,
+      senderId: "user:integration",
+    } as PluginHookAgentContext,
+  };
 }
 
 function makeApi(extraConfig: Record<string, unknown> = {}): Harness {
   let service: ServiceConfig | undefined;
+  let agentEndHandler:
+    | ((event: unknown, ctx?: PluginHookAgentContext) => void | Promise<void>)
+    | undefined;
   const warnLines: string[] = [];
   const api = {
     config: {
@@ -160,7 +183,9 @@ function makeApi(extraConfig: Record<string, unknown> = {}): Harness {
     registerService(config: ServiceConfig) {
       service = config;
     },
-    on: () => undefined,
+    on(event: string, handler: typeof agentEndHandler) {
+      if (event === "agent_end") agentEndHandler = handler;
+    },
     logger: {
       info: () => undefined,
       warn: (msg: string) => warnLines.push(String(msg)),
@@ -173,6 +198,12 @@ function makeApi(extraConfig: Record<string, unknown> = {}): Harness {
     service: () => {
       if (!service) throw new Error("service was never registered");
       return service;
+    },
+    agentEnd: () => {
+      if (!agentEndHandler) throw new Error("agent_end was never registered");
+      return async (event, ctx) => {
+        await agentEndHandler?.(event, ctx);
+      };
     },
     warnLines,
   };
@@ -241,6 +272,54 @@ describe("capability probe during service.start", () => {
       const afterRecovery = versionRequests;
       await new Promise((resolve) => setTimeout(resolve, 600));
       expect(versionRequests).toBe(afterRecovery);
+    } finally {
+      await harness.service().stop();
+    }
+  }, 20_000);
+
+  it("re-probes append once after a direct retain, with nothing ever queued", async () => {
+    let versionRequests = 0;
+    let serving = false;
+    const retainBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (request.url.endsWith("/health")) return jsonResponse(200, { status: "ok" });
+      if (request.url.endsWith("/version")) {
+        versionRequests += 1;
+        return serving ? jsonResponse(200, VERSION_BODY) : errorResponse(503);
+      }
+      if (request.method === "POST" && request.url.includes("/memories")) {
+        retainBodies.push(JSON.parse(await request.clone().text()) as Record<string, unknown>);
+        return jsonResponse(200, { success: true, items_count: 1, async: true });
+      }
+      throw new Error(`unexpected request: ${request.method} ${request.url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const harness = makeApi();
+
+    await harness.service().start();
+    await (globalThis as any).__hindsightClient.waitForReady();
+    try {
+      expect(isAppendModeSupported()).toBe(false);
+      // start() also runs a background health recheck after init (see start()),
+      // which probes /version three more times. Let it finish while the API is
+      // still down, so only an explicit recovery can flip append afterwards.
+      await vi.waitFor(() => expect(versionRequests).toBeGreaterThanOrEqual(6), {
+        timeout: 5_000,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const probeRequestsWhileDown = versionRequests;
+      expect(probeRequestsWhileDown).toBeGreaterThanOrEqual(3);
+
+      // /health passed and only /version blipped, so the turn retains directly and
+      // the queue stays empty - the flush's earlier hook would never run here.
+      serving = true;
+      const { event, ctx } = conversation("Remember this on a direct retain.", "direct");
+      await harness.agentEnd()(event, ctx);
+
+      expect(retainBodies).toHaveLength(1);
+      await vi.waitFor(() => expect(isAppendModeSupported()).toBe(true));
+      expect(versionRequests).toBeGreaterThan(probeRequestsWhileDown);
     } finally {
       await harness.service().stop();
     }

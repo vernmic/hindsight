@@ -2444,6 +2444,9 @@ export default function (api: MoltbotPluginAPI) {
         const serviceController = new AbortController();
         serviceAbortController = serviceController;
         const startGeneration = ++serviceGeneration;
+        // A fresh service owns its own one-shot recovery: a restart in this process
+        // deserves another chance at append even if the previous one used its probe.
+        appendCapabilityRecoveryAttempted = false;
         log.info("service.start invoked");
         debug("[Hindsight] Service start called - beginning heavy initialization...");
 
@@ -3514,6 +3517,11 @@ ${memoriesFormatted}
           debug(
             `[Hindsight] Retained ${messageCount} messages to bank ${bankId} for session ${retainRequest.documentId}`
           );
+
+          // A direct retain proves the endpoint reachable even when nothing was ever
+          // queued (an empty queue never reaches the flush below), which is exactly
+          // the connect-time blip this recovery exists for.
+          reprobeAppendCapabilityOnce(retainGeneration, retainSignal);
 
           // After a successful retain, try flushing any queued items
           if (retainQueue) {
