@@ -56,6 +56,8 @@ export interface LifecycleAuthority {
   /** Probed from the active endpoint (#3686); a hook copy must not retain with its own unprobed default. */
   supportsUpdateModeAppend: boolean;
   appendCapabilityProbed: boolean;
+  /** One guarded re-probe after the first successful retain while append is unsupported. */
+  appendProbeRecoveryAttempted: boolean;
   asyncRetainOperationIdCapability: "supported" | "unsupported" | "unknown";
   /** Banks whose defaults were applied, per client (R23.1): a new client starts empty by construction. */
   banksWithDefaultsApplied: WeakMap<HindsightClient, Set<string>>;
@@ -93,6 +95,7 @@ export function newLifecycleAuthority(): LifecycleAuthority {
     usingExternalApi: false,
     supportsUpdateModeAppend: false,
     appendCapabilityProbed: false,
+  appendProbeRecoveryAttempted: false,
     asyncRetainOperationIdCapability: "unknown",
     banksWithDefaultsApplied: new WeakMap(),
     stateRoot: null,

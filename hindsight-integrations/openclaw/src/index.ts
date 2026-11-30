@@ -551,6 +551,7 @@ export async function flushRetainQueue(
     });
     if (completed && isCurrent()) {
       log.info(`queue flush: ${completed} retains completed; ${activeQueue.size()} still pending`);
+      reprobeAppendCapabilityOnce(isCurrent, signal);
     }
   } catch (error) {
     if (isCurrent())
@@ -2061,40 +2062,81 @@ export function createAsyncRetainOperationId(): string {
   return randomUUID();
 }
 
+/** Result of the capability probe; `failure` feeds the fallback warning. */
+export type HindsightCapabilityProbe = {
+  capabilities: HindsightApiCapabilities | null;
+  /** Last failure (HTTP status or thrown message), undefined on success. */
+  failure?: string;
+};
+
+const CAPABILITY_PROBE_ATTEMPTS = 3;
+/** Waits before attempts 2 and 3; a startup race clears within a few hundred ms. */
+const CAPABILITY_PROBE_BACKOFF_MS = [250, 500] as const;
+
+/** Backoff that cannot deadlock a faked test clock: retry immediately when time is mocked. */
+function capabilityProbeBackoff(ms: number): Promise<void> {
+  const timer = setTimeout as unknown as { clock?: unknown };
+  if (timer.clock !== undefined) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
- * Probe `<apiUrl>/version` once at service.start to learn the running
- * Hindsight API capabilities. Returns `null` (treated as "no append support")
- * if the endpoint is unreachable or returns malformed payload — conservative
- * fallback path is the right call when we can't be sure.
+ * Probe `<apiUrl>/version` at service.start to learn the running Hindsight API
+ * capabilities. A 5xx, a timeout or a network error is retried (3 attempts,
+ * 250/500 ms); a 4xx or a malformed 2xx answer is not - the server has spoken.
+ * Any final failure still returns `capabilities: null` (treated as "no append
+ * support"): the conservative fallback is the right call when we can't be sure.
  */
-async function fetchHindsightApiCapabilities(
+export async function fetchHindsightApiCapabilities(
   apiUrl: string,
   apiToken?: string | null,
-  serviceSignal?: globalThis.AbortSignal
-): Promise<HindsightApiCapabilities | null> {
+  serviceSignal?: globalThis.AbortSignal,
+  /** 1 (default) probes once; the service-start probe passes CAPABILITY_PROBE_ATTEMPTS. */
+  attempts = 1
+): Promise<HindsightCapabilityProbe> {
   const versionUrl = `${apiUrl.replace(/\/$/, "")}/version`;
-  try {
-    const headers: Record<string, string> = { "User-Agent": USER_AGENT };
-    if (apiToken) headers["Authorization"] = `Bearer ${apiToken}`;
-    const timeoutSignal = AbortSignal.timeout(5000);
-    const response = await fetch(versionUrl, {
-      signal: serviceSignal ? AbortSignal.any([serviceSignal, timeoutSignal]) : timeoutSignal,
-      headers,
-    });
-    if (!response.ok) {
-      debug(`[Hindsight] /version returned HTTP ${response.status}; assuming legacy`);
-      return null;
+  let failure: string | undefined;
+  const maxAttempts = Math.max(1, Math.min(attempts, CAPABILITY_PROBE_ATTEMPTS));
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (attempt > 0) {
+      await capabilityProbeBackoff(CAPABILITY_PROBE_BACKOFF_MS[attempt - 1]);
     }
-    const data = await response.json();
-    const capabilities = parseHindsightApiCapabilities(data);
-    if (!capabilities) {
-      debug(`[Hindsight] /version payload missing api_version; assuming legacy`);
+    // An aborted start must stop instantly, never wait out the backoff.
+    if (serviceSignal?.aborted) {
+      return { capabilities: null, failure: failure ?? "aborted" };
     }
-    return capabilities;
-  } catch (error) {
-    debug(`[Hindsight] /version probe failed: ${String(error)}; assuming legacy`);
-    return null;
+    try {
+      const headers: Record<string, string> = { "User-Agent": USER_AGENT };
+      if (apiToken) headers["Authorization"] = `Bearer ${apiToken}`;
+      const timeoutSignal = AbortSignal.timeout(5000);
+      const response = await fetch(versionUrl, {
+        signal: serviceSignal ? AbortSignal.any([serviceSignal, timeoutSignal]) : timeoutSignal,
+        headers,
+      });
+      if (!response.ok) {
+        failure = `HTTP ${response.status}`;
+        debug(`[Hindsight] /version returned HTTP ${response.status}; assuming legacy`);
+        if (response.status < 500) {
+          return { capabilities: null, failure };
+        }
+        continue;
+      }
+      const data = await response.json();
+      const capabilities = parseHindsightApiCapabilities(data);
+      if (!capabilities) {
+        debug("[Hindsight] /version payload missing api_version; assuming legacy");
+        return { capabilities: null, failure: "missing api_version" };
+      }
+      return { capabilities };
+    } catch (error) {
+      if (serviceSignal?.aborted) {
+        return { capabilities: null, failure: "aborted" };
+      }
+      failure = error instanceof Error ? error.message : String(error);
+      debug(`[Hindsight] /version probe failed: ${failure}; assuming legacy`);
+    }
   }
+  return { capabilities: null, failure };
 }
 
 export async function refreshAsyncRetainOperationIdCapability(
@@ -2105,7 +2147,7 @@ export async function refreshAsyncRetainOperationIdCapability(
 ): Promise<AsyncRetainOperationIdCapability> {
   const lifecycle = currentLifecycle();
   const clientAtProbe = lifecycle.client;
-  const capabilities = await fetchHindsightApiCapabilities(apiUrl, apiToken, signal);
+  const { capabilities } = await fetchHindsightApiCapabilities(apiUrl, apiToken, signal);
   const capability = asyncRetainOperationIdCapabilityFromCapabilities(capabilities);
   if (expectedGeneration !== lifecycle.generation || signal?.aborted) return "unknown";
   // R17.1: publish only for the client this answer describes - the same live client, at this endpoint.
@@ -2155,17 +2197,19 @@ async function refreshQueueOperationIdCapability(
  * which is why local-daemon mode never probed at all and silently retained
  * with per-turn document ids. (#3686)
  */
-async function detectAppendCapability(
+export async function detectAppendCapability(
   apiUrl: string,
   apiToken: string | null | undefined,
   isCurrent: () => boolean,
-  signal: globalThis.AbortSignal
+  signal: globalThis.AbortSignal,
+  attempts = 1
 ): Promise<void> {
   // R20.1: the caller's captured lifetime - a superseded attempt neither probes nor publishes.
   const lifecycle = currentLifecycle();
   if (!isCurrent()) return;
-  const capabilities = await fetchHindsightApiCapabilities(apiUrl, apiToken, signal);
+  const probe = await fetchHindsightApiCapabilities(apiUrl, apiToken, signal, attempts);
   if (!isCurrent()) return;
+  const capabilities = probe.capabilities;
   const supported = supportsAppendFromCapabilities(capabilities);
   lifecycle.asyncRetainOperationIdCapability =
     asyncRetainOperationIdCapabilityFromCapabilities(capabilities);
@@ -2189,12 +2233,32 @@ async function detectAppendCapability(
     meetsMinimumVersion(capabilities.version, MIN_VERSION_FOR_UPDATE_MODE_APPEND) &&
     !capabilities.storeDocumentText
       ? `reports version "${capabilities.version}" but has features.store_document_text disabled`
-      : `reports version "${version ?? "unknown"}", which is older than ${MIN_VERSION_FOR_UPDATE_MODE_APPEND}`;
+      : `reports version "${version ?? "unknown"}"${
+          probe.failure ? ` (probe failed: ${probe.failure})` : ""
+        }, which is older than ${MIN_VERSION_FOR_UPDATE_MODE_APPEND}`;
   log.warn(
     `[Hindsight] ⚠️  API at ${apiUrl} ${reason}. ` +
       `Falling back to per-turn document ids — each retain becomes its own document instead of accumulating into one per-session document. ` +
       `Enable document text storage on Hindsight ${MIN_VERSION_FOR_UPDATE_MODE_APPEND} or newer to use session-scoped retention with update_mode=append.`
   );
+}
+
+/**
+ * One guarded recovery probe after the first successful retain while append is unsupported: a
+ * slow-starting API (or a tunnel that was not ready at service.start) recovers append without a
+ * restart. Never runs twice in one lifecycle, and never overrides a later authoritative answer.
+ */
+function reprobeAppendCapabilityOnce(isCurrent: () => boolean, signal?: globalThis.AbortSignal): void {
+  const lifecycle = currentLifecycle();
+  if (lifecycle.supportsUpdateModeAppend || lifecycle.appendProbeRecoveryAttempted) return;
+  const { apiUrl, apiToken } = getActiveApiEndpoint();
+  if (!apiUrl) return;
+  lifecycle.appendProbeRecoveryAttempted = true;
+  const attemptSignal =
+    signal ?? lifecycle.serviceController?.signal ?? lifecycle.preServiceController.signal;
+  const stillCurrent = () => isCurrent() && !attemptSignal.aborted;
+  // Fire-and-forget: a probe must never delay or fail the retain that just succeeded.
+  void detectAppendCapability(apiUrl, apiToken, stillCurrent, attemptSignal).catch(() => {});
 }
 
 async function checkExternalApiHealth(apiUrl: string, apiToken?: string | null): Promise<void> {
@@ -2632,7 +2696,8 @@ export default function (api: MoltbotPluginAPI) {
                 externalApi.apiUrl,
                 externalApi.apiToken,
                 startIsCurrent,
-                serviceController.signal
+                serviceController.signal,
+                CAPABILITY_PROBE_ATTEMPTS
               );
               if (!startIsCurrent()) return;
 
@@ -2691,7 +2756,8 @@ export default function (api: MoltbotPluginAPI) {
                 lifecycle.hindsightServer.getBaseUrl(),
                 null,
                 startIsCurrent,
-                serviceController.signal
+                serviceController.signal,
+                CAPABILITY_PROBE_ATTEMPTS
               );
               if (!startIsCurrent()) return;
 
