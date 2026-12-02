@@ -68,15 +68,22 @@ def attempt_fail(path, *, run_id, request_id, stage, queue_key, unit_id, unit_ve
 
 
 class Budget:
-    """Cumulative spend reservation. Persists spent/budget in the queue meta table
-    so the counter survives process restarts. Refusal is an outcome, never silent."""
+    """Optional cumulative reservation limit, not a measured API-spend ledger.
+
+    The operator can persist drain_budget_mode=unlimited in queue metadata.
+    That disables reservations without erasing the historical counter. Existing
+    queues without an explicit mode retain their capped behavior.
+    """
 
     RESERVATION_PER_UNIT = 0.002  # used when a call reports no usage
 
     def __init__(self, queue, budget_usd):
         self.queue = queue
-        self.budget_usd = float(budget_usd)
-        queue.meta_set("drain_budget_usd", str(self.budget_usd))
+        mode = queue.meta_get("drain_budget_mode") or "capped"
+        if mode not in ("capped", "unlimited"):
+            raise ValueError("Unknown drain_budget_mode: " + mode)
+        self.budget_usd = None if mode == "unlimited" else float(budget_usd)
+        queue.meta_set("drain_budget_usd", "unlimited" if self.budget_usd is None else str(self.budget_usd))
 
     def spent(self):
         v = self.queue.meta_get("drain_spent_usd")
@@ -84,6 +91,8 @@ class Budget:
 
     def reserve(self, n_units, reported_cost=None):
         """Reserve before a call. Returns (ok, amount)."""
+        if self.budget_usd is None:
+            return True, 0.0
         amount = reported_cost if reported_cost is not None else n_units * self.RESERVATION_PER_UNIT
         if self.spent() + amount > self.budget_usd:
             return False, amount
@@ -92,6 +101,8 @@ class Budget:
 
     def settle(self, reserved_amount, actual_cost):
         """After the call: correct the reservation toward actual usage."""
+        if self.budget_usd is None:
+            return
         delta = (actual_cost if actual_cost is not None else 0.0) - reserved_amount
         self.queue.meta_set("drain_spent_usd", str(max(0.0, self.spent() + delta)))
 

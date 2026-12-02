@@ -25,6 +25,14 @@ is unchanged.
 
 ## Settings
 
+The queue's optional reservation limit is controlled by its SQLite metadata:
+`drain_budget_mode=unlimited` removes the limit and stops incrementing the
+historical `drain_spent_usd` reservation counter. It does not enable the tagger,
+start a drain, or change decision-engine routing. Missing mode or `capped`
+preserves the configured limit. Keep the old counter for audit; it is not actual
+API spending. Jev uses the structured decisions endpoint; the separate oversized
+record fallback uses chat completions and needs separate usage accounting.
+
 Every deployment value is resolved at runtime by `scripts/hermes_ops_config.py`:
 explicit CLI flag, then environment, then a generic value derived from the
 resolved Hermes home, then refusal. There is no built-in bank, container, chat

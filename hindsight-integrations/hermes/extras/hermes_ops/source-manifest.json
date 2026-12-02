@@ -3,7 +3,7 @@
   "source_checkpoint": "Q8 operator artifacts on the approved Jev dependency 0aacb00a598d0ca4a258031160aebe2808df887f",
   "source_files_sha256": {
     ".pytest_cache/README.md": "73fd6fccdd802c419a6b2d983d6c3173b7da97558ac4b589edec2dfe443db9ad",
-    "README.md": "d99f59d9bb680d03ffeca022e5ecbd676227f042014ca8094b3be1f690cfd703",
+    "README.md": "44bb59ab2a26101de38e1366c4040e738e32d2894963c284207fccaa1459cf42",
     "extraction-policy.json": "88acd4ec4aa494f7646e0a20f8a1b8e3f8e2fab86e8348d853d4bd51d43a9319",
     "jev_gate/README.md": "156d8edd04f895c3f5e4ada7c1849ae557fb00b1525be055ff5a35f9207d721f",
     "jev_gate/__init__.py": "ed2e1c1611159666b4e7b210f0f7a6226810efff5b9bc2660fb19390c3290773",
@@ -50,7 +50,7 @@
     "scripts/tag02_gate_apply.py": "0a19339f212701e375573525f3032df2413a5702dc72db4dc2615c24bf901953",
     "scripts/tag02_gate_dryrun.py": "287ceed2247bdaf65a7fc73af79d19b951927f77f592c9889027fd17455ad99f",
     "scripts/tagger_fallback.py": "267cd124ef84e62e41e08d3ee27cfd98b504bc08de0838d4c8ddf8358844a922",
-    "scripts/tagger_ledger.py": "014fb88f9739f76a1d8a9d785e0083a454c48564f0d524597a9bb60a97ccc0eb",
+    "scripts/tagger_ledger.py": "e18de5546a3fbb5a7607ae494f69eccdcaa5c5ec40c3dbc6ab51a1d18a7afd56",
     "scripts/tagger_lock.py": "2549531e4049176f06b2c3516a697edaf372856a99021fa156b3759b7bdf959e",
     "scripts/verify_post_extraction_tag_queue.py": "d272ada57c78e3f78fec935e347c2f4e230029e8f4390474ceaab65e8760f52e",
     "source-manifest.json": "7bfe285342fc144273b9db2739081f1d6a4bba401fed6469980f3e237bf6dac2",
@@ -74,7 +74,8 @@
     "tests/test_shell_operators.py": "37557ead015d8b466c2c80977714a35225dd91277b050c1958110e39922b5c11",
     "tests/test_tag02_gate_apply.py": "963a179335a781a81a4b1e65866e7cd5a7bee1aabe7f02ba2c2641c6a3e39de3",
     "tests/test_tag_queue.py": "ec4fb2b06ef790aa3cb12e43b2924c3c35d8623471f1379f383eba16a1f88916",
-    "tests/test_tag_queue_offline.py": "d9a1a094274eb8bd9bc2579983fa97ae26d080976597a4b34e76642d27044e7f"
+    "tests/test_tag_queue_offline.py": "d9a1a094274eb8bd9bc2579983fa97ae26d080976597a4b34e76642d27044e7f",
+    "tests/test_tagger_budget.py": "27c4a42cc087990766f75c0a01b7aa0bb6f87eb2e5aa29b71e6053217fd11fdc"
   },
   "carried_runtime_sha256": {
     ".pytest_cache/README.md": "73fd6fccdd802c419a6b2d983d6c3173b7da97558ac4b589edec2dfe443db9ad",
