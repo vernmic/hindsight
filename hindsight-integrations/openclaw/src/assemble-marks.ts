@@ -611,7 +611,7 @@ export type ApplyContext = {
   turnCounter?: number; // kept for callers; the prune cycle has no turn clock
   policy?: Partial<PrunePolicy>; // `astinusMarks.*`; DEFAULT_PRUNE_POLICY otherwise
   /** The session's current prune epoch (ledger meta.prune_epoch); 0 when it was never pruned. */
-  pruneEpoch?: number;
+  pruneEpoch: number;
   /** Provider/host-estimate ratio for this session (count anchor); pressure uses tokensBefore x scale. */
   pressureScale?: number;
   /** Where the identity-index cache lives (host state); omitted = build in memory every process. */

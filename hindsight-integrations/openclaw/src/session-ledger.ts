@@ -94,6 +94,11 @@ const PRUNES_DDL = `CREATE TABLE IF NOT EXISTS prunes (
  * (2026-11-02) and the prune epoch on meta and on each mark (2026-11-03).
  */
 function ensurePruneColumns(db: DatabaseSync): void {
+  try {
+    db.exec(PRUNES_DDL);
+  } catch {
+    // locked or read-only ledger: the next prune reports the failure
+  }
   for (const sql of [
     // Anchor columns (2026-11-02): a mark resolves by the host event id at its two boundaries,
     // because seq coordinates move on a trim or a header repair. Added in place so an existing
@@ -240,6 +245,20 @@ function adoptLegacyLedger(from: string, to: string, sessionKey: string): boolea
   renameSync(from, to);
   for (const ext of ["-wal", "-shm"]) if (existsSync(from + ext)) renameSync(from + ext, to + ext);
   return true;
+}
+
+/** Open a served session's ledger when its file already exists; never creates one. */
+export function openExistingSessionLedger(
+  stateRoot: string,
+  sessionKey: string,
+  hostDbPath: string,
+  warn: (msg: string) => void
+): boolean {
+  if (!ledgerRoot) ledgerRoot = stateRoot;
+  if (!ledgerRoot || !ledgerEligible(sessionKey)) return false;
+  if (!cache.has(sessionKey) && !existsSync(ledgerPath(sessionKey))) return false;
+  const agentId = sessionKey.startsWith("agent:") ? sessionKey.split(":")[1] : "";
+  return openSessionLedger(sessionKey, agentId, hostDbPath, warn).ok;
 }
 
 /** Open (or create) a session's ledger. Cached; never throws. */
@@ -1085,6 +1104,8 @@ export function readPruneEpochCached(sessionKey: string): number {
  *  and the oldest-turns fallback (if any) inserted as an applied mark of that epoch. All or
  *  nothing: a failed commit leaves the old epoch, and the next view recomputes the same prune.
  *  Returns false on failure; never throws. */
+/** Why the last commitPrune failed; the engine puts it in its warning. */
+export let lastPruneCommitError: string | null = null;
 
 export function commitPrune(
   sessionKey: string,
@@ -1096,8 +1117,12 @@ export function commitPrune(
   tokensAfter: number,
   dropped = 0
 ): boolean {
+  lastPruneCommitError = null;
   const db = cache.get(sessionKey);
-  if (!db) return false;
+  if (!db) {
+    lastPruneCommitError = "ledger not open";
+    return false;
+  }
   const now = Date.now();
   try {
     db.exec("BEGIN IMMEDIATE");
@@ -1135,11 +1160,13 @@ export function commitPrune(
       ).run(epoch, now, tokensBefore, tokensAfter, admittedIds.length, dropped, fallbackId);
       db.exec("COMMIT");
       return true;
-    } catch {
+    } catch (e) {
+      lastPruneCommitError = (e as Error)?.message ?? String(e);
       db.exec("ROLLBACK");
       return false;
     }
-  } catch {
+  } catch (e) {
+    lastPruneCommitError ??= (e as Error)?.message ?? String(e);
     return false;
   }
 }

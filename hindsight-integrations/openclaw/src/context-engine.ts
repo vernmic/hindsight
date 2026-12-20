@@ -28,7 +28,14 @@ import { providerUsageAfter, type LedgerMark, type PrunePolicy } from "./assembl
 import { buildEngineViewCapture } from "./prompt-capture-engine.js";
 import { rotateTurns } from "./prompt-capture.js";
 import { FsTurnStore } from "./prompt-capture-fs.js";
-import { anchoredFigure, calibrate, pressureScale, type AnchorState } from "./count-anchor.js";
+import {
+  anchoredFigure,
+  calibrate,
+  MAX_RATIO,
+  MIN_RATIO,
+  pressureScale,
+  type AnchorState,
+} from "./count-anchor.js";
 import { shouldQueueRetain, type RetainScopeConfig } from "./retain-scope.js";
 import { isOperationalSessionKey } from "./session-patterns.js";
 import { countPromptTokens, type PromptMessage } from "./token-count.js";
@@ -161,6 +168,17 @@ export type MarksReadSide = {
     warn: (msg: string) => void
   ): { ok: boolean; marks: unknown[]; reason?: string };
   readMaxTurnId(sessionKey: string): number | null;
+  /** The ledger's current prune epoch; the next prune is saved under this plus one. */
+  readPruneEpoch(sessionKey: string): number;
+  /** Why the last commitPrune failed, for the warning. */
+  pruneCommitError(): string | null;
+  /** Open the session's ledger when its file exists; never creates one. */
+  openExistingLedger(
+    stateRoot: string,
+    sessionKey: string,
+    hostDbPath: string,
+    warn: (msg: string) => void
+  ): boolean;
   markMarksApplied(
     sessionKey: string,
     markIds: Array<number | unknown>,
@@ -242,6 +260,9 @@ async function loadMarksReadSide(): Promise<MarksReadSide> {
   return {
     readMarksCached: ledger.readMarksCached,
     readMaxTurnId: ledger.readMaxTurnId,
+    readPruneEpoch: ledger.readPruneEpochCached,
+    pruneCommitError: () => ledger.lastPruneCommitError,
+    openExistingLedger: ledger.openExistingSessionLedger,
     markMarksApplied: ledger.markMarksApplied,
     commitPrune: ledger.commitPrune,
     applyMarks: marks.applyMarks,
@@ -274,14 +295,16 @@ export type PruneCommitResult = "committed" | "skipped-nothing" | "failed";
 /** Commit a prune exactly when there is something to commit.
  *
  *  Ported from production 0e6a94acf (old dist index.js, the commitPrune call in the assemble
- *  path). Two rules from that code: a prune with no drops and no fallback is not a prune (it must
- *  not advance the epoch or write a prunes row), and a prune that fails to commit must not reach
- *  the model (the caller re-applies with pruning disabled). */
+ *  path). Two rules: a prune that drops, admits and cuts nothing is not a prune (it must not
+ *  advance the epoch or write a prunes row), and a prune that fails to commit must not reach the
+ *  model (the caller re-applies with pruning disabled). */
 export function commitPruneIfNeeded(
   side: Pick<MarksReadSide, "commitPrune">,
   input: PruneCommitInput
 ): PruneCommitResult {
-  if (input.dropped <= 0 && input.fallback === null) return "skipped-nothing";
+  if (input.dropped <= 0 && input.fallback === null && input.admitted.length === 0) {
+    return "skipped-nothing";
+  }
   // Test doubles and older hosts may not expose the writer; a missing writer is a failed
   // commit, never a silent success (the caller then serves the steady view).
   if (typeof side.commitPrune !== "function") return "failed";
@@ -386,6 +409,24 @@ export function getLastAssembleFact(
   return authorityFor(stateRoot).lastAssemble.get(sessionKey);
 }
 
+/** Pressure scale before the provider has reported usage for this session (after a restart): the
+ *  tokenizer count over the char estimate, which alone reads up to twice too high. */
+export function coldPressureScale(
+  list: unknown[],
+  estimateHost: (list: unknown[]) => number,
+  anchor?: Pick<AnchorState, "tokenizer" | "host">
+): number {
+  try {
+    const counted = anchor !== undefined && anchor.host > 0;
+    const host = counted ? anchor.host : estimateHost(list);
+    const tokens = counted ? anchor.tokenizer : countPromptTokens(list as PromptMessage[]).total;
+    const ratio = host > 0 ? tokens / host : 1;
+    return ratio >= MIN_RATIO && ratio <= MAX_RATIO ? ratio : 1;
+  } catch {
+    return 1;
+  }
+}
+
 export function createContextEngine(log: Logger, options: ContextEngineOptions = {}) {
   const loadDelegate = options.loadDelegate ?? loadRuntimeDelegate;
   const loadMarks = options.loadMarks ?? loadMarksReadSide;
@@ -463,7 +504,7 @@ export function createContextEngine(log: Logger, options: ContextEngineOptions =
           /* no calibration this call */
         }
       }
-      const scale = pressureScale(anchor);
+      let scale = pressureScale(anchor);
       // R16.1: only a selected path probes, so unselected/ordinary memory stays load-safe.
       if (marksSelected && !runtimeError) runtimeError = await probeSqlite();
       if (marksSelected && runtimeError && !runtimeErrorReported) {
@@ -479,7 +520,15 @@ export function createContextEngine(log: Logger, options: ContextEngineOptions =
       ) {
         try {
           const side = await loadMarks();
+          if (anchor?.ratioHost === undefined) {
+            scale = coldPressureScale(list, side.estimateTokensHost, anchor);
+          }
           // One-time rebase before any mark applies by number (guarded; never breaks assemble).
+          // The ledger is closed after a restart and by the idle sweep; without it the first view
+          // would be the whole untrimmed chat.
+          side.openExistingLedger?.(options.hostStateRoot ?? "", key, hostDbPath, (m) =>
+            log.warn(m)
+          );
           const read = side.readMarksCached(key, (m) => log.warn(m));
           const marksIndex = authorityFor(options.hostStateRoot).marksIndex;
           let marks: unknown[] = marksIndex.get(key) ?? [];
@@ -496,10 +545,12 @@ export function createContextEngine(log: Logger, options: ContextEngineOptions =
             );
           }
           marksSeen = marks.length;
-          if (marks.length > 0) {
+          if (read.ok || marks.length > 0) {
             // Durable state document (e8cb loadSessionStateCached): generation stamp + seq counter.
             const state = loadSessionStateCached(options.hostStateRoot ?? "", key);
+            const pruneEpoch = side.readPruneEpoch?.(key) ?? 0;
             let res = side.applyMarks(list, marks as never, {
+              pruneEpoch,
               sessionKey: key,
               hostDbPath,
               // B1: transcript rows are keyed by the HOST session UUID, never the session key.
@@ -561,9 +612,10 @@ export function createContextEngine(log: Logger, options: ContextEngineOptions =
                   // An uncommitted prune must not reach the model: the next view would rebuild the
                   // old epoch and flip back. Serve the steady view; the next request retries.
                   log.warn(
-                    `[hindsight-engine] prune ` + prune.epoch + ` not committed (ledger write failed); steady view served session=` + key
+                    `[hindsight-engine] prune ` + prune.epoch + ` not committed (ledger write failed: ${side.pruneCommitError?.() ?? "unknown"}); steady view served session=` + key
                   );
                   res = side.applyMarks(list, marks as never, {
+                    pruneEpoch,
                     sessionKey: key,
                     hostDbPath,
                     sessionId: params.sessionId,

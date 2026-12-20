@@ -1,3 +1,4 @@
+import { countPromptTokens } from "./token-count.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { sessionStatePath } from "./session-state.js";
 import { tmpdir } from "node:os";
@@ -474,7 +475,7 @@ describe("composed assembly over a real ledger and compressed host store", () =>
       messages,
       sessionKey,
       sessionId: "host-uuid",
-      tokenBudget: Math.ceil(estimateTokensHost(messages) / 0.9),
+      tokenBudget: Math.ceil(countPromptTokens(messages as never).total / 0.9),
     });
     // Prune cycle (2026-11-03): at pressure 0.90 >= pruneAtPressure 0.6 the pending mark is
     // admitted (seq 2 dropped) and the oldest-turns fallback cuts toward pruneToPressure 0.25,
@@ -528,7 +529,8 @@ describe("composed assembly over a real ledger and compressed host store", () =>
     const engine = createContextEngine(log(), {
       hostStateRoot: root,
       // Through the real loader (R9.1): the override must survive getPluginConfig.
-      getPolicy: () => marksPolicyFromConfig(loadConfig({ astinusMarks: { pruneAtPressure: 0.99 } })),
+      getPolicy: () =>
+        marksPolicyFromConfig(loadConfig({ astinusMarks: { pruneAtPressure: 0.99 } })),
     });
     const out = await engine.assemble({
       messages,
