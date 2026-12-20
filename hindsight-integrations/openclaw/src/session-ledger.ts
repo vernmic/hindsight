@@ -89,9 +89,18 @@ const PRUNES_DDL = `CREATE TABLE IF NOT EXISTS prunes (
   admitted INTEGER NOT NULL, dropped INTEGER NOT NULL, fallback_mark_id INTEGER
 );`;
 
-/** Prune epoch lives on meta and on each mark; added in place for ledgers that predate it. */
+/**
+ * In-place column additions for ledgers that predate them: the mark anchor columns and retired_at
+ * (2026-11-02) and the prune epoch on meta and on each mark (2026-11-03).
+ */
 function ensurePruneColumns(db: DatabaseSync): void {
   for (const sql of [
+    // Anchor columns (2026-11-02): a mark resolves by the host event id at its two boundaries,
+    // because seq coordinates move on a trim or a header repair. Added in place so an existing
+    // ledger keeps its rows; a failure leaves the ledger usable.
+    "ALTER TABLE marks ADD COLUMN anchor_first_event TEXT",
+    "ALTER TABLE marks ADD COLUMN anchor_last_event TEXT",
+    "ALTER TABLE marks ADD COLUMN retired_at INTEGER",
     "ALTER TABLE meta ADD COLUMN prune_epoch INTEGER",
     "ALTER TABLE marks ADD COLUMN prune_epoch INTEGER",
   ]) {
