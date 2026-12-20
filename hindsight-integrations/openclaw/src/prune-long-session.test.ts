@@ -1,7 +1,7 @@
 // Long-context proof: a desk that works for many turns with hundreds of tool calls, driven through
 // the real engine, the real ledger file and a real host transcript store (compressed rows). Nothing
 // is stubbed, so a lost wire between the engine, the ledger and the prune shows up here.
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -94,13 +94,20 @@ class Desk {
   }
 
   /** A gateway start: fresh module state, so caches, open ledgers and calibration are all gone. */
-  async start(policy?: { pruneAtPressure?: number; pruneToPressure?: number }): Promise<void> {
+  async start(
+    policy?: { pruneAtPressure?: number; pruneToPressure?: number },
+    promptCapture = false
+  ): Promise<void> {
     openLedgerModule?.closeAllLedgers();
     vi.resetModules();
     this.ledger = await import("./session-ledger.js");
     openLedgerModule = this.ledger;
     const { createContextEngine } = await import("./context-engine.js");
-    this.engine = createContextEngine(log, { hostStateRoot: root, getPolicy: () => policy });
+    this.engine = createContextEngine(log, {
+      hostStateRoot: root,
+      getPolicy: () => policy,
+      getPromptCapture: () => promptCapture,
+    });
   }
 
   append(message: Msg): number {
@@ -443,6 +450,35 @@ describe("prune edge cases through the real engine", { timeout: 60_000 }, () => 
     expect(desk.prunes()).toEqual([]);
     await desk.start({ pruneAtPressure: real * 0.98 });
     expect((await desk.assemble()).messages.length).toBeLessThan(desk.messages.length);
+  });
+
+  it("captures the view before and after a prune only when promptCapture is on", async () => {
+    const desk = await grownDesk("agent:main:captured");
+    const store = join(root, "workspace", "state", "astinus", "prompt-capture");
+    await desk.start(undefined, false);
+    await desk.assemble();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(existsSync(store)).toBe(false);
+    await desk.start(undefined, true);
+    const out = await desk.assemble();
+    const { FsTurnStore } = await import("./prompt-capture-fs.js");
+    const turns = new FsTurnStore(store);
+    await vi.waitFor(async () => expect(await turns.list(desk.key)).toHaveLength(1), 10_000);
+    const [id] = await turns.list(desk.key);
+    const saved = await turns.read(desk.key, id);
+    expect(saved?.engineLists?.before).toHaveLength(desk.messages.length);
+    expect(saved?.engineLists?.after).toHaveLength(out.messages.length);
+  });
+
+  it("serves the pruned view even when the capture cannot be written", async () => {
+    const desk = await grownDesk("agent:main:capture-fails");
+    writeFileSync(join(root, "workspace", "state", "astinus", "prompt-capture"), "not a folder");
+    await desk.start(undefined, true);
+    expect((await desk.assemble()).messages.length).toBeLessThan(desk.messages.length);
+    await vi.waitFor(
+      () => expect(matching(/prompt capture (failed|skipped)/)).toHaveLength(1),
+      10_000
+    );
   });
 
   it("creates no ledger for unknown chats, cron runs or subagents", async () => {

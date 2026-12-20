@@ -22,4 +22,24 @@ describe("retain quality gate", () => {
     expect(qualityGateSkipReason(t)).toBe("");
     expect(classifyTurn(t).topics).toContain("infrastructure");
   });
+
+  it("keeps short thanks that carry a topic, and chitchat at the 200 character limit", () => {
+    expect(qualityGateSkipReason("[role: user]\nthanks, the gateway is up")).toBe("");
+    const padded = "[role: user]\nthanks ".padEnd(200, ".");
+    expect(qualityGateSkipReason(padded)).toBe("");
+    expect(qualityGateSkipReason(padded.slice(0, 199))).toBe("short chitchat");
+  });
+
+  it("skips short procedural lines unless they record a decision", () => {
+    expect(qualityGateSkipReason("Assistant changed the colour")).toBe("procedural noise");
+    expect(qualityGateSkipReason("Assistant changed the colour; Vern decided on blue")).toBe("");
+    expect(qualityGateSkipReason("Assistant changed the colour".padEnd(500, "."))).toBe("");
+  });
+
+  it("keeps tool work that follows a user message, and accepts an empty transcript", () => {
+    expect(
+      qualityGateSkipReason("[role: tool]\n{...}\n[role: user]\nwhy?\n[role: assistant]\ndone")
+    ).toBe("");
+    expect(qualityGateSkipReason("")).toBe("");
+  });
 });

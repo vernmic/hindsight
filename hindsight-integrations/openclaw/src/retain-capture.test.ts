@@ -133,3 +133,21 @@ it("keeps retainNonBlocking accepted by the strict config schema as a deprecated
   expect(key?.type).toBe("boolean");
   expect(key?.description).toMatch(/deprecated/i);
 });
+
+it.each([
+  ["on", true, "thanks!", false],
+  ["off", false, "thanks!", true],
+  ["on", true, "The gateway config file is broken, please fix the restart.", true],
+])("the quality gate, %s (%s), decides whether '%s' is queued: %s", async (_l, gate, text, queued) => {
+  const p = await loadPlugin(join(directory, "host"), { retainQualityGate: gate });
+  await p.service.start();
+  const messages = [
+    { role: "user", content: text },
+    { role: "assistant", content: "You are welcome." },
+  ];
+  await p.agentEnd()({ messages }, ctx);
+  const onDisk = existsSync(p.queuePath) ? readFileSync(p.queuePath, "utf8") : "";
+  expect(onDisk.includes(text)).toBe(queued);
+  p.release();
+  await p.service.stop();
+});
