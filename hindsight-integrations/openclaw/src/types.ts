@@ -169,6 +169,8 @@ export interface PluginConfig {
   // Suit router: per-desk AGENTS.md/SOUL.md, tools.json and MODEL.md from a session-key
   // registry. Default off.
   suitRouter?: import("./suit-router.js").SuitRouterOptions;
+  // Inject folder mailbox and heartbeat file, delivered into the next prompt. Default off.
+  injectFolder?: import("./inject-folder.js").InjectFolderOptions;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
   embedPackagePath?: string; // Local path to hindsight package (e.g. '/path/to/hindsight')

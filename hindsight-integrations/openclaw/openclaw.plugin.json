@@ -604,6 +604,17 @@
         "description": "Capture the engine view (pre-mark and post-mark lists) of each turn's first model call; keeps the last two turns per session under the plugin state directory",
         "default": false
       },
+      "injectFolder": {
+        "type": "object",
+        "description": "Inject folder mailbox: each plain file in <dir> is delivered once as <injected file=...> in the next prompt and deleted; <dir>/astinus/<session>.md goes only to its own session (files older than keyedMaxAgeHours are deleted unread); heartbeat sessions also get heartbeatFile, which is kept. Plugin errors worth seeing next turn are written here. Default off.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": false },
+          "dir": { "type": "string", "description": "Mailbox directory; relative paths resolve against the agent workspace. Default 'inject'." },
+          "heartbeatFile": { "type": "string", "description": "File given to heartbeat sessions, relative to the workspace. Default 'heartbeat-full.md'; empty turns it off." },
+          "keyedMaxAgeHours": { "type": "number", "description": "Keyed per-session files older than this are deleted unread. Default 6." }
+        }
+      },
       "suitRouter": {
         "type": "object",
         "description": "Suit router: one agent serving several desks. <dir>/registry.json maps session keys (exact, then most specific '*' pattern, then '*') to suit directories; a routed session gets the suit's AGENTS.md and SOUL.md appended to its system prompt, its tools.json allowlist, and its MODEL.md 'primary: provider/model'. Subagent sessions are never routed. Default off.",
@@ -897,6 +908,10 @@
     "promptCapture": {
       "label": "Prompt Capture",
       "placeholder": "false"
+    },
+    "injectFolder": {
+      "label": "Inject Folder",
+      "placeholder": "{ enabled: false }"
     },
     "suitRouter": {
       "label": "Suit Router",

@@ -189,6 +189,7 @@ import {
 } from "./session-ledger.js";
 import { resolveHostStateRoot, resolveRetainQueuePath } from "./host-paths.js";
 import { registerSuitRouter } from "./suit-router.js";
+import { injectDirFor, registerInjectFolder, writeInjectError } from "./inject-folder.js";
 import {
   lifecycleAuthorityFor,
   lifecycleScope as sharedLifecycleScope,
@@ -2435,6 +2436,22 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
               : undefined,
           }
         : undefined,
+    injectFolder:
+      config.injectFolder && typeof config.injectFolder === "object"
+        ? {
+            enabled: config.injectFolder.enabled === true,
+            dir: typeof config.injectFolder.dir === "string" ? config.injectFolder.dir : undefined,
+            heartbeatFile:
+              typeof config.injectFolder.heartbeatFile === "string"
+                ? config.injectFolder.heartbeatFile
+                : undefined,
+            keyedMaxAgeHours:
+              typeof config.injectFolder.keyedMaxAgeHours === "number" &&
+              config.injectFolder.keyedMaxAgeHours > 0
+                ? config.injectFolder.keyedMaxAgeHours
+                : undefined,
+          }
+        : undefined,
     turnMiddleAgeTurns:
       Number.isInteger(config.turnMiddleAgeTurns) && config.turnMiddleAgeTurns! >= 1
         ? config.turnMiddleAgeTurns
@@ -3079,6 +3096,17 @@ export default function (api: MoltbotPluginAPI) {
     registerSuitRouter({
       on: (event, handler) => onScoped(event, handler as any),
       getOptions: () => lifecycle.config?.suitRouter,
+      log,
+      onError: (source, error, workspaceDir) => {
+        const options = lifecycle.config?.injectFolder;
+        const dir = options?.enabled === true ? injectDirFor(options, workspaceDir) : undefined;
+        if (dir) void writeInjectError(dir, source, error);
+      },
+    });
+    // Inject folder (feature register L2, L3): mailbox drain and heartbeat file.
+    registerInjectFolder({
+      on: (event, handler) => onScoped(event, handler as any),
+      getOptions: () => lifecycle.config?.injectFolder,
       log,
     });
 

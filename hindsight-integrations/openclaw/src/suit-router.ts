@@ -156,7 +156,7 @@ export function registerSuitRouter(params: {
   on: (event: string, handler: (event: any, ctx?: any) => unknown) => void;
   getOptions: () => SuitRouterOptions | undefined;
   log: Logger;
-  onError?: (source: string, error: unknown) => void;
+  onError?: (source: string, error: unknown, workspaceDir: string | undefined) => void;
 }): void {
   const lastLogged = new Map<string, string>();
   const route = async (event: any, ctx: HookCtx) => {
@@ -193,7 +193,7 @@ export function registerSuitRouter(params: {
       return result.appendSystemContext || result.toolsAllow ? result : undefined;
     } catch (error) {
       params.log.warn(`[suit-router] before_prompt_build failed: ${String(error)}`);
-      params.onError?.("suit-router-prompt", error);
+      params.onError?.("suit-router-prompt", error, ctx?.workspaceDir);
       return undefined;
     }
   });
@@ -213,7 +213,7 @@ export function registerSuitRouter(params: {
       return model;
     } catch (error) {
       params.log.warn(`[suit-router] before_model_resolve failed: ${String(error)}`);
-      params.onError?.("suit-router-model", error);
+      params.onError?.("suit-router-model", error, ctx?.workspaceDir);
       return undefined;
     }
   });
