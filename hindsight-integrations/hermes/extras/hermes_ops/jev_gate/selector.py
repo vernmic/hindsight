@@ -21,7 +21,7 @@ def choice(text, options):
 
 def recent_items(history, current_task, limit):
     from agent.conversation_compression import _is_real_user_message
-    from agent.message_content import flatten_message_text
+    from session_rules.turns import flatten_message_text
     from agent.skill_commands import extract_user_instruction_from_skill_message
 
     items = []
@@ -101,7 +101,7 @@ def prepare(
     **kwargs,
 ):
     from agent.memory_provider import is_trivial_prompt
-    from agent.message_content import flatten_message_text
+    from session_rules.turns import flatten_message_text
     from agent.skill_commands import extract_user_instruction_from_skill_message
 
     cfg = cfg or config()
