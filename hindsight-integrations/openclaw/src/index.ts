@@ -188,6 +188,7 @@ import {
   readLiveTopicsDetail,
 } from "./session-ledger.js";
 import { resolveHostStateRoot, resolveRetainQueuePath } from "./host-paths.js";
+import { registerSuitRouter } from "./suit-router.js";
 import {
   lifecycleAuthorityFor,
   lifecycleScope as sharedLifecycleScope,
@@ -2424,6 +2425,16 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
     durableTurns: config.durableTurns === true,
     // Engine-view prompt capture (token-accounting P2): default off.
     promptCapture: config.promptCapture === true,
+    suitRouter:
+      config.suitRouter && typeof config.suitRouter === "object"
+        ? {
+            enabled: config.suitRouter.enabled === true,
+            dir: typeof config.suitRouter.dir === "string" ? config.suitRouter.dir : undefined,
+            agents: Array.isArray(config.suitRouter.agents)
+              ? config.suitRouter.agents.filter((a: unknown) => typeof a === "string")
+              : undefined,
+          }
+        : undefined,
     turnMiddleAgeTurns:
       Number.isInteger(config.turnMiddleAgeTurns) && config.turnMiddleAgeTurns! >= 1
         ? config.turnMiddleAgeTurns
@@ -3063,6 +3074,13 @@ export default function (api: MoltbotPluginAPI) {
     // `senderId` from prompt content when ctx is missing it), and `agent_end`
     // re-resolves before retain. Subscribing here was duplicate work on the
     // hot path. (#1354)
+
+    // Suit router (feature register L1): per-desk instructions, tools and model.
+    registerSuitRouter({
+      on: (event, handler) => onScoped(event, handler as any),
+      getOptions: () => lifecycle.config?.suitRouter,
+      log,
+    });
 
     // Auto-recall: Inject relevant memories before agent processes the message
     // Hook signature: (event, ctx) where event has {prompt, messages?} and ctx has agent context

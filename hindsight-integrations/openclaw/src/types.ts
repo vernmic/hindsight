@@ -166,6 +166,9 @@ export interface PluginConfig {
   // Engine-view prompt capture (token-accounting P2): the pre-mark and post-mark view of
   // each turn's first model call, last two turns per session. Default: false.
   promptCapture?: boolean;
+  // Suit router: per-desk AGENTS.md/SOUL.md, tools.json and MODEL.md from a session-key
+  // registry. Default off.
+  suitRouter?: import("./suit-router.js").SuitRouterOptions;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
   embedPackagePath?: string; // Local path to hindsight package (e.g. '/path/to/hindsight')

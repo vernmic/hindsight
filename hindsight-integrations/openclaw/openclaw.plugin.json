@@ -604,6 +604,16 @@
         "description": "Capture the engine view (pre-mark and post-mark lists) of each turn's first model call; keeps the last two turns per session under the plugin state directory",
         "default": false
       },
+      "suitRouter": {
+        "type": "object",
+        "description": "Suit router: one agent serving several desks. <dir>/registry.json maps session keys (exact, then most specific '*' pattern, then '*') to suit directories; a routed session gets the suit's AGENTS.md and SOUL.md appended to its system prompt, its tools.json allowlist, and its MODEL.md 'primary: provider/model'. Subagent sessions are never routed. Default off.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": false },
+          "dir": { "type": "string", "description": "Suits directory; relative paths resolve against the agent workspace. Default 'suits'." },
+          "agents": { "type": "array", "items": { "type": "string" }, "description": "Agent ids whose sessions are routed. Default ['main']." }
+        }
+      },
       "deriveHeartbeatFromSessionKey": {
         "type": "boolean",
         "description": "Derive isHeartbeat from the session key (agent:<id>:(cron|heartbeat):...) when the host does not send it. For hosts that send isHeartbeat, leave off. On hosts that never send it, setting this true preserves prior heartbeat behaviour; false makes those turns ordinary.",
@@ -887,6 +897,10 @@
     "promptCapture": {
       "label": "Prompt Capture",
       "placeholder": "false"
+    },
+    "suitRouter": {
+      "label": "Suit Router",
+      "placeholder": "{ enabled: false }"
     },
     "deriveHeartbeatFromSessionKey": {
       "label": "Derive Heartbeat From Session Key",
