@@ -615,6 +615,14 @@
           "keyedMaxAgeHours": { "type": "number", "description": "Keyed per-session files older than this are deleted unread. Default 6." }
         }
       },
+      "turnNote": {
+        "type": "object",
+        "description": "turn_note tool: the model keeps one note per turn (repeat calls replace it, 2 KB cap, clipped with a notice); turn_middle redaction prints the newest note of a redacted span in its tombstone, and a copy is kept in an existing session ledger. Default off.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": false }
+        }
+      },
       "suitRouter": {
         "type": "object",
         "description": "Suit router: one agent serving several desks. <dir>/registry.json maps session keys (exact, then most specific '*' pattern, then '*') to suit directories; a routed session gets the suit's AGENTS.md and SOUL.md appended to its system prompt, its tools.json allowlist, and its MODEL.md 'primary: provider/model'. Subagent sessions are never routed. Default off.",
@@ -911,6 +919,10 @@
     },
     "injectFolder": {
       "label": "Inject Folder",
+      "placeholder": "{ enabled: false }"
+    },
+    "turnNote": {
+      "label": "Turn Note Tool",
       "placeholder": "{ enabled: false }"
     },
     "suitRouter": {

@@ -30,7 +30,8 @@ export interface MoltbotPluginAPI {
   // Agent tools. A factory runs per agent run and may return null to offer none.
   registerTool?(
     factory: (ctx: PluginToolContext) => PluginTool[] | null,
-    opts?: { names?: string[] }
+    /** promptGuidance: system-prompt text the host shows only while one of the tools is callable. */
+    opts?: { names?: string[]; promptGuidance?: string }
   ): void;
   // OpenClaw framework logger — handles coloring/formatting consistently across plugins
   logger: {
@@ -49,6 +50,8 @@ export interface PluginToolContext {
   requesterSenderId?: string;
   /** Surface the run was dispatched on ("webchat", "telegram"); Control UI keys carry none. */
   messageChannel?: string;
+  /** Host run id of the turn that builds this tool. Correlation only. */
+  runId?: string;
 }
 
 export interface PluginToolResult {
@@ -171,6 +174,7 @@ export interface PluginConfig {
   suitRouter?: import("./suit-router.js").SuitRouterOptions;
   // Inject folder mailbox and heartbeat file, delivered into the next prompt. Default off.
   injectFolder?: import("./inject-folder.js").InjectFolderOptions;
+  turnNote?: import("./turn-note.js").TurnNoteOptions;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
   embedPackagePath?: string; // Local path to hindsight package (e.g. '/path/to/hindsight')

@@ -46,7 +46,12 @@ export function ledgerEligible(sessionKey: string | undefined | null): boolean {
 
 /** R27.2 naming (package 32): readable prefix plus a SHA-256 of the full key. */
 export function ledgerPath(sessionKey: string): string {
-  return join(ledgerRoot, "workspace", "state", "astinus", sessionFileName(sessionKey, ".sqlite"));
+  return ledgerPathUnder(ledgerRoot, sessionKey);
+}
+
+/** The same path under an explicit root, for callers that run before the engine configures one. */
+export function ledgerPathUnder(root: string, sessionKey: string): string {
+  return join(root, "workspace", "state", "astinus", sessionFileName(sessionKey, ".sqlite"));
 }
 
 /** The maintained plugin's lossy name; several keys can share it, so it is never adopted. */

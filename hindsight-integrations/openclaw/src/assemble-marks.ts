@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join, resolve } from "node:path";
 import { usageFromEvent, type ProviderUsage } from "./prompt-accounting.js";
+import { lastTurnNoteIn } from "./turn-note.js";
 
 export type LedgerMark = {
   mark_id?: number | unknown;
@@ -1115,6 +1116,10 @@ function applySet(messages: unknown[], marks: LedgerMark[], ctx: ApplyContext): 
         res.skipped.push(`seq ${lo}-${hi}: turn_middle found no interior to redact`);
         continue;
       }
+      // L7 (design A.13.2): the newest turn_note of the span is printed in its last tombstone.
+      // Read before slimming - a kept boundary's call arguments are emptied below.
+      const turnNote = lastTurnNoteIn(list.slice(start, end + 1));
+      let lastTombstone = -1;
       const replacements: unknown[] = [];
       const replacementSeqs: (number | null)[] = [];
       let segStart = -1;
@@ -1124,6 +1129,7 @@ function applySet(messages: unknown[], marks: LedgerMark[], ctx: ApplyContext): 
       const flushSeg = (segEnd: number) => {
         if (segStart < 0) return;
         const n = segEnd - segStart + 1;
+        lastTombstone = replacements.length;
         replacements.push({
           role: "assistant",
           timestamp: timestampOf(list[segStart]),
@@ -1161,6 +1167,10 @@ function applySet(messages: unknown[], marks: LedgerMark[], ctx: ApplyContext): 
         if (Array.isArray(content) && content.some((b: any) => b?.type === "thinking")) segReason++;
       }
       flushSeg(end);
+      if (turnNote !== null && lastTombstone >= 0) {
+        const part = (replacements[lastTombstone] as { content: Array<{ text: string }> }).content[0];
+        part.text += `\n[turn note, kept through redaction]\n${turnNote}`;
+      }
       replace(start, end - start + 1, replacements, replacementSeqs);
     } else if (mark.action === "digest" && mark.digest) {
       const digestMsg = {

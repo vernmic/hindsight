@@ -182,11 +182,18 @@ import {
   type EnrichServed,
 } from "./enrich-sidecar.js";
 import {
+  ledgerEligible,
+  ledgerPathUnder,
   markEnrichServed,
   pruneEnrichServed,
   readEnrichServed,
   readLiveTopicsDetail,
 } from "./session-ledger.js";
+import {
+  createTurnNoteTool,
+  TURN_NOTE_PROMPT_GUIDANCE,
+  TURN_NOTE_TOOL_NAME,
+} from "./turn-note.js";
 import { resolveHostStateRoot, resolveRetainQueuePath } from "./host-paths.js";
 import { registerSuitRouter } from "./suit-router.js";
 import { injectDirFor, registerInjectFolder, writeInjectError } from "./inject-folder.js";
@@ -2452,6 +2459,10 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
                 : undefined,
           }
         : undefined,
+    turnNote:
+      config.turnNote && typeof config.turnNote === "object"
+        ? { enabled: config.turnNote.enabled === true }
+        : undefined,
     turnMiddleAgeTurns:
       Number.isInteger(config.turnMiddleAgeTurns) && config.turnMiddleAgeTurns! >= 1
         ? config.turnMiddleAgeTurns
@@ -4182,6 +4193,17 @@ ${memoriesFormatted}
           toolCtx
         ),
       { names: HINDSIGHT_TOOL_NAMES }
+    );
+    // turn_note (feature register L7): one note per turn, kept through turn_middle redaction.
+    api.registerTool?.(
+      (toolCtx) => {
+        if ((lifecycle.config || pluginConfig)?.turnNote?.enabled !== true) return null;
+        const key = toolCtx.sessionKey;
+        const ledgerFile =
+          hostStateRoot && key && ledgerEligible(key) ? ledgerPathUnder(hostStateRoot, key) : null;
+        return [createTurnNoteTool({ runId: toolCtx.runId, ledgerFile })];
+      },
+      { names: [TURN_NOTE_TOOL_NAME], promptGuidance: TURN_NOTE_PROMPT_GUIDANCE }
     );
   } catch (error) {
     log.error("plugin loading error", error);
