@@ -31,7 +31,8 @@
       "hindsight_create_page_folder",
       "hindsight_create_page",
       "hindsight_update_page_node",
-      "hindsight_delete_page_node"
+      "hindsight_delete_page_node",
+      "turn_note"
     ]
   },
   "configSchema": {

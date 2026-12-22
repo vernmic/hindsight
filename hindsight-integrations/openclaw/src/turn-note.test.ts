@@ -1,7 +1,7 @@
 // Feature register L7: the turn_note tool was lost in the 11-15 rebuild, and the version before
 // it only appended to a table nothing read. These tests hold the design's semantics (A.11-A.13):
 // the redactor prints the newest note in the tombstone, repeat calls replace, 2 KB cap, echo.
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -151,7 +151,7 @@ async function loadTools(turnNote: Record<string, unknown> | undefined) {
   registerPlugin(api);
   await service!.start();
   const entry = factories.find((f) => f.names?.includes("turn_note"));
-  return { root, entry };
+  return { root, entry, factories };
 }
 
 const textOf = (r: { content: Array<{ text: string }> }) => r.content.map((c) => c.text).join("");
@@ -166,6 +166,19 @@ describe("turn_note tool wired through the plugin entry", () => {
     expect(on.entry?.promptGuidance).toContain("turn_note");
     const tools = on.entry!.factory({ sessionKey: DESK, runId: "r1" })!;
     expect(tools.map((t) => t.name)).toEqual(["turn_note"]);
+  });
+
+  it("declares every registered tool name in the manifest's contracts.tools", async () => {
+    // The host refuses a registration whose names are not declared there
+    // ("plugin must declare contracts.tools for: ..."), and logs it without failing the load.
+    const { factories } = await loadTools({ enabled: true });
+    const manifest = JSON.parse(
+      readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8")
+    ) as { contracts?: { tools?: string[] } };
+    const declared = new Set(manifest.contracts?.tools ?? []);
+    const registered = factories.flatMap((f) => f.names ?? []);
+    expect(registered).toContain("turn_note");
+    expect(registered.filter((name) => !declared.has(name))).toEqual([]);
   });
 
   it("replaces the turn's ledger row on a repeat call and echoes the stored note", async () => {
