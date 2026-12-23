@@ -779,7 +779,7 @@
           },
           "model": {
             "type": "string",
-            "description": "Default typesafe/jev-1.13."
+            "description": "Default typesafe/jev-1.16-20261216."
           },
           "threshold": {
             "type": "number",
@@ -831,8 +831,8 @@
           },
           "shadowModel": {
             "type": "string",
-            "default": "typesafe/jev-1.16-20261216",
-            "description": "Model asked the select step's questions in parallel, never awaited and never changing what is injected; its answers are logged as kind \"shadow\" lines for a refit. Empty string disables. Default typesafe/jev-1.16-20261216."
+            "default": "typesafe/jev-1.13",
+            "description": "Model asked the select step's questions in parallel, never awaited and never changing what is injected; its answers are logged as kind \"shadow\" lines for a refit. Empty string disables. Default typesafe/jev-1.13."
           }
         }
       },
@@ -1209,7 +1209,7 @@
     },
     "jevRecallGate": {
       "label": "Jev Recall Gate",
-      "placeholder": "{ enabled: true, skipAbove: 0.7, turnBudgetMs: 4000, shadowModel: \"typesafe/jev-1.16-20261216\" }"
+      "placeholder": "{ enabled: true, skipAbove: 0.7, turnBudgetMs: 4000, shadowModel: \"typesafe/jev-1.13\" }"
     },
     "recallTrigger": {
       "label": "Recall Trigger",

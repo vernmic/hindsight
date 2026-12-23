@@ -66,7 +66,7 @@ describe("resolveJevRecallGate", () => {
 describe("new gate keys", () => {
   it("defaults skipAbove 0.7, turnBudgetMs 4000 and the 1.16 shadow; an empty shadowModel disables it", () => {
     const gate = resolveJevRecallGate({ apiKey: KEY }, {});
-    expect([gate.skipAbove, gate.turnBudgetMs, gate.shadowModel]).toEqual([0.7, 4000, "typesafe/jev-1.16-20261216"]);
+    expect([gate.skipAbove, gate.turnBudgetMs, gate.shadowModel]).toEqual([0.7, 4000, "typesafe/jev-1.13"]);
     expect(resolveJevRecallGate({ shadowModel: "" }, {}).shadowModel).toBe("");
     const bad = resolveJevRecallGate({ skipAbove: 1.5, turnBudgetMs: 10 }, {});
     expect([bad.skipAbove, bad.turnBudgetMs]).toEqual([0.7, 4000]);
@@ -352,7 +352,7 @@ describe("judgeMemories", () => {
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://openrouter.ai/api/v1/systemone");
     const body = JSON.parse(String(init.body));
-    expect(body.model).toBe("typesafe/jev-1.13");
+    expect(body.model).toBe("typesafe/jev-1.16-20261216");
     expect(body.state).toContain("Current task:\nfix the gateway");
     expect(body.questions.m0.instructions.memory).toBe("one");
   });
@@ -561,7 +561,7 @@ describe("recall hook with the gate", () => {
       maxMemories: 5,
       maxCandidates: 30,
       poolMaxTokens: 4096,
-      model: "typesafe/jev-1.13",
+      model: "typesafe/jev-1.16-20261216",
     });
     expect(select.unanswered).toBe(0);
     expect(select.candidates[0]).toEqual({
@@ -695,10 +695,10 @@ describe("recall hook with the gate", () => {
     let release!: () => void;
     const shadowGate = new Promise<void>((r) => (release = r));
     jevAnswer = (body) => {
-      if ((body as unknown as { model: string }).model === "typesafe/jev-1.16-20261216") {
+      if ((body as unknown as { model: string }).model === "typesafe/jev-1.13") {
         // Held until the test releases it: the turn must finish first.
         return shadowGate.then(() =>
-          jevReply({ m0: 0.01, m1: 0.99, m2: 0.01, m3: 0.99 }, { model: "typesafe/jev-1.16-20261216" })
+          jevReply({ m0: 0.01, m1: 0.99, m2: 0.01, m3: 0.99 }, { model: "typesafe/jev-1.13" })
         ) as unknown as Response;
       }
       return answerBy({ m0: 0.9, m2: 0.7 })(body);
@@ -708,9 +708,9 @@ describe("recall hook with the gate", () => {
     expect(out.prependContext).toContain("Charlie memory");
     expect(out.prependContext).not.toContain("Bravo memory");
     expect(logged().map((d) => d.kind)).toEqual(["select", "repeat"]);
-    expect(jevBodies.filter((b) => b.model === "typesafe/jev-1.16-20261216")).toHaveLength(1);
-    const shadowBody = jevBodies.find((b) => b.model === "typesafe/jev-1.16-20261216")!;
-    const mainBody = jevBodies.find((b) => b.model === "typesafe/jev-1.13")!;
+    expect(jevBodies.filter((b) => b.model === "typesafe/jev-1.13")).toHaveLength(1);
+    const shadowBody = jevBodies.find((b) => b.model === "typesafe/jev-1.13")!;
+    const mainBody = jevBodies.find((b) => b.model === "typesafe/jev-1.16-20261216")!;
     expect(shadowBody.state).toBe(mainBody.state);
     expect(shadowBody.questions).toEqual(mainBody.questions);
     release();
@@ -718,8 +718,8 @@ describe("recall hook with the gate", () => {
     const [select, , shadow] = logged();
     expect(shadow.turnId).toBe(select.turnId);
     expect(shadow.outcome).toBe("answered");
-    expect(shadow.model).toBe("typesafe/jev-1.16-20261216");
-    expect(shadow.versions.model).toBe("typesafe/jev-1.16-20261216");
+    expect(shadow.model).toBe("typesafe/jev-1.13");
+    expect(shadow.versions.model).toBe("typesafe/jev-1.13");
     expect(shadow.candidates).toEqual([
       { id: "m-a", noul: 0.01 },
       { id: "m-b", noul: 0.99 },

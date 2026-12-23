@@ -27,7 +27,7 @@ export type JevRecallGateOptions = {
   apiKey?: string;
   /** Default https://openrouter.ai/api (System One route `/v1/systemone`). */
   baseUrl?: string;
-  /** Default typesafe/jev-1.13. */
+  /** Default typesafe/jev-1.16-20261216 (12-22 OC2 and audit: sharper on vague turns, query choice and repeats; half the price of 1.13). */
   model?: string;
   /** Lowest Noul a memory needs to be injected. Default 0.5. */
   threshold?: number;
@@ -49,7 +49,7 @@ export type JevRecallGateOptions = {
       check; each phase gets what is left (and at most timeoutMs). Default 4000 ms. */
   turnBudgetMs?: number;
   /** Model asked the select step's questions in parallel, never awaited, logged only (kind
-      "shadow"). Empty string disables. Default typesafe/jev-1.16-20261216. */
+      "shadow"). Empty string disables. Default typesafe/jev-1.13 (the previous model, kept for the threshold refit). */
   shadowModel?: string;
 };
 
@@ -63,7 +63,7 @@ export const JEV_RECALL_QUESTION =
 
 export const JEV_RECALL_DEFAULTS = {
   baseUrl: "https://openrouter.ai/api",
-  model: "typesafe/jev-1.13",
+  model: "typesafe/jev-1.16-20261216",
   threshold: 0.5,
   maxMemories: 5,
   maxCandidates: 30,
@@ -71,7 +71,7 @@ export const JEV_RECALL_DEFAULTS = {
   timeoutMs: 4000,
   skipAbove: 0.7,
   turnBudgetMs: 4000,
-  shadowModel: "typesafe/jev-1.16-20261216",
+  shadowModel: "typesafe/jev-1.13",
 } as const;
 
 /** Most bytes of one request's JSON body before it is split (gateway long-context switch ~32,000). */
