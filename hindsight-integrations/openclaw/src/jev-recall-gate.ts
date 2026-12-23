@@ -16,6 +16,7 @@
 // Failure never costs a turn its memories: any Jev error falls back to the server order
 // (`recallTopK`), and the log records why.
 
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -78,7 +79,11 @@ export const MAX_REQUEST_BYTES = 30_000;
 /** A memory longer than this is cut before it is asked about. */
 export const MAX_MEMORY_CHARS = 4_000;
 const MAX_TASK_CHARS = 4_000;
-const MAX_CONTEXT_CHARS = 6_000;
+/** Recent conversation in the state: the last 2 exchanges, about 3,000 chars, newest kept (12-22 A4/B1). */
+export const RECENT_EXCHANGES = 2;
+export const RECENT_MAX_CHARS = 3_000;
+/** Tail of the assistant's reasoning shown on a reasoning-triggered recall. */
+export const MAX_REASONING_CHARS = 1_500;
 
 const num = (v: unknown, ok: (n: number) => boolean, d: number) =>
   typeof v === "number" && Number.isFinite(v) && ok(v) ? v : d;
@@ -116,11 +121,125 @@ export function jevRecallGateActive(gate: ResolvedJevRecallGate | undefined): ga
 
 const cap = (text: string, n: number) => (text.length > n ? text.slice(0, n) : text);
 
-/** The shared state: what the assistant is working on now, and the recent turns around it. */
-export function buildJevRecallState(task: string, context: string | null | undefined): string {
-  const t = cap(task.trim(), MAX_TASK_CHARS);
-  const c = context ? cap(context.trim(), MAX_CONTEXT_CHARS) : "";
-  return c && c !== t ? `Current task:\n${t}\n\nRecent conversation:\n${c}` : `Current task:\n${t}`;
+/** First 16 hex chars of sha256: state, text and question hashes in the decision log. */
+export const sha16 = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
+
+/** A fresh id shared by every log line of one recall firing. */
+export const newTurnId = () => randomBytes(8).toString("hex");
+
+const DAY_MS = 86_400_000;
+
+/** YYYY-MM-DD in UTC. */
+export const utcDay = (d: Date) => d.toISOString().slice(0, 10);
+
+const collapse = (s: string) => s.trim().replace(/\s+/g, " ");
+
+/** One cleaned conversation message (text blocks only, envelopes and injected memories removed). */
+export type ConversationEntry = { role: "user" | "assistant"; text: string };
+
+/**
+ * The last `exchanges` exchanges before (and around) the current message, newest kept: messages
+ * are taken newest first until the budget runs out, so the cut falls at the oldest end and the
+ * message it lands in keeps its tail (a long assistant turn is cut from its start). A user message
+ * equal to the current one is left out; the state shows it once as the task.
+ */
+export function recentConversation(
+  entries: ConversationEntry[],
+  current: string,
+  opts: { exchanges?: number; maxChars?: number } = {}
+): { text: string; truncated: boolean } {
+  const exchanges = opts.exchanges ?? RECENT_EXCHANGES;
+  const maxChars = opts.maxChars ?? RECENT_MAX_CHARS;
+  const cur = collapse(current);
+  const newestFirst: ConversationEntry[] = [];
+  let users = 0;
+  for (let i = entries.length - 1; i >= 0 && users < exchanges; i--) {
+    const e = entries[i];
+    const text = (e?.text ?? "").trim();
+    if (!text || (e.role !== "user" && e.role !== "assistant")) continue;
+    if (e.role === "user" && collapse(text) === cur) continue;
+    newestFirst.push({ role: e.role, text });
+    if (e.role === "user") users++;
+  }
+  const lines: string[] = [];
+  let left = maxChars;
+  let truncated = false;
+  for (const e of newestFirst) {
+    const line = `${e.role}: ${e.text}`;
+    const cost = line.length + (lines.length ? 1 : 0);
+    if (cost <= left) {
+      lines.unshift(line);
+      left -= cost;
+      continue;
+    }
+    truncated = true;
+    const room = left - (lines.length ? 1 : 0) - `${e.role}: ...`.length;
+    if (room >= 40) lines.unshift(`${e.role}: ...${e.text.slice(e.text.length - room)}`);
+    break;
+  }
+  return { text: lines.join("\n"), truncated };
+}
+
+/** The one state a firing sends to every Jev phase (query choice, gate, repeat check). */
+export type JevState = { text: string; length: number; truncated: boolean; hash: string };
+
+/**
+ * Today's date (UTC) once, the current task, on a reasoning-triggered recall the reasoning tail,
+ * and the recent conversation. Memories carry relative ages, never raw dates (12-22 B2, E6).
+ */
+export function buildJevRecallState(input: {
+  task: string;
+  recent?: { text: string; truncated: boolean } | null;
+  reasoning?: string | null;
+  now?: Date;
+}): JevState {
+  const now = input.now ?? new Date();
+  const task = input.task.trim();
+  let truncated = task.length > MAX_TASK_CHARS || Boolean(input.recent?.truncated);
+  const parts = [`Today's date: ${utcDay(now)}`, `Current task:\n${cap(task, MAX_TASK_CHARS)}`];
+  const reasoning = input.reasoning?.trim();
+  if (reasoning) {
+    const tail = reasoning.length > MAX_REASONING_CHARS ? `...${reasoning.slice(-MAX_REASONING_CHARS)}` : reasoning;
+    if (tail !== reasoning) truncated = true;
+    parts.push(`Current step (assistant reasoning):\n${tail}`);
+  }
+  if (input.recent?.text) parts.push(`Recent conversation:\n${input.recent.text}`);
+  const text = parts.join("\n\n");
+  return { text, length: text.length, truncated, hash: sha16(text) };
+}
+
+/** The date fields a memory may carry (Hindsight RecallResult). */
+export type DatedMemory = { occurred_start?: string | null; mentioned_at?: string | null };
+
+function parseDate(v: unknown): Date | null {
+  if (typeof v !== "string" || !v.trim()) return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** When a memory was stored: occurred_start, else mentioned_at; null when neither parses. */
+export function storedAt(m: DatedMemory): Date | null {
+  return parseDate(m.occurred_start) ?? parseDate(m.mentioned_at);
+}
+
+/** Whole UTC calendar days from the memory's date to `now` (0 = today, never negative); null if unknown. */
+export function memoryAgeDays(m: DatedMemory, now: Date = new Date()): number | null {
+  const d = storedAt(m);
+  if (!d) return null;
+  const day = (x: Date) => Date.UTC(x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate());
+  return Math.max(0, Math.round((day(now) - day(d)) / DAY_MS));
+}
+
+/** "Stored 3 days ago: " (code-computed, so the model never compares dates); "" when unknown. */
+export function memoryAgePrefix(days: number | null): string {
+  if (days === null) return "";
+  if (days === 0) return "Stored today: ";
+  return days === 1 ? "Stored 1 day ago: " : `Stored ${days} days ago: `;
+}
+
+/** A memory's text as Jev sees it: the age prefix, then the text. */
+export function memoryForJev(text: string, ageDays: number | null): string {
+  return memoryAgePrefix(ageDays) + text;
 }
 
 /** Any System One question (Noul, Choice, ...): the wire object, passed through untouched. */
@@ -451,16 +570,16 @@ export type JevJudgement = {
   errors: Array<{ status: number | null; errorType: string | null }>;
 };
 
-/** One Noul per memory over the task state; throws on failure (caller falls back). */
+/** One Noul per memory (as shown to Jev, age prefix included) over the firing's state; throws
+    when no memory was answered (caller falls back). */
 export async function judgeMemories(
   gate: ResolvedJevRecallGate,
-  task: string,
-  context: string | null | undefined,
+  state: string,
   memories: string[],
   deps: JevDeps = {}
 ): Promise<JevJudgement> {
   const questions = buildJevRecallQuestions(memories);
-  const reply = await askSystemOne(gate, buildJevRecallState(task, context), questions, deps);
+  const reply = await askSystemOne(gate, state, questions, deps);
   const nouls = readNouls(reply.answers, Object.keys(questions));
   if (nouls.every((n) => n === null)) throw new JevError("Jev answered none of the memories");
   return {
@@ -476,7 +595,6 @@ export async function judgeMemories(
   };
 }
 
-/** Pool indices at or above the threshold, best first (ties keep pool order), at most `max`. */
 /** Word overlap at or above which two memories count as the same fact (12-22 OC2: the bank held
     the watchdog fact four times and all four were kept). */
 export const NEAR_DUPLICATE_OVERLAP = 0.7;
@@ -517,74 +635,216 @@ export function selectByNoul(
   return kept;
 }
 
-/** Hindsight's dedup question (decision_rerank_interface DEDUP_INSTRUCTIONS / REPEAT_ABOVE). */
-export const REPEAT_INSTRUCTIONS = "Memory B is a repeat of Memory A.";
+/** The repeat question (12-22 C5: 36/36 on the synthetic set; catches subsets and caveat-less
+    copies that "Memory B is a repeat of Memory A." missed). */
+export const REPEAT_INSTRUCTIONS = "Memory B adds nothing that Memory A does not already say.";
 export const REPEAT_ABOVE = 0.5;
 
+/** A pool memory as the repeat check sees it. */
+export type RepeatMemory = {
+  id: string;
+  /** The raw text (exact-duplicate check, word-overlap fallback). */
+  text: string;
+  /** The text as Jev sees it (age prefix included). */
+  shown: string;
+  /** Stored calendar day (UTC YYYY-MM-DD) or null. */
+  day: string | null;
+  /** Fact type (RecallResult.type) or null. */
+  type: string | null;
+};
+
+/** Why a pool memory was not injected: "below" | "cap" | "repeat:<id>" | "unanswered" | "duplicate-text". */
+export type DropReason = string;
+
+export type DistinctSelection = {
+  picked: number[];
+  /** Per pool index: null when injected, else why not. */
+  drops: Array<DropReason | null>;
+  repeats: Array<{ index: number; of: number }>;
+  /** Pairs asked; pairs never asked because their day or fact type differ. */
+  asked: number;
+  guarded: number;
+  duplicates: number;
+  unanswered: number;
+  requests: number;
+  inputTokens: number;
+  elapsedMs: number;
+  model: string | null;
+  /** Set when Jev failed and the word-overlap fallback decided. */
+  fallbackReason: string | null;
+  status: number | null;
+  errorType: string | null;
+};
+
+/** Repeats are only possible between memories of the same stored day and fact type (the server's guard). */
+const comparable = (a: RepeatMemory, b: RepeatMemory) => (a.day ?? null) === (b.day ?? null) && (a.type ?? null) === (b.type ?? null);
+
 /**
- * The selection with repeats removed by Jev: the best memories at or above the threshold (up to
- * twice `max`) are asked pairwise, better one as Memory A, in one request; a memory Jev calls a
- * repeat of one already kept is skipped. Word overlap could not tell paraphrases from distinct
- * facts (OC2 12-22: four paraphrases of one fact overlapped 0.38-0.62). On any Jev failure the
- * word-overlap selection stands.
+ * The selection with repeats removed. Code first: exact text duplicates are dropped, and a pair
+ * whose memories differ in stored day or fact type is never asked and never dropped as a repeat.
+ * The best memories at or above the threshold (up to twice `max`) are then asked pairwise, better
+ * one as Memory A, in one request; a memory Jev says adds nothing to one already kept is skipped.
+ * On any Jev failure word overlap decides (same guards).
  */
 export async function selectDistinct(
   gate: ResolvedJevRecallGate,
   state: string,
   nouls: Array<number | null>,
-  texts: string[],
+  memories: RepeatMemory[],
   deps: JevDeps = {}
-): Promise<{ picked: number[]; repeats: number[]; asked: number }> {
-  const ranked = selectByNoul(nouls, gate.threshold, gate.maxMemories * 2);
-  if (ranked.length < 2) return { picked: ranked.slice(0, gate.maxMemories), repeats: [], asked: 0 };
+): Promise<DistinctSelection> {
+  const drops: Array<DropReason | null> = nouls.map((n) => (n === null ? "unanswered" : n < gate.threshold ? "below" : "cap"));
+  const seen = new Set<string>();
+  const ranked: number[] = [];
+  let duplicates = 0;
+  for (const i of selectByNoul(nouls, gate.threshold, Number.POSITIVE_INFINITY)) {
+    const key = collapse(memories[i]?.text ?? "");
+    if (seen.has(key)) {
+      drops[i] = "duplicate-text";
+      duplicates++;
+      continue;
+    }
+    seen.add(key);
+    ranked.push(i);
+  }
+  const considered = ranked.slice(0, gate.maxMemories * 2);
   const questions: Record<string, SystemOneQuestion> = {};
-  for (let a = 0; a < ranked.length; a++) {
-    for (let b = a + 1; b < ranked.length; b++) {
-      questions[`r${ranked[a]}_${ranked[b]}`] = {
+  let guarded = 0;
+  for (let a = 0; a < considered.length; a++) {
+    for (let b = a + 1; b < considered.length; b++) {
+      const [ia, ib] = [considered[a], considered[b]];
+      if (!comparable(memories[ia], memories[ib])) {
+        guarded++;
+        continue;
+      }
+      questions[`r${ia}_${ib}`] = {
         type: "noul",
         instructions: {
           task: REPEAT_INSTRUCTIONS,
-          memory_a: (texts[ranked[a]] ?? "").slice(0, MAX_MEMORY_CHARS),
-          memory_b: (texts[ranked[b]] ?? "").slice(0, MAX_MEMORY_CHARS),
+          memory_a: (memories[ia]?.shown ?? "").slice(0, MAX_MEMORY_CHARS),
+          memory_b: (memories[ib]?.shown ?? "").slice(0, MAX_MEMORY_CHARS),
         },
       } as SystemOneQuestion;
     }
   }
-  try {
-    const reply = await askSystemOne(gate, state, questions, deps);
-    const picked: number[] = [];
-    const repeats: number[] = [];
-    for (const i of ranked) {
-      if (picked.length >= gate.maxMemories) break;
-      const repeat = picked.some((k) => (readNouls(reply.answers, [`r${k}_${i}`])[0] ?? 0) >= REPEAT_ABOVE);
-      if (repeat) repeats.push(i);
-      else picked.push(i);
+  const keys = Object.keys(questions);
+  const out: DistinctSelection = {
+    picked: [],
+    drops,
+    repeats: [],
+    asked: keys.length,
+    guarded,
+    duplicates,
+    unanswered: 0,
+    requests: 0,
+    inputTokens: 0,
+    elapsedMs: 0,
+    model: null,
+    fallbackReason: null,
+    status: null,
+    errorType: null,
+  };
+  let answers: Record<string, SystemOneAnswer> | null = null;
+  if (keys.length) {
+    const started = Date.now();
+    try {
+      const reply = await askSystemOne(gate, state, questions, deps);
+      answers = reply.answers;
+      out.unanswered = countUnanswered(readNouls(answers, keys));
+      out.requests = reply.requests;
+      out.inputTokens = reply.inputTokens;
+      out.model = reply.model;
+    } catch (err) {
+      out.fallbackReason = err instanceof Error ? err.message : String(err);
+      Object.assign(out, jevErrorInfo(err));
     }
-    return { picked, repeats, asked: Object.keys(questions).length };
-  } catch {
-    return { picked: selectByNoul(nouls, gate.threshold, gate.maxMemories, texts), repeats: [], asked: 0 };
+    out.elapsedMs = Date.now() - started;
   }
+  const isRepeat = (k: number, i: number) =>
+    answers
+      ? (readNouls(answers, [`r${k}_${i}`])[0] ?? 0) >= REPEAT_ABOVE
+      : out.fallbackReason !== null &&
+        comparable(memories[k], memories[i]) &&
+        wordOverlap(memories[k]?.text ?? "", memories[i]?.text ?? "") >= NEAR_DUPLICATE_OVERLAP;
+  for (const i of considered) {
+    if (out.picked.length >= gate.maxMemories) break;
+    const of = out.picked.find((k) => isRepeat(k, i));
+    if (of !== undefined) {
+      drops[i] = `repeat:${memories[of]?.id ?? of}`;
+      out.repeats.push({ index: i, of });
+    } else {
+      out.picked.push(i);
+      drops[i] = null;
+    }
+  }
+  return out;
 }
 
+/** One candidate on a decision line. Query lines: id, noul (averaged), selected, source. Select
+    lines add textHash, ageDays, serverRank (position in its server pool), origin and dropReason. */
+export type JevLoggedCandidate = {
+  id: string | null;
+  noul: number | null;
+  selected: boolean;
+  source?: string;
+  textHash?: string;
+  ageDays?: number | null;
+  serverRank?: number | null;
+  origin?: string;
+  dropReason?: DropReason | null;
+};
+
 export type JevRecallDecision = {
-  /** "select": the pool judgement; "query": the recall-query choice. Absent on old lines = select. */
-  kind?: "select" | "query";
+  /** "query": the recall-query choice; "select": the pool judgement; "repeat": the repeat check;
+      "shadow": the shadow model's answers to the select questions. Absent on old lines = select. */
+  kind?: "select" | "query" | "repeat" | "shadow";
+  /** Shared by every line of one recall firing. */
+  turnId?: string;
   at: string;
   bank: string;
   session?: string;
   queryHash: string;
-  /** select: selected | none | fallback. query: chosen | skip | fallback. */
-  outcome: "selected" | "none" | "fallback" | "chosen" | "skip";
-  /** query only: what fired the recall ("turn-start" | "reasoning" | "every-build"). */
+  /** select: selected | none | fallback. query: chosen | skip | fallback. repeat: asked | not-asked |
+      fallback. shadow: answered | fallback. */
+  outcome: string;
+  /** What fired the recall ("turn-start" | "reasoning" | "every-build"). */
   trigger?: string;
   reason?: string;
+  status?: number | null;
+  errorType?: string | null;
   model?: string | null;
   threshold: number;
+  skipAbove?: number;
   elapsedMs?: number;
   requests?: number;
   inputTokens?: number;
-  candidates: Array<{ id: string | null; noul: number | null; selected: boolean; source?: string }>;
+  retries?: number;
+  failedGroups?: number;
+  unanswered?: number;
+  state?: { hash: string; length: number; truncated: boolean };
+  versions?: { questionHash: string; maxMemories: number; maxCandidates: number; poolMaxTokens: number; model: string };
+  candidates: JevLoggedCandidate[];
+  /** query: both orders' vectors as answered, and their average. */
+  probabilities?: { forward: Record<string, number>; reversed: Record<string, number>; average: Record<string, number> };
+  /** select: ids of the server's top recallTopK, what would have been injected without the gate. */
+  counterfactual?: string[];
+  /** repeat: pairs asked, pairs never asked (day or fact type differ), exact duplicates dropped. */
+  pairs?: number;
+  guarded?: number;
+  duplicates?: number;
+  repeats?: Array<{ id: string | null; of: string | null }>;
 };
+
+/** The versions block: a hash of the line's fixed question texts and the gate's shape. */
+export function jevVersions(gate: ResolvedJevRecallGate, questionTexts: string[], model = gate.model) {
+  return {
+    questionHash: sha16(questionTexts.join("\n")),
+    maxMemories: gate.maxMemories,
+    maxCandidates: gate.maxCandidates,
+    poolMaxTokens: gate.poolMaxTokens,
+    model,
+  };
+}
 
 /** Appends one decision line; never throws (logging must not cost the turn). */
 export function logJevRecallDecision(path: string | null, decision: JevRecallDecision, warn?: (m: string) => void): void {

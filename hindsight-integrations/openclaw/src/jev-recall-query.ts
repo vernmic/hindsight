@@ -13,13 +13,14 @@
 // reasoning rebuild, and skip. Exactly one wins, so this is one Choice with an explicit skip option
 // (P02 C-08, C-11/C-15). jev-1.13 leans toward the first option (P03 C-34); the remedy is to reorder
 // and check (C-35), so the Choice is asked twice in one request, options forward and reversed, and
-// the two probability vectors are averaged. Skip injects nothing that turn. Any Jev failure falls
+// the two probability vectors are averaged. Skip wins only when its averaged probability reaches
+// `skipAbove` (12-22 A2/C4: a wrong skip loses every memory, a wrong search is caught by the gate);
+// otherwise the best search option wins. Skip injects nothing that turn. Any Jev failure falls
 // back to the composed message (the gate's rule).
 
 import { createHash } from "node:crypto";
 import {
   askSystemOne,
-  buildJevRecallState,
   type JevDeps,
   type ResolvedJevRecallGate,
   type SystemOneAnswer,
@@ -137,6 +138,8 @@ export const RECALL_QUERY_INSTRUCTIONS =
   RECALL_MEMORY_DESCRIPTION +
   " Which search of that memory would find what helps most with the current task right now? Choose skip only when nothing from earlier conversations could help.";
 export const SKIP_DESCRIPTION = "No search: the current task needs nothing from earlier conversations.";
+/** The fixed question texts of the query Choice (hashed into the decision log's versions). */
+export const QUERY_QUESTION_TEXTS = [RECALL_QUERY_INSTRUCTIONS, SKIP_DESCRIPTION, "Search for: "];
 const MAX_QUERY_OPTION_CHARS = 600;
 const MAX_DERIVATIONS = 6;
 
@@ -196,33 +199,42 @@ export type QueryChoice = {
   choice: QueryCandidate | null;
   /** Each option's probability, averaged over both option orders. */
   probabilities: Record<string, number>;
+  /** The two orders' vectors as answered (options forward with skip last, and reversed). */
+  forward: Record<string, number>;
+  reversed: Record<string, number>;
   model: string | null;
   requests: number;
   inputTokens: number;
   elapsedMs: number;
 };
 
-/** Asks the query Choice both ways round; throws on any failure (caller falls back to the message). */
+/**
+ * Asks the query Choice both ways round over the firing's state; skip only when the averaged
+ * p(skip) >= gate.skipAbove, else the best search option. Throws on any failure (caller falls back
+ * to the message).
+ */
 export async function chooseRecallQuery(
   gate: ResolvedJevRecallGate,
-  task: string,
-  context: string | null | undefined,
+  state: string,
   candidates: QueryCandidate[],
   deps: JevDeps = {}
 ): Promise<QueryChoice> {
   if (candidates.length === 0) throw new Error("no query candidates");
   const keys = [...candidates.map((c) => c.key), "skip"];
   const questions = buildQueryChoiceQuestions(candidates);
-  const reply = await askSystemOne(gate, buildJevRecallState(task, context), questions, deps);
+  const reply = await askSystemOne(gate, state, questions, deps);
   const fwd = readProbabilities(reply.answers.fwd, keys);
   const rev = readProbabilities(reply.answers.rev, keys);
   const probabilities = Object.fromEntries(keys.map((k) => [k, (fwd[k] + rev[k]) / 2]));
-  // Highest average wins; ties keep candidate order (the message first), skip last.
-  let best = keys[0];
-  for (const k of keys) if (probabilities[k] > probabilities[best]) best = k;
+  const skip = probabilities.skip >= gate.skipAbove;
+  // Otherwise the highest-averaged search option; ties keep candidate order (the message first).
+  let best = candidates[0].key;
+  for (const c of candidates) if (probabilities[c.key] > probabilities[best]) best = c.key;
   return {
-    choice: best === "skip" ? null : (candidates.find((c) => c.key === best) ?? null),
+    choice: skip ? null : (candidates.find((c) => c.key === best) ?? null),
     probabilities,
+    forward: fwd,
+    reversed: rev,
     model: reply.model,
     requests: reply.requests,
     inputTokens: reply.inputTokens,

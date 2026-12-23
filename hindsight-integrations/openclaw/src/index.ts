@@ -207,15 +207,28 @@ import { registerSuitRouter } from "./suit-router.js";
 import { injectDirFor, registerInjectFolder, writeInjectError } from "./inject-folder.js";
 import { gatherRecallSources, parseRecallSources } from "./recall-sources.js";
 import {
+  JEV_RECALL_QUESTION,
+  JevTurnBudget,
+  REPEAT_INSTRUCTIONS,
+  buildJevRecallState,
+  jevErrorInfo,
   jevRecallGateActive,
+  jevVersions,
   judgeMemories,
   logJevRecallDecision,
+  memoryAgeDays,
+  memoryForJev,
+  newTurnId,
+  recentConversation,
   resolveJevRecallGate,
-  selectByNoul,
   selectDistinct,
-  buildJevRecallState,
+  sha16,
+  storedAt,
+  utcDay,
+  type ConversationEntry,
 } from "./jev-recall-gate.js";
 import {
+  QUERY_QUESTION_TEXTS,
   RecallTriggerTracker,
   buildQueryCandidates,
   chooseRecallQuery,
@@ -1346,6 +1359,30 @@ export function composeRecallQuery(
   }
 
   return ["Prior context:", contextLines.join("\n"), latest].join("\n\n");
+}
+
+/** User and assistant text of a transcript, cleaned as composeRecallQuery cleans it (the Jev state). */
+export function jevConversationEntries(messages: any[] | undefined): ConversationEntry[] {
+  if (!Array.isArray(messages)) return [];
+  const out: ConversationEntry[] = [];
+  for (const msg of messages) {
+    const role = msg?.role;
+    if (role !== "user" && role !== "assistant") continue;
+    let content = "";
+    if (typeof msg?.content === "string") {
+      content = msg.content;
+    } else if (Array.isArray(msg?.content)) {
+      content = msg.content
+        .filter((block: any) => block?.type === "text" && typeof block?.text === "string")
+        .map((block: any) => block.text)
+        .join("\n");
+    }
+    content = stripMemoryTags(content).trim();
+    content = stripMetadataEnvelopes(content);
+    content = stripRuntimeEnvelope(stripInlineTimestampPrefix(content)).trim();
+    if (content) out.push({ role, text: content });
+  }
+  return out;
 }
 
 export function truncateRecallQuery(query: string, latestQuery: string, maxChars: number): string {
@@ -3459,6 +3496,34 @@ export default function (api: MoltbotPluginAPI) {
           ? Math.max(pluginConfig.recallMaxTokens || 1024, jevGate.poolMaxTokens)
           : pluginConfig.recallMaxTokens || 1024;
 
+        // One firing: one turn id on every log line, one Jev budget across the query choice, the
+        // gate and the repeat check, and one state for all three (12-22 audit items 1, 5, 6).
+        const turnId = newTurnId();
+        const firingNow = new Date();
+        const jevBudget = new JevTurnBudget(jevGate.turnBudgetMs);
+        const jevDeps = { signal: recallLifecycle.signal, budget: jevBudget };
+        const jevState = buildJevRecallState({
+          task: extracted,
+          recent: recentConversation(
+            jevConversationEntries(
+              Array.isArray(event.messages) && event.messages.length ? event.messages : sessionMessages
+            ),
+            extracted
+          ),
+          reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
+          now: firingNow,
+        });
+        const stateInfo = { hash: jevState.hash, length: jevState.length, truncated: jevState.truncated };
+        const lineBase = () => ({
+          turnId,
+          at: new Date().toISOString(),
+          bank: bankId,
+          session: sessionKeyForCache,
+          trigger: recallFire.trigger,
+          threshold: jevGate.threshold,
+          state: stateInfo,
+        });
+
         // Jev chooses the query: the message, topic derivations, new reasoning, or skip.
         let recallQuery = prompt;
         // With the gate on, the message searches as the user wrote it: the earlier turns
@@ -3472,33 +3537,28 @@ export default function (api: MoltbotPluginAPI) {
             derivations: await getTopicDerivations(sessionKeyForCache),
             reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
           });
-          const messageHash = createHash("sha256")
-            .update(prompt.trim().toLowerCase().replace(/\s+/g, " "))
-            .digest("hex")
-            .slice(0, 16);
-          const queryBase = {
+          const messageHash = sha16(prompt.trim().toLowerCase().replace(/\s+/g, " "));
+          const queryBase = () => ({
+            ...lineBase(),
             kind: "query" as const,
-            at: new Date().toISOString(),
-            bank: bankId,
-            session: sessionKeyForCache,
             queryHash: messageHash,
-            trigger: recallFire.trigger,
-            threshold: jevGate.threshold,
-          };
+            skipAbove: jevGate.skipAbove,
+            versions: jevVersions(jevGate, QUERY_QUESTION_TEXTS),
+          });
           try {
-            const picked = await chooseRecallQuery(jevGate, extracted, composedPrompt, queryCandidates, {
-              signal: recallLifecycle.signal,
-            });
+            const picked = await chooseRecallQuery(jevGate, jevState.text, queryCandidates, jevDeps);
             if (!isCurrentRecall()) return;
             logJevRecallDecision(
               jevGate.logPath,
               {
-                ...queryBase,
+                ...queryBase(),
                 outcome: picked.choice ? "chosen" : "skip",
                 model: picked.model,
                 elapsedMs: picked.elapsedMs,
                 requests: picked.requests,
                 inputTokens: picked.inputTokens,
+                unanswered: 0,
+                probabilities: { forward: picked.forward, reversed: picked.reversed, average: picked.probabilities },
                 candidates: [
                   ...queryCandidates.map((c) => ({
                     id: c.key,
@@ -3512,7 +3572,9 @@ export default function (api: MoltbotPluginAPI) {
               (m) => log.warn(m)
             );
             if (!picked.choice) {
-              log.info(`jev recall query: skip (${recallFire.trigger}, bank: ${bankId})`);
+              log.info(
+                `jev recall query: skip at p=${picked.probabilities.skip.toFixed(2)} (${recallFire.trigger}, turn ${turnId}, bank: ${bankId})`
+              );
               return;
             }
             recallQuery =
@@ -3520,7 +3582,7 @@ export default function (api: MoltbotPluginAPI) {
                 ? bareMessage
                 : picked.choice.text.slice(0, recallMaxQueryChars);
             log.info(
-              `jev recall query: ${picked.choice.source} of ${queryCandidates.length} (${recallFire.trigger}, ${picked.elapsedMs}ms, bank: ${bankId})`
+              `jev recall query: ${picked.choice.source} of ${queryCandidates.length} (${recallFire.trigger}, ${picked.elapsedMs}ms, turn ${turnId}, bank: ${bankId})`
             );
           } catch (err) {
             if (!isCurrentRecall()) return;
@@ -3528,16 +3590,19 @@ export default function (api: MoltbotPluginAPI) {
             logJevRecallDecision(
               jevGate.logPath,
               {
-                ...queryBase,
+                ...queryBase(),
                 outcome: "fallback",
                 reason,
+                ...jevErrorInfo(err),
                 candidates: queryCandidates.map((c) => ({ id: c.key, noul: null, selected: c.source === "message", source: c.source })),
               },
               (m) => log.warn(m)
             );
-            log.warn(`jev recall query: ${reason}; searching for the message instead`);
+            log.warn(`jev recall query: ${reason}; searching for the message instead (turn ${turnId})`);
           }
         }
+        // Where the main pool came from: the Jev-chosen query, or the message itself.
+        const queryOrigin = jevGateOn && recallQuery !== bareMessage ? "query" : "message";
 
         // Recall with deduplication: reuse in-flight request for same bank
         const normalizedPrompt = recallQuery.trim().toLowerCase().replace(/\s+/g, " ");
@@ -3594,10 +3659,19 @@ export default function (api: MoltbotPluginAPI) {
         const recallStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
         let response = await recallPromise;
         if (!isCurrentRecall()) return;
+        // Each pooled memory's origin and its position in that server pool (decision log).
+        const primaryResults = response.results ?? [];
+        const poolOrigin = new Map<string, { origin: string; rank: number }>();
+        primaryResults.forEach((r, i) => {
+          if (!poolOrigin.has(r.id)) poolOrigin.set(r.id, { origin: queryOrigin, rank: i });
+        });
         if (messagePromise) {
           const messageResponse = await messagePromise;
           if (!isCurrentRecall()) return;
           if (messageResponse?.results?.length) {
+            messageResponse.results.forEach((r, i) => {
+              if (!poolOrigin.has(r.id)) poolOrigin.set(r.id, { origin: "message", rank: i });
+            });
             // Interleave the two pools so the gate's candidate cap keeps the best of each.
             const merged: typeof response.results = [];
             const seen = new Set<string>();
@@ -3651,35 +3725,59 @@ export default function (api: MoltbotPluginAPI) {
               }).catch(() => [])
             : [];
           if (!isCurrentRecall()) return;
+          const sourcedRank = new Map<string, number>();
+          const perSource = new Map<string, number>();
+          for (const c of sourced) {
+            const n = perSource.get(c.source) ?? 0;
+            perSource.set(c.source, n + 1);
+            if (!sourcedRank.has(c.id)) sourcedRank.set(c.id, n);
+          }
           const serverPool = response.results.slice(0, jevGate.maxCandidates);
           const seenIds = new Set(serverPool.map((r: any) => r.id));
           const extra = sourced.filter((c) => !seenIds.has(c.id) && (seenIds.add(c.id), true));
           const pool = [...serverPool, ...extra.map((c) => c.result as any)];
-          const poolSource = [...serverPool.map(() => "recall"), ...extra.map((c) => c.source)];
-          const decisionBase = {
+          const poolMeta: Array<{ origin: string; rank: number | null }> = [
+            ...serverPool.map((r: any, i: number) => poolOrigin.get(r.id) ?? { origin: queryOrigin, rank: i }),
+            ...extra.map((c) => ({ origin: c.source as string, rank: sourcedRank.get(c.id) ?? null })),
+          ];
+          const memories = pool.map((r: any, i: number) => {
+            const text = String(r.text ?? "");
+            const ageDays = memoryAgeDays(r, firingNow);
+            const at = storedAt(r);
+            return {
+              id: typeof r.id === "string" ? r.id : `#${i}`,
+              text,
+              shown: memoryForJev(text, ageDays),
+              day: at ? utcDay(at) : null,
+              type: typeof r.type === "string" ? r.type : null,
+              ageDays,
+            };
+          });
+          // What the server's top recallTopK would have injected without the gate.
+          const counterfactual = serverOrder.map((r: any) => String(r.id));
+          const candidateBase = (i: number) => ({
+            id: typeof pool[i]?.id === "string" ? pool[i].id : null,
+            textHash: sha16(memories[i].text),
+            ageDays: memories[i].ageDays,
+            serverRank: poolMeta[i]?.rank ?? null,
+            origin: poolMeta[i]?.origin,
+          });
+          const decisionBase = () => ({
+            ...lineBase(),
             kind: "select" as const,
-            at: new Date().toISOString(),
-            bank: bankId,
-            session: resolvedCtxForRecall?.sessionKey,
             queryHash,
-            threshold: jevGate.threshold,
-          };
+            versions: jevVersions(jevGate, [JEV_RECALL_QUESTION]),
+            counterfactual,
+          });
           try {
             const judged = await judgeMemories(
               jevGate,
-              extracted,
-              composedPrompt,
-              pool.map((r: any) => String(r.text ?? "")),
-              { signal: recallLifecycle.signal }
+              jevState.text,
+              memories.map((m) => m.shown),
+              jevDeps
             );
             if (!isCurrentRecall()) return;
-            const distinct = await selectDistinct(
-              jevGate,
-              buildJevRecallState(extracted, composedPrompt),
-              judged.nouls,
-              pool.map((r: any) => String(r.text ?? "")),
-              { signal: recallLifecycle.signal }
-            );
+            const distinct = await selectDistinct(jevGate, jevState.text, judged.nouls, memories, jevDeps);
             if (!isCurrentRecall()) return;
             const picked = distinct.picked;
             const pickedSet = new Set(picked);
@@ -3687,23 +3785,54 @@ export default function (api: MoltbotPluginAPI) {
             logJevRecallDecision(
               jevGate.logPath,
               {
-                ...decisionBase,
+                ...decisionBase(),
                 outcome: results.length ? "selected" : "none",
                 model: judged.model,
                 elapsedMs: judged.elapsedMs,
                 requests: judged.requests,
                 inputTokens: judged.inputTokens,
-                candidates: pool.map((r: any, i: number) => ({
-                  id: typeof r.id === "string" ? r.id : null,
+                retries: judged.retries,
+                failedGroups: judged.failedGroups,
+                unanswered: judged.unanswered,
+                ...(judged.errors[0] ? { status: judged.errors[0].status, errorType: judged.errors[0].errorType } : {}),
+                candidates: pool.map((_r: any, i: number) => ({
+                  ...candidateBase(i),
                   noul: judged.nouls[i],
                   selected: pickedSet.has(i),
-                  source: poolSource[i],
+                  dropReason: distinct.drops[i],
                 })),
               },
               (m) => log.warn(m)
             );
+            logJevRecallDecision(
+              jevGate.logPath,
+              {
+                ...lineBase(),
+                kind: "repeat",
+                queryHash,
+                versions: jevVersions(jevGate, [REPEAT_INSTRUCTIONS]),
+                outcome: distinct.fallbackReason ? "fallback" : distinct.asked ? "asked" : "not-asked",
+                ...(distinct.fallbackReason
+                  ? { reason: distinct.fallbackReason, status: distinct.status, errorType: distinct.errorType }
+                  : {}),
+                model: distinct.model,
+                elapsedMs: distinct.elapsedMs,
+                requests: distinct.requests,
+                inputTokens: distinct.inputTokens,
+                unanswered: distinct.unanswered,
+                pairs: distinct.asked,
+                guarded: distinct.guarded,
+                duplicates: distinct.duplicates,
+                repeats: distinct.repeats.map(({ index, of }) => ({
+                  id: candidateBase(index).id,
+                  of: candidateBase(of).id,
+                })),
+                candidates: [],
+              },
+              (m) => log.warn(m)
+            );
             log.info(
-              `jev recall gate: ${results.length} of ${pool.length} memories kept (threshold ${jevGate.threshold}, ${judged.elapsedMs}ms, bank: ${bankId})`
+              `jev recall gate: ${results.length} of ${pool.length} memories kept (threshold ${jevGate.threshold}, ${judged.elapsedMs}ms, ${distinct.asked} repeat pairs asked, ${distinct.repeats.length} repeats${distinct.fallbackReason ? `, repeat check fell back: ${distinct.fallbackReason}` : ""}, turn ${turnId}, bank: ${bankId})`
             );
             if (results.length === 0) return;
           } catch (err) {
@@ -3713,18 +3842,19 @@ export default function (api: MoltbotPluginAPI) {
             logJevRecallDecision(
               jevGate.logPath,
               {
-                ...decisionBase,
+                ...decisionBase(),
                 outcome: "fallback",
                 reason,
-                candidates: pool.map((r: any) => ({
-                  id: typeof r.id === "string" ? r.id : null,
+                ...jevErrorInfo(err),
+                candidates: pool.map((r: any, i: number) => ({
+                  ...candidateBase(i),
                   noul: null,
                   selected: serverOrder.includes(r),
                 })),
               },
               (m) => log.warn(m)
             );
-            log.warn(`jev recall gate: ${reason}; injecting the server's top ${serverOrder.length} instead`);
+            log.warn(`jev recall gate: ${reason}; injecting the server's top ${serverOrder.length} instead (turn ${turnId})`);
           }
         }
 

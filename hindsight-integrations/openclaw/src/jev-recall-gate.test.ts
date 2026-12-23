@@ -7,6 +7,12 @@ import plugin from "./index.js";
 import {
   JEV_RECALL_QUESTION,
   JevError,
+  REPEAT_INSTRUCTIONS,
+  buildJevRecallState,
+  memoryAgeDays,
+  memoryAgePrefix,
+  memoryForJev,
+  recentConversation,
   JevTurnBudget,
   askSystemOne,
   buildJevRecallQuestions,
@@ -149,7 +155,7 @@ describe("Jev errors, retry and the turn budget", () => {
       const keys = Object.keys(JSON.parse(String(init.body)).questions);
       return keys.includes("m0") ? err(400, "bad") : jevReply(Object.fromEntries(keys.map((k) => [k, 0.8])));
     });
-    const judged = await judgeMemories(gate, "t", null, memories, { fetch: fetchMock as typeof fetch });
+    const judged = await judgeMemories(gate, "t", memories, { fetch: fetchMock as typeof fetch });
     expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
     expect(judged.nouls[0]).toBeNull();
     expect(judged.nouls.at(-1)).toBe(0.8);
@@ -206,21 +212,133 @@ describe("request building and selection", () => {
 
 describe("selectDistinct", () => {
   const gate = resolveJevRecallGate({ apiKey: KEY, maxMemories: 2 }, {});
-  const texts = ["watchdog A", "watchdog A again", "other fact", "third fact"];
-  it("skips a memory Jev calls a repeat of a better one, and fills the cap with the next", async () => {
+  const mem = (id: string, text: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    text,
+    shown: `Stored 2 days ago: ${text}`,
+    day: "2026-12-20",
+    type: "observation",
+    ...extra,
+  });
+  const texts = [mem("a", "watchdog A"), mem("b", "watchdog A again"), mem("c", "other fact"), mem("d", "third fact")];
+  it("skips a memory Jev says adds nothing to a better one, and fills the cap with the next", async () => {
+    const bodies: Array<{ questions: Record<string, { instructions: Record<string, string> }> }> = [];
     const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
-      const keys = Object.keys(JSON.parse(String(init.body)).questions);
+      const body = JSON.parse(String(init.body));
+      bodies.push(body);
+      const keys = Object.keys(body.questions);
       return jevReply(Object.fromEntries(keys.map((k) => [k, k === "r0_1" ? 0.9 : 0.1])));
     });
     const out = await selectDistinct(gate, "state", [0.9, 0.8, 0.7, 0.6], texts, { fetch: fetchMock as typeof fetch });
     expect(out.picked).toEqual([0, 2]);
-    expect(out.repeats).toEqual([1]);
+    expect(out.repeats).toEqual([{ index: 1, of: 0 }]);
+    expect(out.drops).toEqual([null, "repeat:a", null, "cap"]);
+    expect(out.asked).toBe(6);
+    const q = bodies[0].questions.r0_1.instructions;
+    expect(q.task).toBe("Memory B adds nothing that Memory A does not already say.");
+    expect(REPEAT_INSTRUCTIONS).toBe(q.task);
+    expect(q.memory_a).toBe("Stored 2 days ago: watchdog A");
   });
-  it("falls back to the word-overlap selection when Jev fails", async () => {
+  it("falls back to the word-overlap selection when Jev fails, and says why", async () => {
     const out = await selectDistinct(gate, "state", [0.9, 0.8, 0.7], texts, {
-      fetch: (async () => new Response("x", { status: 500 })) as typeof fetch,
+      fetch: (async () => new Response("x", { status: 400 })) as typeof fetch,
     });
     expect(out.picked).toEqual([0, 2]);
+    expect(out.fallbackReason).toBe("Jev HTTP 400");
+    expect(out.status).toBe(400);
+  });
+  it("never asks or drops a pair whose stored day or fact type differ", async () => {
+    const pool = [
+      mem("a", "gateway watchdog restarts the gateway"),
+      mem("b", "gateway watchdog restarts the gateway again", { day: "2026-12-21" }),
+      mem("c", "gateway watchdog restarts the gateway, as a world fact", { type: "world" }),
+    ];
+    const asked: string[] = [];
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const keys = Object.keys(JSON.parse(String(init.body)).questions);
+      asked.push(...keys);
+      return jevReply(Object.fromEntries(keys.map((k) => [k, 0.99])));
+    });
+    const wide = resolveJevRecallGate({ apiKey: KEY, maxMemories: 5 }, {});
+    const out = await selectDistinct(wide, "state", [0.9, 0.8, 0.7], pool, { fetch: fetchMock as typeof fetch });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(asked).toEqual([]);
+    expect([out.asked, out.guarded]).toEqual([0, 3]);
+    expect(out.picked).toEqual([0, 1, 2]);
+    // The word-overlap fallback keeps the same guards.
+    const failed = await selectDistinct(wide, "state", [0.9, 0.8, 0.7, 0.6], [...pool, mem("d", "gateway watchdog restarts the gateway again!")], {
+      fetch: (async () => new Response("x", { status: 500 })) as typeof fetch,
+      sleep: async () => {},
+    });
+    expect(failed.picked).toEqual([0, 1, 2]);
+    expect(failed.drops[3]).toBe("repeat:a");
+  });
+  it("drops exact text duplicates in code, without asking, and labels every other drop", async () => {
+    const pool = [mem("a", "same  fact"), mem("b", "same fact"), mem("c", "low"), mem("d", "silent"), mem("e", "other")];
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const keys = Object.keys(JSON.parse(String(init.body)).questions);
+      return jevReply(Object.fromEntries(keys.map((k) => [k, 0.1])));
+    });
+    const out = await selectDistinct(gate, "state", [0.9, 0.85, 0.2, null, 0.6], pool, { fetch: fetchMock as typeof fetch });
+    expect(out.picked).toEqual([0, 4]);
+    expect(out.drops).toEqual([null, "duplicate-text", "below", "unanswered", null]);
+    expect(out.duplicates).toBe(1);
+    expect(Object.keys(JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body)).questions)).toEqual(["r0_4"]);
+  });
+});
+
+describe("state and memory ages", () => {
+  const user = (text: string) => ({ role: "user" as const, text });
+  const assistant = (text: string) => ({ role: "assistant" as const, text });
+  it("keeps the last 2 exchanges, newest kept, without the current message", () => {
+    const got = recentConversation(
+      [user("first question"), assistant("first answer"), user("second"), assistant("second answer"), user("third"), assistant("third answer"), user("go ahead")],
+      "go ahead"
+    );
+    expect(got.text).toBe("user: second\nassistant: second answer\nuser: third\nassistant: third answer");
+    expect(got.truncated).toBe(false);
+  });
+  it("cuts from the oldest end; the message the cut lands in keeps its tail", () => {
+    const longAnswer = "A".repeat(2000) + " the plan ends with the restart step";
+    const got = recentConversation([user("old question " + "q".repeat(1500)), assistant(longAnswer), user("ok, go ahead")], "ok, go ahead", {
+      maxChars: 1000,
+    });
+    expect(got.truncated).toBe(true);
+    expect(got.text.startsWith("assistant: ...")).toBe(true);
+    expect(got.text.endsWith("the plan ends with the restart step")).toBe(true);
+    expect(got.text).not.toContain("old question");
+    expect(got.text.length).toBeLessThanOrEqual(1000);
+  });
+  it("puts today's date once, the task, the reasoning tail on a reasoning recall, then the conversation", () => {
+    const state = buildJevRecallState({
+      task: "fix it",
+      recent: { text: "user: earlier", truncated: false },
+      reasoning: "R".repeat(2000) + " check the probe",
+      now: new Date("2026-12-22T23:30:00Z"),
+    });
+    expect(state.text.match(/2026-12-22/g)).toHaveLength(1);
+    expect(state.text).toContain("Today's date: 2026-12-22\n\nCurrent task:\nfix it\n\nCurrent step (assistant reasoning):\n...");
+    expect(state.text).toContain("check the probe\n\nRecent conversation:\nuser: earlier");
+    expect(state.truncated).toBe(true);
+    expect(state.hash).toMatch(/^[0-9a-f]{16}$/);
+    expect(state.length).toBe(state.text.length);
+    expect(buildJevRecallState({ task: "t", now: new Date(0) }).text).not.toContain("assistant reasoning");
+  });
+  it("computes a relative age from occurred_start, else mentioned_at, by UTC calendar day", () => {
+    const now = new Date("2026-12-22T01:00:00Z");
+    expect(memoryAgeDays({ occurred_start: "2026-12-19T23:59:00Z", mentioned_at: "2026-12-01T00:00:00Z" }, now)).toBe(3);
+    expect(memoryAgeDays({ mentioned_at: "2026-12-21T23:00:00Z" }, now)).toBe(1);
+    expect(memoryAgeDays({ mentioned_at: "2026-12-22T00:10:00Z" }, now)).toBe(0);
+    expect(memoryAgeDays({ mentioned_at: "2026-12-25T00:00:00Z" }, now)).toBe(0);
+    expect(memoryAgeDays({ mentioned_at: "not a date" }, now)).toBeNull();
+    expect(memoryAgeDays({}, now)).toBeNull();
+    expect([memoryAgePrefix(0), memoryAgePrefix(1), memoryAgePrefix(3), memoryAgePrefix(null)]).toEqual([
+      "Stored today: ",
+      "Stored 1 day ago: ",
+      "Stored 3 days ago: ",
+      "",
+    ]);
+    expect(memoryForJev("fact", 3)).toBe("Stored 3 days ago: fact");
   });
 });
 
@@ -228,7 +346,7 @@ describe("judgeMemories", () => {
   const gate = resolveJevRecallGate({ apiKey: KEY }, {});
   it("posts to /v1/systemone with the state and reads nouls by key", async () => {
     const fetchMock = vi.fn(async () => jevReply({ m0: 0.8, m1: 0.1 }));
-    const judged = await judgeMemories(gate, "fix the gateway", "Prior context: ...", ["one", "two"], { fetch: fetchMock as typeof fetch });
+    const judged = await judgeMemories(gate, "Current task:\nfix the gateway", ["one", "two"], { fetch: fetchMock as typeof fetch });
     expect(judged.nouls).toEqual([0.8, 0.1]);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://openrouter.ai/api/v1/systemone");
@@ -238,9 +356,9 @@ describe("judgeMemories", () => {
     expect(body.questions.m0.instructions.memory).toBe("one");
   });
   it("throws on an HTTP error and on a 200 that carries an error", async () => {
-    await expect(judgeMemories(gate, "t", null, ["a"], { fetch: (async () => new Response("x", { status: 502 })) as typeof fetch })).rejects.toThrow("Jev HTTP 502");
+    await expect(judgeMemories(gate, "t", ["a"], { fetch: (async () => new Response("x", { status: 502 })) as typeof fetch, sleep: async () => {} })).rejects.toThrow("Jev HTTP 502");
     await expect(
-      judgeMemories(gate, "t", null, ["a"], { fetch: (async () => jevReply({}, { error: { code: 500 } })) as typeof fetch })
+      judgeMemories(gate, "t", ["a"], { fetch: (async () => jevReply({}, { error: { code: 500 } })) as typeof fetch })
     ).rejects.toThrow("no answers");
   });
 });
@@ -249,7 +367,8 @@ describe("recall hook with the gate", () => {
   let service: ServiceConfig;
   let hooks: Map<string, Parameters<MoltbotPluginAPI["on"]>[1]>;
   let directory: string;
-  let jevAnswer: () => Response;
+  let jevAnswer: (body: { state: string; questions: Record<string, { instructions: Record<string, string> }> }) => Response;
+  const jevBodies: Array<{ model: string; state: string; questions: Record<string, { instructions: Record<string, string> }> }> = [];
   const ctx: PluginHookAgentContext = {
     agentId: "main",
     sessionKey: "agent:main:telegram:group:-1:topic:9",
@@ -271,15 +390,19 @@ describe("recall hook with the gate", () => {
     directory = mkdtempSync(join(tmpdir(), "hindsight-jev-gate-"));
     hooks = new Map();
     jevAnswer = () => jevReply({ m0: 0.9, m1: 0.2, m2: 0.7, m3: 0.1 });
+    jevBodies.length = 0;
+    clearWisdomCache();
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string | URL) =>
-        String(url).endsWith("/v1/systemone")
-          ? jevAnswer()
-          : new Response(JSON.stringify({ api_version: "0.10.0", features: { store_document_text: true } }), {
-              headers: { "Content-Type": "application/json" },
-            })
-      )
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (!String(url).endsWith("/v1/systemone"))
+          return new Response(JSON.stringify({ api_version: "0.10.0", features: { store_document_text: true } }), {
+            headers: { "Content-Type": "application/json" },
+          });
+        const body = JSON.parse(String(init?.body));
+        jevBodies.push(body);
+        return jevAnswer(body);
+      })
     );
     const api: MoltbotPluginAPI = {
       config: {
@@ -297,7 +420,7 @@ describe("recall hook with the gate", () => {
                 retainQueuePath: join(directory, "queue.jsonl"),
                 logLevel: "error",
                 recallTrigger: "every-build",
-                jevRecallGate: { apiKey: KEY, logPath: logFile(), chooseQuery: false },
+                jevRecallGate: { apiKey: KEY, logPath: logFile(), chooseQuery: false, shadowModel: "" },
               },
             },
           },
@@ -320,7 +443,13 @@ describe("recall hook with the gate", () => {
     vi.unstubAllGlobals();
     rmSync(directory, { recursive: true, force: true });
   });
-  const run = () => hooks.get("before_prompt_build")!({ rawMessage: "How did we fix the gateway liveness?", messages: [] }, ctx);
+  const MSG = "How did we fix the gateway liveness?";
+  const run = (messages: unknown[] = []) => hooks.get("before_prompt_build")!({ rawMessage: MSG, messages }, ctx);
+  const say = (role: string, text: string) => ({ role, content: [{ type: "text", text }] });
+  const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
+  // Answers select questions by key and repeat questions with `repeat`.
+  const answerBy = (select: Record<string, number>, repeat = 0.1) => (body: { questions: Record<string, unknown> }) =>
+    jevReply(Object.fromEntries(Object.keys(body.questions).map((k) => [k, k.startsWith("r") ? repeat : (select[k] ?? 0.1)])));
   const logged = () => readFileSync(logFile(), "utf8").trim().split("\n").map((l) => JSON.parse(l));
 
   it("asks for the wider pool and injects only the memories Jev keeps, best first", async () => {
@@ -352,7 +481,7 @@ describe("recall hook with the gate", () => {
     expect(out.prependContext).toContain("Echo principle");
     expect(out.prependContext).not.toContain("Alpha memory");
     const decision = logged().find((d: { kind: string }) => d.kind === "select");
-    expect(decision.candidates.at(-1)).toEqual(expect.objectContaining({ id: "w-1", selected: true, source: "wisdom" }));
+    expect(decision.candidates.at(-1)).toEqual(expect.objectContaining({ id: "w-1", selected: true, origin: "wisdom", serverRank: 0 }));
   });
 
   it("injects nothing when Jev keeps no memory", async () => {
@@ -372,6 +501,154 @@ describe("recall hook with the gate", () => {
     const [decision] = logged();
     expect(decision.outcome).toBe("fallback");
     expect(decision.reason).toContain("503");
+  });
+
+  it("sends one state: today's date once, the newest 2 exchanges kept, the current message once", async () => {
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    await run([
+      say("user", "very old question about printers"),
+      say("assistant", "old answer"),
+      say("user", "second question"),
+      say("assistant", "second answer"),
+      say("user", "third question"),
+      say("assistant", "B".repeat(4000) + " newest tail of the plan"),
+      say("user", MSG),
+    ]);
+    const state = jevBodies[0].state;
+    expect(state.match(new RegExp(new Date().toISOString().slice(0, 10), "g"))).toHaveLength(1);
+    expect(state.startsWith("Today's date: ")).toBe(true);
+    expect(state).toContain("newest tail of the plan");
+    expect(state).not.toContain("very old question");
+    expect(state).not.toContain("second answer");
+    expect(state.split(MSG)).toHaveLength(2);
+    expect(state.length).toBeLessThan(3_300);
+    // The repeat check gets the same state.
+    expect(new Set(jevBodies.map((b) => b.state)).size).toBe(1);
+    const [select] = logged();
+    expect(select.state).toEqual({ hash: expect.stringMatching(/^[0-9a-f]{16}$/), length: state.length, truncated: true });
+  });
+
+  it("shows each memory with a code-computed age, never a raw date", async () => {
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        { id: "m-a", text: "Alpha memory", type: "observation", mentioned_at: daysAgo(3) },
+        { id: "m-b", text: "Bravo memory", type: "observation", occurred_start: daysAgo(1), mentioned_at: daysAgo(9) },
+        { id: "m-c", text: "Charlie memory", type: "observation" },
+      ],
+    } as never);
+    await run();
+    const qs = jevBodies[0].questions;
+    expect([qs.m0.instructions.memory, qs.m1.instructions.memory, qs.m2.instructions.memory]).toEqual([
+      "Stored 3 days ago: Alpha memory",
+      "Stored 1 day ago: Bravo memory",
+      "Charlie memory",
+    ]);
+    expect(logged()[0].candidates.map((c: { ageDays: number | null }) => c.ageDays)).toEqual([3, 1, null]);
+  });
+
+  it("logs select and repeat lines with one turn id, hashes, ranks, origins, drop reasons and the counterfactual", async () => {
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    await run();
+    const [select, repeat] = logged();
+    expect([select.kind, repeat.kind]).toEqual(["select", "repeat"]);
+    expect(select.turnId).toMatch(/^[0-9a-f]{16}$/);
+    expect(repeat.turnId).toBe(select.turnId);
+    expect(select.counterfactual).toEqual(["m-a", "m-b"]);
+    expect(select.versions).toEqual({
+      questionHash: expect.stringMatching(/^[0-9a-f]{16}$/),
+      maxMemories: 5,
+      maxCandidates: 30,
+      poolMaxTokens: 4096,
+      model: "typesafe/jev-1.13",
+    });
+    expect(select.unanswered).toBe(0);
+    expect(select.candidates[0]).toEqual({
+      id: "m-a",
+      textHash: expect.stringMatching(/^[0-9a-f]{16}$/),
+      ageDays: null,
+      serverRank: 0,
+      origin: "message",
+      noul: 0.9,
+      selected: true,
+      dropReason: null,
+    });
+    expect(select.candidates.map((c: { dropReason: string | null }) => c.dropReason)).toEqual([null, "below", null, "below"]);
+    expect(repeat).toEqual(expect.objectContaining({ outcome: "asked", pairs: 1, guarded: 0, repeats: [] }));
+    expect(repeat.versions.questionHash).not.toBe(select.versions.questionHash);
+    expect(typeof repeat.elapsedMs).toBe("number");
+  });
+
+  it("drops exact duplicates in code and never asks pairs of different days or fact types", async () => {
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        { id: "m-a", text: "The gateway restarts via the watchdog", type: "observation", mentioned_at: daysAgo(2) },
+        { id: "m-b", text: "The gateway restarts via the watchdog", type: "observation", mentioned_at: daysAgo(2) },
+        { id: "m-c", text: "The gateway restarts via the watchdog loop", type: "observation", mentioned_at: daysAgo(5) },
+        { id: "m-d", text: "The gateway restarts via the watchdog script", type: "world", mentioned_at: daysAgo(2) },
+      ],
+    } as never);
+    jevAnswer = answerBy({ m0: 0.9, m1: 0.85, m2: 0.8, m3: 0.75 }, 0.99);
+    const out = (await run()) as { prependContext: string };
+    // Only the select request: no pair qualified for the repeat question.
+    expect(jevBodies).toHaveLength(1);
+    expect(out.prependContext).toContain("watchdog loop");
+    expect(out.prependContext).toContain("watchdog script");
+    const [select, repeat] = logged();
+    expect(select.candidates.map((c: { dropReason: string | null }) => c.dropReason)).toEqual([null, "duplicate-text", null, null]);
+    expect(repeat).toEqual(expect.objectContaining({ outcome: "not-asked", pairs: 0, guarded: 3, duplicates: 1 }));
+  });
+
+  it("drops a repeat Jev confirms and logs which memory it repeats", async () => {
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    jevAnswer = answerBy({ m0: 0.9, m2: 0.7 }, 0.95);
+    const out = (await run()) as { prependContext: string };
+    expect(out.prependContext).not.toContain("Charlie memory");
+    const [select, repeat] = logged();
+    expect(select.candidates[2].dropReason).toBe("repeat:m-a");
+    expect(repeat.repeats).toEqual([{ id: "m-c", of: "m-a" }]);
+    expect(jevBodies[1].questions.r0_2.instructions.task).toBe("Memory B adds nothing that Memory A does not already say.");
+  });
+
+  it("retries a 429 once and injects the answer; never retries a 400", async () => {
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    let calls = 0;
+    jevAnswer = (body) => {
+      calls++;
+      return calls === 1 ? new Response("slow down", { status: 429, headers: { "retry-after": "0" } }) : answerBy({ m0: 0.9, m2: 0.7 })(body);
+    };
+    const out = (await run()) as { prependContext: string };
+    expect(out.prependContext).toContain("Charlie memory");
+    const [select] = logged();
+    expect([select.outcome, select.requests, select.retries]).toEqual(["selected", 2, 1]);
+
+    rmSync(logFile(), { force: true });
+    calls = 0;
+    jevAnswer = () => {
+      calls++;
+      return new Response(JSON.stringify({ error: { code: 400, message: JSON.stringify({ error_type: "invalid_request" }) } }), { status: 400 });
+    };
+    const fallback = (await run()) as { prependContext: string };
+    expect(calls).toBe(1);
+    expect(fallback.prependContext).toContain("Bravo memory");
+    const [failed] = logged();
+    expect([failed.outcome, failed.status, failed.errorType]).toEqual(["fallback", 400, "invalid_request"]);
+    expect(failed.reason).toBe("Jev HTTP 400 (invalid_request)");
+  });
+
+  it("keeps the answers of split groups that succeeded and marks the rest unanswered", async () => {
+    const big = Array.from({ length: 10 }, (_, i) => ({ id: `big-${i}`, text: `Memory ${i} ` + "x".repeat(3900), type: "observation" }));
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({ results: big } as never);
+    jevAnswer = (body) =>
+      "m0" in body.questions ? new Response("bad", { status: 400 }) : answerBy(Object.fromEntries(big.map((_, i) => [`m${i}`, 0.8])))(body);
+    const out = (await run()) as { prependContext: string };
+    expect(out.prependContext).toContain("Memory 9 ");
+    expect(out.prependContext).not.toContain("Memory 0 ");
+    const [select] = logged();
+    expect(select.outcome).toBe("selected");
+    expect(select.failedGroups).toBe(1);
+    expect(select.status).toBe(400);
+    expect(select.candidates[0]).toEqual(expect.objectContaining({ noul: null, dropReason: "unanswered" }));
+    expect(select.unanswered).toBe(select.candidates.filter((c: { noul: number | null }) => c.noul === null).length);
   });
 
   it("keeps the old path when the gate is disabled", async () => {

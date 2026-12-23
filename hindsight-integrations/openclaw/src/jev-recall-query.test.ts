@@ -85,18 +85,27 @@ describe("query candidates and choice", () => {
   it("averages both orders, so a first-option lean alone does not decide", async () => {
     const cands = buildQueryCandidates({ message: "m", derivations: ["t"] });
     const fetchMock = vi.fn(async () => choiceReply({ q0: 0.55, q1: 0.4, skip: 0.05 }, { skip: 0.05, q1: 0.75, q0: 0.2 }));
-    const got = await chooseRecallQuery(gate, "task", null, cands, { fetch: fetchMock as typeof fetch });
+    const got = await chooseRecallQuery(gate, "state", cands, { fetch: fetchMock as typeof fetch });
     expect(got.choice?.key).toBe("q1");
     expect(got.probabilities.q1).toBeCloseTo(0.575);
+    expect(got.forward).toEqual({ q0: 0.55, q1: 0.4, skip: 0.05 });
+    expect(got.reversed).toEqual({ q0: 0.2, q1: 0.75, skip: 0.05 });
   });
-  it("returns null for skip and throws on a missing option", async () => {
+  it("skips only when the averaged p(skip) reaches skipAbove (0.7), else the best search option", async () => {
+    const cands = buildQueryCandidates({ message: "m", derivations: ["t"] });
+    const ask = (g: typeof gate, fwd: Record<string, number>, rev: Record<string, number>) =>
+      chooseRecallQuery(g, "s", cands, { fetch: (async () => choiceReply(fwd, rev)) as typeof fetch });
+    // Plurality skip (0.65) is not enough: the best search option wins.
+    const plural = await ask(gate, { q0: 0.15, q1: 0.2, skip: 0.65 }, { skip: 0.65, q1: 0.2, q0: 0.15 });
+    expect(plural.choice?.key).toBe("q1");
+    expect((await ask(gate, { q0: 0.1, q1: 0.2, skip: 0.7 }, { skip: 0.7, q1: 0.2, q0: 0.1 })).choice).toBeNull();
+    const looser = resolveJevRecallGate({ apiKey: KEY, skipAbove: 0.6 }, {});
+    expect((await ask(looser, { q0: 0.15, q1: 0.2, skip: 0.65 }, { skip: 0.65, q1: 0.2, q0: 0.15 })).choice).toBeNull();
+  });
+  it("throws on a missing option", async () => {
     const cands = buildQueryCandidates({ message: "m" });
-    const skip = await chooseRecallQuery(gate, "t", null, cands, {
-      fetch: (async () => choiceReply({ q0: 0.3, skip: 0.7 }, { skip: 0.6, q0: 0.4 })) as typeof fetch,
-    });
-    expect(skip.choice).toBeNull();
     await expect(
-      chooseRecallQuery(gate, "t", null, cands, { fetch: (async () => choiceReply({ q0: 1 }, { q0: 1 })) as typeof fetch })
+      chooseRecallQuery(gate, "t", cands, { fetch: (async () => choiceReply({ q0: 1 }, { q0: 1 })) as typeof fetch })
     ).rejects.toThrow("missing option skip");
   });
   it("never lets a failing derivations provider cost the turn", async () => {
@@ -116,6 +125,7 @@ describe("recall hook: trigger and Jev query choice", () => {
   let choose: (fwdKeys: string[]) => Response;
   let jevDown = false;
   const queries: Array<Record<string, { criteria: Record<string, string> }>> = [];
+  const states: string[] = [];
   const pool = { results: [{ id: "m-a", text: "Alpha memory", type: "observation" as const }] };
   const logFile = () => join(directory, "jev.jsonl");
   const logged = () => readFileSync(logFile(), "utf8").trim().split("\n").map((l) => JSON.parse(l));
@@ -128,6 +138,7 @@ describe("recall hook: trigger and Jev query choice", () => {
     directory = mkdtempSync(join(tmpdir(), "hindsight-jev-query-"));
     hooks = new Map();
     queries.length = 0;
+    states.length = 0;
     jevDown = false;
     // Default: Jev picks the message.
     choose = (keys) => choiceReply(Object.fromEntries(keys.map((k) => [k, k === "q0" ? 0.8 : 0.1])), Object.fromEntries(keys.map((k) => [k, k === "q0" ? 0.8 : 0.1])));
@@ -137,6 +148,7 @@ describe("recall hook: trigger and Jev query choice", () => {
         if (!String(url).endsWith("/v1/systemone")) return json({ api_version: "0.10.0", features: { store_document_text: true } });
         if (jevDown) return new Response("down", { status: 503 });
         const body = JSON.parse(String(init?.body));
+        states.push(body.state);
         if (body.questions.fwd) {
           queries.push(body.questions);
           return choose(Object.keys(body.questions.fwd.criteria));
@@ -158,7 +170,7 @@ describe("recall hook: trigger and Jev query choice", () => {
                 recallTimeoutMs: 1000,
                 retainQueuePath: join(directory, "queue.jsonl"),
                 logLevel: "error",
-                jevRecallGate: { apiKey: KEY, logPath: logFile() },
+                jevRecallGate: { apiKey: KEY, logPath: logFile(), shadowModel: "" },
                 recallSources: { wisdom: { enabled: false }, thinSubjects: { enabled: false } },
               },
             },
@@ -214,6 +226,46 @@ describe("recall hook: trigger and Jev query choice", () => {
     expect(recall.mock.calls[2][1]).toBe(msg);
     const q = logged().filter((d) => d.kind === "query");
     expect(q.map((d) => d.trigger)).toEqual(["turn-start", "reasoning"]);
+    // The reasoning recall's state carries the reasoning as the current step, for every phase.
+    const reasoningStates = states.filter((st) => st.includes("Current step (assistant reasoning):\ncheck the health probe history"));
+    expect(reasoningStates.length).toBeGreaterThanOrEqual(2);
+    expect(states[0]).not.toContain("Current step");
+  });
+
+  it("shares one turn id across the query, select and repeat lines of a firing, and logs both query vectors", async () => {
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        { id: "m-a", text: "Alpha memory", type: "observation" },
+        { id: "m-b", text: "Bravo memory", type: "observation" },
+      ],
+    } as never);
+    await build([]);
+    const next = "And what about the liveness probe history?";
+    await hooks.get("before_prompt_build")!({ currentUserMessage: next, messages: [user(msg), assistant({ type: "text", text: "reply" }), user(next)] }, ctx);
+    const lines = logged();
+    expect(lines.map((d) => d.kind)).toEqual(["query", "select", "repeat", "query", "select", "repeat"]);
+    expect(new Set(lines.slice(0, 3).map((d) => d.turnId)).size).toBe(1);
+    expect(lines[3].turnId).not.toBe(lines[0].turnId);
+    expect(new Set(lines.slice(0, 3).map((d) => d.state.hash)).size).toBe(1);
+    expect(lines[0].probabilities).toEqual({
+      forward: { q0: 0.8, skip: 0.1 },
+      reversed: { q0: 0.8, skip: 0.1 },
+      average: { q0: 0.8, skip: 0.1 },
+    });
+    expect(lines[0].skipAbove).toBe(0.7);
+    expect(lines[0].versions.questionHash).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it("searches when skip has the plurality but stays under skipAbove", async () => {
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    choose = (keys) => {
+      const p = Object.fromEntries(keys.map((k) => [k, k === "skip" ? 0.6 : 0.4]));
+      return choiceReply(p, p);
+    };
+    const out = (await build([])) as { prependContext: string };
+    expect(out.prependContext).toContain("Alpha memory");
+    expect(recall.mock.calls[0][1]).toBe(msg);
+    expect(logged()[0].outcome).toBe("chosen");
   });
 
   it("injects nothing when Jev chooses skip", async () => {
