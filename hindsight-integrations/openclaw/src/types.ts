@@ -175,6 +175,9 @@ export interface PluginConfig {
   // Inject folder mailbox and heartbeat file, delivered into the next prompt. Default off.
   injectFolder?: import("./inject-folder.js").InjectFolderOptions;
   turnNote?: import("./turn-note.js").TurnNoteOptions;
+  // Jev recall gate: judge a wider recall pool per memory and inject only the useful ones
+  // (maybe none). Default on; inert without an OpenRouter credential.
+  jevRecallGate?: import("./jev-recall-gate.js").JevRecallGateOptions;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
   embedPackagePath?: string; // Local path to hindsight package (e.g. '/path/to/hindsight')

@@ -624,6 +624,23 @@
           "enabled": { "type": "boolean", "default": false }
         }
       },
+      "jevRecallGate": {
+        "type": "object",
+        "description": "Jev recall gate: recall fetches a wider pool (poolMaxTokens), Jev judges each memory with one Noul (would showing it to the assistant working on the current task help rather than distract), and only memories at or above threshold are injected, best first, up to maxMemories - possibly none. Any Jev failure falls back to the server order (recallTopK). Every decision is appended to a JSONL log for threshold refits. Default on; inert without a credential (apiKey or the OPENROUTER_API_KEY environment variable).",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": true },
+          "apiKey": { "type": "string", "description": "OpenRouter key. Default: the OPENROUTER_API_KEY environment variable." },
+          "baseUrl": { "type": "string", "description": "Gateway base; the System One route is <baseUrl>/v1/systemone. Default https://openrouter.ai/api." },
+          "model": { "type": "string", "description": "Default typesafe/jev-1.13." },
+          "threshold": { "type": "number", "minimum": 0, "maximum": 1, "description": "Lowest Noul a memory needs to be injected. Default 0.5." },
+          "maxMemories": { "type": "integer", "minimum": 1, "description": "Most memories injected. Default 5." },
+          "maxCandidates": { "type": "integer", "minimum": 1, "description": "Most pool memories judged. Default 30." },
+          "poolMaxTokens": { "type": "integer", "minimum": 256, "description": "Recall token budget for the pool while the gate is on. Default 4096." },
+          "timeoutMs": { "type": "integer", "minimum": 100, "description": "Jev request timeout. Default 4000." },
+          "logPath": { "type": "string", "description": "Decision log (JSONL). Default <state>/data/hindsight-jev-recall.jsonl." }
+        }
+      },
       "suitRouter": {
         "type": "object",
         "description": "Suit router: one agent serving several desks. <dir>/registry.json maps session keys (exact, then most specific '*' pattern, then '*') to suit directories; a routed session gets the suit's AGENTS.md and SOUL.md appended to its system prompt, its tools.json allowlist, and its MODEL.md 'primary: provider/model'. Subagent sessions are never routed. Default off.",
@@ -925,6 +942,10 @@
     "turnNote": {
       "label": "Turn Note Tool",
       "placeholder": "{ enabled: false }"
+    },
+    "jevRecallGate": {
+      "label": "Jev Recall Gate",
+      "placeholder": "{ enabled: true }"
     },
     "suitRouter": {
       "label": "Suit Router",

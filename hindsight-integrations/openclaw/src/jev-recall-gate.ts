@@ -1,0 +1,238 @@
+// Jev recall gate (12-20 design item 2; Vern 12-22: default on).
+//
+// Recall used to inject the server's top `recallTopK` memories whether or not any of them
+// helps the turn. With the gate on, recall fetches a wider pool and asks Jev (a System One
+// decision model) one Noul per memory, all in one batch over one state: would showing this
+// memory to the assistant doing the current task help it, rather than distract it. Only the
+// memories at or above the threshold are injected, best first, up to `maxMemories`: several,
+// one, or none. The server's own ranking then only has to get a useful memory into the pool.
+//
+// Wire shape: the same per-candidate Noul Hindsight's decision reranker sends (a question's
+// instructions carry the task and the memory; the state carries what is being worked on), on
+// the same gateway route (`<baseUrl>/v1/systemone`). Requests are kept under ~30,000 bytes so
+// the gateway does not switch to its slower long-context mode. Every decision is appended to
+// a JSONL log so the threshold can be refit from real turns.
+//
+// Failure never costs a turn its memories: any Jev error falls back to the server order
+// (`recallTopK`), and the log records why.
+
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+export type JevRecallGateOptions = {
+  /** Default true. */
+  enabled?: boolean;
+  /** Default: the OPENROUTER_API_KEY environment variable of the gateway process. */
+  apiKey?: string;
+  /** Default https://openrouter.ai/api (System One route `/v1/systemone`). */
+  baseUrl?: string;
+  /** Default typesafe/jev-1.13. */
+  model?: string;
+  /** Lowest Noul a memory needs to be injected. Default 0.5. */
+  threshold?: number;
+  /** Most memories injected. Default 5. */
+  maxMemories?: number;
+  /** Most pool memories judged. Default 30. */
+  maxCandidates?: number;
+  /** Recall token budget for the pool (replaces recallMaxTokens while the gate is on). Default 4096. */
+  poolMaxTokens?: number;
+  /** Jev request timeout. Default 4000 ms. */
+  timeoutMs?: number;
+  /** Decision log (JSONL). Default <state>/hindsight-jev-recall.jsonl. */
+  logPath?: string;
+};
+
+export type ResolvedJevRecallGate = Required<Omit<JevRecallGateOptions, "apiKey" | "logPath">> & {
+  apiKey: string | null;
+  logPath: string | null;
+};
+
+export const JEV_RECALL_QUESTION =
+  "Showing this memory to the assistant working on the current task would help it, rather than distract it.";
+
+export const JEV_RECALL_DEFAULTS = {
+  baseUrl: "https://openrouter.ai/api",
+  model: "typesafe/jev-1.13",
+  threshold: 0.5,
+  maxMemories: 5,
+  maxCandidates: 30,
+  poolMaxTokens: 4096,
+  timeoutMs: 4000,
+} as const;
+
+/** Most bytes of one request's JSON body before it is split (gateway long-context switch ~32,000). */
+export const MAX_REQUEST_BYTES = 30_000;
+/** A memory longer than this is cut before it is asked about. */
+export const MAX_MEMORY_CHARS = 4_000;
+const MAX_TASK_CHARS = 4_000;
+const MAX_CONTEXT_CHARS = 6_000;
+
+const num = (v: unknown, ok: (n: number) => boolean, d: number) =>
+  typeof v === "number" && Number.isFinite(v) && ok(v) ? v : d;
+
+/** Plugin config block -> resolved gate. Absent block or absent `enabled` = on. */
+export function resolveJevRecallGate(
+  raw: JevRecallGateOptions | undefined,
+  env: Record<string, string | undefined> = process.env,
+  defaultLogPath: string | null = null
+): ResolvedJevRecallGate {
+  const o = raw && typeof raw === "object" ? raw : {};
+  const key = typeof o.apiKey === "string" && o.apiKey.trim() ? o.apiKey.trim() : env.OPENROUTER_API_KEY?.trim();
+  return {
+    enabled: o.enabled !== false,
+    apiKey: key || null,
+    baseUrl: (typeof o.baseUrl === "string" && o.baseUrl.trim() ? o.baseUrl.trim() : JEV_RECALL_DEFAULTS.baseUrl).replace(/\/+$/, ""),
+    model: typeof o.model === "string" && o.model.trim() ? o.model.trim() : JEV_RECALL_DEFAULTS.model,
+    threshold: num(o.threshold, (n) => n >= 0 && n <= 1, JEV_RECALL_DEFAULTS.threshold),
+    maxMemories: Math.floor(num(o.maxMemories, (n) => n >= 1, JEV_RECALL_DEFAULTS.maxMemories)),
+    maxCandidates: Math.floor(num(o.maxCandidates, (n) => n >= 1, JEV_RECALL_DEFAULTS.maxCandidates)),
+    poolMaxTokens: Math.floor(num(o.poolMaxTokens, (n) => n >= 256, JEV_RECALL_DEFAULTS.poolMaxTokens)),
+    timeoutMs: Math.floor(num(o.timeoutMs, (n) => n >= 100, JEV_RECALL_DEFAULTS.timeoutMs)),
+    logPath: typeof o.logPath === "string" && o.logPath.trim() ? o.logPath.trim() : defaultLogPath,
+  };
+}
+
+/** The gate runs only when it is on and has a credential. */
+export function jevRecallGateActive(gate: ResolvedJevRecallGate | undefined): gate is ResolvedJevRecallGate {
+  return Boolean(gate && gate.enabled && gate.apiKey);
+}
+
+const cap = (text: string, n: number) => (text.length > n ? text.slice(0, n) : text);
+
+/** The shared state: what the assistant is working on now, and the recent turns around it. */
+export function buildJevRecallState(task: string, context: string | null | undefined): string {
+  const t = cap(task.trim(), MAX_TASK_CHARS);
+  const c = context ? cap(context.trim(), MAX_CONTEXT_CHARS) : "";
+  return c && c !== t ? `Current task:\n${t}\n\nRecent conversation:\n${c}` : `Current task:\n${t}`;
+}
+
+type Question = { type: "noul"; instructions: { task: string; memory: string } };
+
+/** One Noul per memory, keyed m0, m1, ... in pool order; the memory rides in its own question. */
+export function buildJevRecallQuestions(memories: string[]): Record<string, Question> {
+  const out: Record<string, Question> = {};
+  memories.forEach((text, i) => {
+    out[`m${i}`] = { type: "noul", instructions: { task: JEV_RECALL_QUESTION, memory: cap(text, MAX_MEMORY_CHARS) } };
+  });
+  return out;
+}
+
+/** Questions grouped so each request body stays under `maxBytes`; never an empty group. */
+export function splitJevRequests(
+  model: string,
+  state: string,
+  questions: Record<string, Question>,
+  maxBytes = MAX_REQUEST_BYTES
+): Array<Record<string, Question>> {
+  const base = Buffer.byteLength(JSON.stringify({ model, state, questions: {} }), "utf8");
+  const groups: Array<Record<string, Question>> = [];
+  let current: Record<string, Question> = {};
+  let used = base;
+  for (const [key, q] of Object.entries(questions)) {
+    const size = Buffer.byteLength(JSON.stringify({ [key]: q }), "utf8");
+    if (Object.keys(current).length && used + size > maxBytes) {
+      groups.push(current);
+      current = {};
+      used = base;
+    }
+    current[key] = q;
+    used += size;
+  }
+  if (Object.keys(current).length) groups.push(current);
+  return groups;
+}
+
+export type JevJudgement = {
+  nouls: Array<number | null>;
+  model: string | null;
+  requests: number;
+  inputTokens: number;
+  elapsedMs: number;
+};
+
+/** Asks every question; throws on any transport, status or envelope failure (caller falls back). */
+export async function judgeMemories(
+  gate: ResolvedJevRecallGate,
+  task: string,
+  context: string | null | undefined,
+  memories: string[],
+  deps: { fetch?: typeof fetch; signal?: AbortSignal } = {}
+): Promise<JevJudgement> {
+  if (!gate.apiKey) throw new Error("no Jev credential");
+  const doFetch = deps.fetch ?? fetch;
+  const state = buildJevRecallState(task, context);
+  const questions = buildJevRecallQuestions(memories);
+  const groups = splitJevRequests(gate.model, state, questions);
+  const started = Date.now();
+  const timeout = AbortSignal.timeout(gate.timeoutMs);
+  const signal = deps.signal ? AbortSignal.any([deps.signal, timeout]) : timeout;
+  const replies = await Promise.all(
+    groups.map(async (group) => {
+      const resp = await doFetch(`${gate.baseUrl}/v1/systemone`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${gate.apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: gate.model, state, questions: group }),
+        signal,
+      });
+      if (!resp.ok) throw new Error(`Jev HTTP ${resp.status}`);
+      const payload = JSON.parse(await resp.text());
+      // A gateway can return 200 with an error object in the body.
+      if (!payload || typeof payload !== "object" || payload.error || !payload.answers) {
+        throw new Error("Jev reply has no answers");
+      }
+      return payload as { answers: Record<string, { noul?: unknown }>; model?: string; usage?: { input_tokens?: number } };
+    })
+  );
+  const nouls: Array<number | null> = memories.map(() => null);
+  let inputTokens = 0;
+  let model: string | null = null;
+  for (const reply of replies) {
+    inputTokens += Number(reply.usage?.input_tokens) || 0;
+    model = model ?? (typeof reply.model === "string" ? reply.model : null);
+    for (const [key, answer] of Object.entries(reply.answers)) {
+      const i = Number(key.slice(1));
+      const v = answer?.noul;
+      if (key.startsWith("m") && Number.isInteger(i) && i >= 0 && i < nouls.length && typeof v === "number" && Number.isFinite(v)) {
+        nouls[i] = Math.min(1, Math.max(0, v));
+      }
+    }
+  }
+  if (nouls.every((n) => n === null)) throw new Error("Jev answered none of the memories");
+  return { nouls, model, requests: groups.length, inputTokens, elapsedMs: Date.now() - started };
+}
+
+/** Pool indices at or above the threshold, best first (ties keep pool order), at most `max`. */
+export function selectByNoul(nouls: Array<number | null>, threshold: number, max: number): number[] {
+  return nouls
+    .map((n, i) => ({ n, i }))
+    .filter((x): x is { n: number; i: number } => x.n !== null && x.n >= threshold)
+    .sort((a, b) => b.n - a.n || a.i - b.i)
+    .slice(0, max)
+    .map((x) => x.i);
+}
+
+export type JevRecallDecision = {
+  at: string;
+  bank: string;
+  session?: string;
+  queryHash: string;
+  outcome: "selected" | "none" | "fallback";
+  reason?: string;
+  model?: string | null;
+  threshold: number;
+  elapsedMs?: number;
+  requests?: number;
+  inputTokens?: number;
+  candidates: Array<{ id: string | null; noul: number | null; selected: boolean; source?: string }>;
+};
+
+/** Appends one decision line; never throws (logging must not cost the turn). */
+export function logJevRecallDecision(path: string | null, decision: JevRecallDecision, warn?: (m: string) => void): void {
+  if (!path) return;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, JSON.stringify(decision) + "\n", "utf8");
+  } catch (err) {
+    warn?.(`jev recall gate: decision log write failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}

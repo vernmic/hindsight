@@ -198,6 +198,13 @@ import { resolveHostStateRoot, resolveRetainQueuePath } from "./host-paths.js";
 import { registerSuitRouter } from "./suit-router.js";
 import { injectDirFor, registerInjectFolder, writeInjectError } from "./inject-folder.js";
 import {
+  jevRecallGateActive,
+  judgeMemories,
+  logJevRecallDecision,
+  resolveJevRecallGate,
+  selectByNoul,
+} from "./jev-recall-gate.js";
+import {
   lifecycleAuthorityFor,
   lifecycleScope as sharedLifecycleScope,
   newLifecycleAuthority,
@@ -2463,6 +2470,8 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
       config.turnNote && typeof config.turnNote === "object"
         ? { enabled: config.turnNote.enabled === true }
         : undefined,
+    jevRecallGate:
+      config.jevRecallGate && typeof config.jevRecallGate === "object" ? { ...config.jevRecallGate } : undefined,
     turnMiddleAgeTurns:
       Number.isInteger(config.turnMiddleAgeTurns) && config.turnMiddleAgeTurns! >= 1
         ? config.turnMiddleAgeTurns
@@ -3300,6 +3309,20 @@ export default function (api: MoltbotPluginAPI) {
 
         debug(`[Hindsight] Auto-recall for bank ${bankId}, full query:\n---\n${prompt}\n---`);
 
+        // Jev recall gate: a wider pool, judged per memory after recall (jev-recall-gate.ts).
+        const gateStateRoot = currentLifecycle().stateRoot;
+        const jevGate = resolveJevRecallGate(
+          pluginConfig.jevRecallGate,
+          process.env,
+          gateStateRoot
+            ? join(gateStateRoot, "data", "hindsight-jev-recall.jsonl")
+            : join(homedir(), ".openclaw", "data", "hindsight-jev-recall.jsonl")
+        );
+        const jevGateOn = jevRecallGateActive(jevGate);
+        const recallMaxTokens = jevGateOn
+          ? Math.max(pluginConfig.recallMaxTokens || 1024, jevGate.poolMaxTokens)
+          : pluginConfig.recallMaxTokens || 1024;
+
         // Recall with deduplication: reuse in-flight request for same bank
         const normalizedPrompt = prompt.trim().toLowerCase().replace(/\s+/g, " ");
         const queryHash = createHash("sha256").update(normalizedPrompt).digest("hex").slice(0, 16);
@@ -3314,7 +3337,7 @@ export default function (api: MoltbotPluginAPI) {
           recallPromise = client.recall(
             {
               query: prompt,
-              maxTokens: pluginConfig.recallMaxTokens || 1024,
+              maxTokens: recallMaxTokens,
               budget: pluginConfig.recallBudget,
               types: pluginConfig.recallTypes,
               preferObservations: pluginConfig.preferObservations,
@@ -3356,9 +3379,73 @@ export default function (api: MoltbotPluginAPI) {
           `[Hindsight] Raw recall response (${response.results.length} results before topK):\n${response.results.map((r: any, i: number) => `  [${i}] score=${r.score?.toFixed(3) ?? "n/a"} type=${r.type ?? "n/a"}: ${JSON.stringify(r.content ?? r.text ?? r).substring(0, 200)}`).join("\n")}`
         );
 
-        const results = pluginConfig.recallTopK
+        const serverOrder = pluginConfig.recallTopK
           ? response.results.slice(0, pluginConfig.recallTopK)
           : response.results;
+        let results = serverOrder;
+        if (jevGateOn) {
+          const pool = response.results.slice(0, jevGate.maxCandidates);
+          const decisionBase = {
+            at: new Date().toISOString(),
+            bank: bankId,
+            session: resolvedCtxForRecall?.sessionKey,
+            queryHash,
+            threshold: jevGate.threshold,
+          };
+          try {
+            const judged = await judgeMemories(
+              jevGate,
+              extracted,
+              composedPrompt,
+              pool.map((r: any) => String(r.text ?? "")),
+              { signal: recallLifecycle.signal }
+            );
+            if (!isCurrentRecall()) return;
+            const picked = selectByNoul(judged.nouls, jevGate.threshold, jevGate.maxMemories);
+            const pickedSet = new Set(picked);
+            results = picked.map((i) => pool[i]);
+            logJevRecallDecision(
+              jevGate.logPath,
+              {
+                ...decisionBase,
+                outcome: results.length ? "selected" : "none",
+                model: judged.model,
+                elapsedMs: judged.elapsedMs,
+                requests: judged.requests,
+                inputTokens: judged.inputTokens,
+                candidates: pool.map((r: any, i: number) => ({
+                  id: typeof r.id === "string" ? r.id : null,
+                  noul: judged.nouls[i],
+                  selected: pickedSet.has(i),
+                })),
+              },
+              (m) => log.warn(m)
+            );
+            log.info(
+              `jev recall gate: ${results.length} of ${pool.length} memories kept (threshold ${jevGate.threshold}, ${judged.elapsedMs}ms, bank: ${bankId})`
+            );
+            if (results.length === 0) return;
+          } catch (err) {
+            if (!isCurrentRecall()) return;
+            const reason = err instanceof Error ? err.message : String(err);
+            results = serverOrder;
+            logJevRecallDecision(
+              jevGate.logPath,
+              {
+                ...decisionBase,
+                outcome: "fallback",
+                reason,
+                candidates: pool.map((r: any) => ({
+                  id: typeof r.id === "string" ? r.id : null,
+                  noul: null,
+                  selected: serverOrder.includes(r),
+                })),
+              },
+              (m) => log.warn(m)
+            );
+            log.warn(`jev recall gate: ${reason}; injecting the server's top ${serverOrder.length} instead`);
+          }
+        }
 
         debug(
           `[Hindsight] After topK (${pluginConfig.recallTopK ?? "unlimited"}): ${results.length} results injected`
