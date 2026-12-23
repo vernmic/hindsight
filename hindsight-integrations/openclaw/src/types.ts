@@ -118,15 +118,25 @@ export type PluginHookEndedTranscript =
 
 /** Async enrichment sidecar (port of workspace/skills/astinus/enrich.py). Default off. */
 export type EnrichSidecarOptions = {
+  /** Default ON (2026-12-22). */
   enabled?: boolean;
   maxAgeHours?: number;
   topicsCap?: number;
   banks?: Array<{ bank: string; cap: number }>;
   timeoutMs?: number;
+  /** Trigger rules (feature register L6; enrich-trigger.ts). */
+  debounceMs?: number;
+  maxConcurrent?: number;
+  deltaTurns?: number;
+  deskOnly?: boolean;
 };
 
 export interface PluginConfig {
   enrichSidecar?: EnrichSidecarOptions;
+  /** Pressure pause (L11): recall, inject drain and enrich pause near the context limit. Default ON. */
+  pressurePause?: import("./pressure-pause.js").PressurePauseOptions;
+  /** Sidecar-written query derivations per ledger topic (12-20 Q4), read by recall. Default ON. */
+  topicDerivations?: import("./topic-derivations.js").TopicDerivationsOptions;
   /**
    * Mission for the Reflect operation. Stamped onto the bank's `reflect_mission`
    * field via createBank() on first use. Has no effect on retain or recall.

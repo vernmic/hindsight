@@ -344,11 +344,16 @@
       },
       "enrichSidecar": {
         "type": "object",
-        "description": "Async post-turn enrichment (port of the astinus enrich sidecar). Writes the per-session inject file the host reads next turn. Default off; turn it on only with passProviders set.",
+        "description": "Async post-turn enrichment (port of the astinus enrich sidecar). Writes the per-session inject file the inject folder delivers next turn, labelled as background information. Desk chats only, 90 s per-session debounce, at most 6 runs in flight, fires on topic novelty from the session ledger. Synthesis uses passProviders (without them the raw hits are written). Default ON.",
         "properties": {
           "enabled": {
-            "type": "boolean"
+            "type": "boolean",
+            "default": true
           },
+          "debounceMs": { "type": "number", "description": "Per-session debounce. Default 90000." },
+          "maxConcurrent": { "type": "number", "description": "Runs in flight across sessions. Default 6." },
+          "deltaTurns": { "type": "number", "description": "Classified turns looked back for topic novelty. Default 8." },
+          "deskOnly": { "type": "boolean", "description": "Only agent:main:main and main-agent telegram/dashboard sessions. Default true." },
           "maxAgeHours": {
             "type": "number"
           },
@@ -616,6 +621,25 @@
           "keyedMaxAgeHours": { "type": "number", "description": "Keyed per-session files older than this are deleted unread. Default 6." }
         }
       },
+      "pressurePause": {
+        "type": "object",
+        "description": "Pressure pause: while the context engine's last assembled view of a chat is at or above pauseAtPressure of its token budget, recall, the inject-folder drain and enrich add nothing to it. Default ON.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": true },
+          "pauseAtPressure": { "type": "number", "minimum": 0, "maximum": 1, "description": "Default 0.8." }
+        }
+      },
+      "topicDerivations": {
+        "type": "object",
+        "description": "After a desk turn, passProviders write about perTopic uncorrelated search queries for each live ledger topic that has none; stored on the topic (static once set) and read by recall as query candidates. Default ON.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": true },
+          "perTopic": { "type": "number", "description": "Queries per topic. Default 3." },
+          "maxTopicsPerRun": { "type": "number", "description": "Topics derived per turn. Default 2." }
+        }
+      },
       "turnNote": {
         "type": "object",
         "description": "turn_note tool: the model keeps one note per turn (repeat calls replace it, 2 KB cap, clipped with a notice); turn_middle redaction prints the newest note of a redacted span in its tombstone, and a copy is kept in an existing session ledger. Default off.",
@@ -664,7 +688,15 @@
   "uiHints": {
     "enrichSidecar": {
       "label": "Enrich Sidecar",
-      "placeholder": "default off (needs passProviders)"
+      "placeholder": "{ enabled: true } (synthesis needs passProviders)"
+    },
+    "pressurePause": {
+      "label": "Pressure Pause",
+      "placeholder": "{ enabled: true, pauseAtPressure: 0.8 }"
+    },
+    "topicDerivations": {
+      "label": "Topic Derivations",
+      "placeholder": "{ enabled: true, perTopic: 3 }"
     },
     "daemonIdleTimeout": {
       "label": "Daemon Idle Timeout",

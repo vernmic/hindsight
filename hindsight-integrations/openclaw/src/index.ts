@@ -182,13 +182,18 @@ import {
   type EnrichServed,
 } from "./enrich-sidecar.js";
 import {
+  getCachedLedger,
   ledgerEligible,
   ledgerPathUnder,
   markEnrichServed,
   pruneEnrichServed,
   readEnrichServed,
   readLiveTopicsDetail,
+  readTopicDelta,
 } from "./session-ledger.js";
+import { EnrichTrigger, isDeskSession as isDeskSessionKey, resolveEnrichTrigger } from "./enrich-trigger.js";
+import { isRecallPaused } from "./pressure-pause.js";
+import { resolveTopicDerivations, runTopicDerivations } from "./topic-derivations.js";
 import {
   createTurnNoteTool,
   TURN_NOTE_PROMPT_GUIDANCE,
@@ -204,6 +209,10 @@ import {
   type LifecycleAuthority,
 } from "./lifecycle-authority.js";
 const inflightRecalls = new Map<string, Promise<RecallResponse>>();
+// Enrich trigger state (L6: per-session debounce, runs in flight) and the topics whose derivations
+// are being written. Module scope, like the old plugin's spawn maps; reset on restart.
+const enrichTrigger = new EnrichTrigger();
+const derivationsInFlight = new Set<string>();
 
 // Lightweight bank-scoped facade over HindsightClient. Created per-request via
 // getClientForContext() so hook bodies can keep their bankId-implicit style
@@ -2543,6 +2552,17 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
         ? config.retainQueueFlushIntervalMs
         : undefined,
     senderPrefixPattern,
+    // Enrich sidecar (L6), pressure pause (L11), topic derivations (12-20 Q4): objects pass
+    // through; each module resolves its own defaults (all default ON since 2026-12-22). Before
+    // this line enrichSidecar was dropped here, so enrich could not be turned on from config.
+    enrichSidecar:
+      config.enrichSidecar && typeof config.enrichSidecar === "object" ? config.enrichSidecar : undefined,
+    pressurePause:
+      config.pressurePause && typeof config.pressurePause === "object" ? config.pressurePause : undefined,
+    topicDerivations:
+      config.topicDerivations && typeof config.topicDerivations === "object"
+        ? config.topicDerivations
+        : undefined,
     // Context engine admission overrides: only the typed, supported fields survive; absent ->
     // undefined, so applyMarks keeps DEFAULT_MARKS_POLICY. (e8cb's loader dropped this field too,
     // which left its configured knobs unreachable; review 9 R9.1.)
@@ -3119,6 +3139,7 @@ export default function (api: MoltbotPluginAPI) {
       on: (event, handler) => onScoped(event, handler as any),
       getOptions: () => lifecycle.config?.injectFolder,
       log,
+      isPaused: (key) => isRecallPaused(hostStateRoot, key, lifecycle.config?.pressurePause).paused,
     });
 
     // Auto-recall: Inject relevant memories before agent processes the message
@@ -3191,6 +3212,15 @@ export default function (api: MoltbotPluginAPI) {
         // Skip auto-recall when disabled (agent has its own recall tool)
         if (!pluginConfig.autoRecall) {
           debug("[Hindsight] Auto-recall disabled via config, skipping");
+          return;
+        }
+
+        // Pressure pause (L11): near the context limit, add no recalled memory.
+        const recallPause = isRecallPaused(hostStateRoot, ctx?.sessionKey, lifecycle.config?.pressurePause);
+        if (recallPause.paused) {
+          log.info(
+            `[Hindsight] recall paused: context pressure ${recallPause.pressure?.toFixed(2)} session=${ctx?.sessionKey}`
+          );
           return;
         }
 
@@ -3991,11 +4021,62 @@ ${memoriesFormatted}
       }
     };
 
-    // Async enrichment (port of enrich.py; default off). Fire-and-forget: a slow bank or model
-    // must never delay the next turn, and a failure here must never fail the hook.
+    // Async enrichment (port of enrich.py; default ON since 2026-12-22). Fire-and-forget: a slow
+    // bank or model must never delay the next turn, and a failure here must never fail the hook.
+    // Trigger rules (L6) and the pressure pause (L11) decide whether a run starts; topic
+    // derivations (12-20 Q4) are written for live topics that have none, whether or not it does.
     const runEnrichAfterTurn = async (event: any, ctx?: PluginHookAgentContext): Promise<void> => {
       const sidecar = resolveEnrichConfig(pluginConfig.enrichSidecar);
       if (!sidecar.enabled) return;
+      const enrichKey = String((ctx as { sessionKey?: string } | undefined)?.sessionKey ?? "");
+      const trigger = resolveEnrichTrigger(pluginConfig.enrichSidecar);
+      if (trigger.deskOnly && !isDeskSessionKey(enrichKey)) return;
+      const pause = isRecallPaused(hostStateRoot, enrichKey, lifecycle.config?.pressurePause);
+      if (pause.paused) {
+        log.info(`[Hindsight] enrich paused: context pressure ${pause.pressure?.toFixed(2)} session=${enrichKey}`);
+        return;
+      }
+      const passProvidersForEnrich = Array.isArray(pluginConfig.passProviders)
+        ? pluginConfig.passProviders.filter(
+            (p): p is PassProvider =>
+              !!p && typeof p.url === "string" && typeof p.model === "string" && typeof p.apiKey === "string"
+          )
+        : [];
+      const derivations = resolveTopicDerivations(pluginConfig.topicDerivations);
+      const ledgerDb = enrichKey ? getCachedLedger(enrichKey) : undefined;
+      if (derivations.enabled && ledgerDb && passProvidersForEnrich.length > 0) {
+        void runTopicDerivations({
+          db: ledgerDb,
+          sessionKey: enrichKey,
+          cfg: derivations,
+          inFlight: derivationsInFlight,
+          log: (m) => log.warn(m),
+          llm: async (system, user) => {
+            const res = await callLlm(passProvidersForEnrich, system, user, {
+              log: debug,
+              timeoutMs: sidecar.timeoutMs,
+            });
+            if (!res.ok) throw new Error("no provider answered");
+            return { text: res.text, model: res.model };
+          },
+        })
+          .then((r) => {
+            if (r.written.length) log.info(`[Hindsight] topic derivations written: ${r.written.join(", ")} session=${enrichKey}`);
+          })
+          .catch(() => {});
+      }
+      const decision = enrichTrigger.decide(
+        enrichKey,
+        trigger,
+        enrichKey ? readTopicDelta(enrichKey, trigger.deltaTurns) : null
+      );
+      if (!decision.run) {
+        debug(`[Hindsight] enrich skipped (${decision.reason}) session=${enrichKey}`);
+        return;
+      }
+      log.info(
+        `[Hindsight] enrich fire (${decision.reason}; novel: ${decision.novel.join(", ") || "none"}; top ${decision.top ?? "-"}) session=${enrichKey}`
+      );
       try {
         const msgs = Array.isArray(event?.messages) ? event.messages : [];
         let lastUser = "";
@@ -4011,7 +4092,7 @@ ${memoriesFormatted}
                 : "";
           if (lastUser.trim()) break;
         }
-        const sessionKey = String((ctx as { sessionKey?: string } | undefined)?.sessionKey ?? "");
+        const sessionKey = enrichKey;
         let liveTopics: Array<{ slug: string; label: string; digest: string }> = [];
         try {
           liveTopics = sessionKey ? readLiveTopicsDetail(sessionKey, sidecar.topicsCap) : [];
@@ -4025,12 +4106,7 @@ ${memoriesFormatted}
           mark: (pairs) => markEnrichServed(sessionKey, pairs),
           prune: (slugs) => pruneEnrichServed(sessionKey, slugs),
         };
-        const providers = Array.isArray(pluginConfig.passProviders)
-          ? pluginConfig.passProviders.filter(
-              (p): p is PassProvider =>
-                !!p && typeof p.url === "string" && typeof p.model === "string" && typeof p.apiKey === "string"
-            )
-          : [];
+        const providers = passProvidersForEnrich;
         const enrichRoot = typeof hostStateRoot === "string" ? hostStateRoot : "";
         if (!enrichRoot) return;
         const gather = createHindsightGather({
@@ -4040,6 +4116,9 @@ ${memoriesFormatted}
         const outcome = await runEnrichSidecar(
           {
             root: enrichRoot,
+            // The reader's own mailbox (inject-folder injectDirFor against the agent workspace),
+            // so the writer and the reader can never disagree on the folder.
+            injectDir: injectDirFor(lifecycle.config?.injectFolder, (ctx as { workspaceDir?: string } | undefined)?.workspaceDir),
             sessionKey: sessionKey || "",
             topics: [],
             lastUserMessage: lastUser,
@@ -4068,9 +4147,11 @@ ${memoriesFormatted}
             },
           }
         );
-        debug("[Hindsight] enrich " + outcome.status + (outcome.path ? " -> " + outcome.path : ""));
+        log.info("[Hindsight] enrich " + outcome.status + (outcome.path ? " -> " + outcome.path : "") + " session=" + enrichKey);
       } catch (e) {
         log.warn("[Hindsight] enrich error: " + String((e as Error)?.message ?? e));
+      } finally {
+        enrichTrigger.done();
       }
     };
 
