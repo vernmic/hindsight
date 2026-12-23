@@ -97,6 +97,8 @@ export function registerRememberTrigger(params: {
   getOptions: () => RememberOptions | undefined;
   /** The user's message with channel envelopes removed. */
   cleanText: (text: string) => string;
+  /** The user's message for this prompt build (hosts that send only `prompt` need extraction). */
+  userText?: (event: any) => string | null | undefined;
   /** Bank and client for this session, or null when Hindsight does not serve it. */
   resolveTarget: (ctx: any) => Promise<RememberTarget | null>;
   log: Logger;
@@ -110,20 +112,34 @@ export function registerRememberTrigger(params: {
     const sessionKey: string | undefined =
       ctx?.sessionKey || (typeof event?.sessionKey === "string" ? event.sessionKey : undefined);
     if (!sessionKey || /:(?:heartbeat|cron)(?::|$)/.test(sessionKey)) return undefined;
-    const raw =
+    const direct =
       typeof event?.currentUserMessage === "string" && event.currentUserMessage.trim()
         ? event.currentUserMessage
         : typeof event?.rawMessage === "string"
           ? event.rawMessage
           : "";
+    // OC2 12-22: chat.send runs carry only the assembled `prompt`; the host's extraction (the same
+    // one recall uses) finds the user's message in it without reading injected notes or memories.
+    const raw = direct || (params.userText?.(event) ?? "") || "";
     if (!raw) return undefined;
     let content: string | null;
+    let cleaned = "";
     try {
-      content = parseRememberRequest(params.cleanText(raw));
-    } catch {
+      cleaned = params.cleanText(raw);
+      content = parseRememberRequest(cleaned);
+    } catch (error) {
+      params.log.warn(`[remember] ${sessionKey}: parse failed: ${String(error)}`);
       return undefined;
     }
-    if (!content) return undefined;
+    if (!content) {
+      // A mention that is not a request shape: logged so missed requests can be tuned.
+      if (/\b(?:remember|memori[sz]e|forget)\b/i.test(raw)) {
+        params.log.info(
+          `[remember] ${sessionKey}: mention not taken as a request (cleaned ${cleaned.length} chars: ${JSON.stringify(cleaned.slice(0, 120))})`
+        );
+      }
+      return undefined;
+    }
     const hash = contentHash(content);
     const cacheKey = `${sessionKey}::${hash}`;
     const cached = results.get(cacheKey);

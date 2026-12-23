@@ -3206,6 +3206,7 @@ export default function (api: MoltbotPluginAPI) {
       getOptions: () => (lifecycle.config || pluginConfig).remember,
       cleanText: (text) =>
         stripRuntimeEnvelope(stripInlineTimestampPrefix(stripMetadataEnvelopes(text))),
+      userText: (event) => extractRecallQuery(undefined, typeof event?.prompt === "string" ? event.prompt : undefined),
       log,
       resolveTarget: async (ctx) => {
         const config = lifecycle.config || pluginConfig;
