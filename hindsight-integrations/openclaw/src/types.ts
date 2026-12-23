@@ -261,6 +261,7 @@ export interface PluginConfig {
   skipStatelessSessions?: boolean; // When true (default), stateless sessions also skip recall. When false, they recall but never retain.
   retainQualityGate?: boolean; // When true, skip retain for low-signal turns via a regex classifier (retain-quality-gate.ts). Default: false.
   skipOperationalSessions?: boolean; // When true (default), cron and heartbeat sessions (agent:<id>:(cron|heartbeat):...) skip recall and retain. When false, they are handled like any other session.
+  skipInternalSessions?: boolean; // When true (default), host-internal sessions (agent:<id>:internal-session-effects:...) skip recall, Jev and enrich. Desk, DM and subagent sessions are unaffected.
   /** Derive isHeartbeat from the session key when the host does not send it. Leave off for hosts that send isHeartbeat; set true where the host never sends it. */
   deriveHeartbeatFromSessionKey?: boolean;
   debug?: boolean; // Enable debug logging (default: false)

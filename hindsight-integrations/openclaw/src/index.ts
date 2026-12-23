@@ -36,6 +36,7 @@ import {
 } from "./tools.js";
 import {
   compileSessionPatterns,
+  isInternalSessionEffectsKey,
   isOperationalSessionKey,
   matchesSessionPattern,
 } from "./session-patterns.js";
@@ -2824,6 +2825,7 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
     retainQualityGate: config.retainQualityGate === true,
     retainReleaseFailedHeads: config.retainReleaseFailedHeads === true,
     skipOperationalSessions: config.skipOperationalSessions !== false,
+    skipInternalSessions: config.skipInternalSessions !== false,
     // New host: commitTurn carries no isHeartbeat, so derive it from the session key when asked.
     deriveHeartbeatFromSessionKey: config.deriveHeartbeatFromSessionKey === true,
     debug: config.debug ?? false,
@@ -3513,6 +3515,14 @@ export default function (api: MoltbotPluginAPI) {
 
         // Session pattern filtering
         const sessionKey = ctx?.sessionKey;
+        // Host-internal sessions (Skill Workshop reviews, one-shot model runs) make no recall
+        // and no Jev call. Default on; skipInternalSessions: false restores them.
+        const internalSessionKey =
+          sessionKey ?? (typeof event?.sessionKey === "string" ? event.sessionKey : undefined);
+        if (pluginConfig.skipInternalSessions && isInternalSessionEffectsKey(internalSessionKey)) {
+          debug(`[Hindsight] Skipping recall: host-internal session '${internalSessionKey}'`);
+          return;
+        }
         if (sessionKey) {
           if (isActiveMemoryChildSession(sessionKey)) {
             debug(`[Hindsight] Skipping recall: Active Memory child turn '${sessionKey}'`);
@@ -4866,9 +4876,13 @@ export default function (api: MoltbotPluginAPI) {
     // Trigger rules (L6) and the pressure pause (L11) decide whether a run starts; topic
     // derivations (12-20 Q4) are written for live topics that have none, whether or not it does.
     const runEnrichAfterTurn = async (event: any, ctx?: PluginHookAgentContext): Promise<void> => {
+      const enrichKey = String((ctx as { sessionKey?: string } | undefined)?.sessionKey ?? "");
+      if (pluginConfig.skipInternalSessions && isInternalSessionEffectsKey(enrichKey)) {
+        debug(`[Hindsight] Skipping enrich: host-internal session '${enrichKey}'`);
+        return;
+      }
       const sidecar = resolveEnrichConfig(pluginConfig.enrichSidecar);
       if (!sidecar.enabled) return;
-      const enrichKey = String((ctx as { sessionKey?: string } | undefined)?.sessionKey ?? "");
       const trigger = resolveEnrichTrigger(pluginConfig.enrichSidecar);
       if (trigger.deskOnly && !isDeskSessionKey(enrichKey)) return;
       const pause = isRecallPaused(hostStateRoot, enrichKey, lifecycle.config?.pressurePause);
