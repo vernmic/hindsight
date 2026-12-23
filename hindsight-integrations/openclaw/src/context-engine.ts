@@ -363,6 +363,16 @@ export type ContextEngineOptions = {
    * one of them must not queue the same turn again: the queue row already carries the content.
    */
   heldLegacyIds?: (sessionKey: string) => string[];
+  /** The reset window a turn being committed ran in; stored with its range (`PendingRange.resetId`). */
+  resetIdForTurn?: (turn: CommittedTurnRef) => Promise<string | undefined>;
+};
+
+/** The committed turn as `resetIdForTurn` needs it; `endSeq` is its last transcript seq. */
+export type CommittedTurnRef = {
+  sessionKey: string;
+  sessionId?: string;
+  agentId?: string;
+  endSeq: number;
 };
 
 export type LedgerWriter = {
@@ -846,6 +856,15 @@ async function commitTurn(
     })
     .map((m) => ({ role: (m as { role: string }).role, content: messageText(m) }))
     .filter((m) => m.content.length > 0);
+  const windowResetId =
+    heartbeat || endSeq === null
+      ? undefined
+      : await options.resetIdForTurn?.({
+          sessionKey: key,
+          sessionId: params.sessionId,
+          agentId: params.admission?.agentId,
+          endSeq,
+        });
   const now = Date.now();
   // R27.1: the duplicate decision and the append are one synchronous read-modify-write. A retry
   // that overlapped this one across the awaited ledger load (in any engine copy in this process)
@@ -864,7 +883,11 @@ async function commitTurn(
     // durable-advancement candidate after setting contextEngineTurn, and may also commit an
     // accepted turn only after the capture was already recorded or delivered. A commit for the
     // same logicalTurnId therefore either supersedes the pending capture or finds it settled.
-    const capturePending = s.pendingLegacy.some((item) => item.id === advancementKey);
+    const capture = s.pendingLegacy.find((item) => item.id === advancementKey);
+    const capturePending = capture !== undefined;
+    // The host may commit a turn as late as the start of the next run, after a /new. The capture
+    // was made when the turn ended, so its window is the turn's own.
+    const resetId = capture ? capture.resetId : windowResetId;
     const captureInFlight = capturePending && heldCaptureIds.includes(advancementKey);
     const captureSettled =
       s.deliveredCaptureIds.includes(advancementKey) || captureInFlight;
@@ -909,6 +932,7 @@ async function commitTurn(
               key: advancementKey,
               // Owner tag: a detached predecessor close may deliver only its own work.
               ...(typeof params.sessionId === "string" ? { sessionId: params.sessionId } : {}),
+              ...(resetId !== undefined ? { resetId } : {}),
             },
             (m) => log.warn(m)
           )
@@ -971,7 +995,7 @@ export function registerHindsightContextEngine(
   pass: Pick<
     ContextEngineOptions,
     "turnMiddleAgeTurns" | "passProviders" | "retainScope" | "getPromptCapture" |
-    "deriveHeartbeatFromSessionKey" | "heldLegacyIds"
+    "deriveHeartbeatFromSessionKey" | "heldLegacyIds" | "resetIdForTurn"
   > = {}
 ): boolean {
   const register = api.registerContextEngine;

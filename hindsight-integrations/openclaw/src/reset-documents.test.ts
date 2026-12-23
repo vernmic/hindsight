@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import registerPlugin, { readResetWindow, type TranscriptPageReader } from "./index.js";
+import registerPlugin, {
+  readResetWindow,
+  resetIdForCommittedTurn,
+  type TranscriptPageReader,
+} from "./index.js";
+import { loadSessionState } from "./session-state.js";
 import type { MoltbotPluginAPI, PluginHookAgentContext, ServiceConfig } from "./types.js";
 
 // #4622: `/new` and `/reset` keep the OpenClaw session id and only write a boundary
@@ -11,12 +16,15 @@ import type { MoltbotPluginAPI, PluginHookAgentContext, ServiceConfig } from "./
 
 /** A session transcript as OpenClaw's reset-window reader sees it. */
 class FakeTranscript {
-  private entries: { entryId: string; message: unknown }[] = [];
+  private entries: { entryId: string; seq: number; message: unknown }[] = [];
   private resetAt = 0;
   private nextId = 1;
 
   append(...messages: unknown[]): void {
-    for (const message of messages) this.entries.push({ entryId: `e${this.nextId++}`, message });
+    for (const message of messages) {
+      const seq = this.nextId++;
+      this.entries.push({ entryId: `e${seq}`, seq, message });
+    }
   }
 
   reset(): void {
@@ -51,15 +59,30 @@ afterEach(async () => {
   await service?.stop();
   service = undefined;
   vi.unstubAllGlobals();
+  // Windows cannot delete an open database. The engine loads its ledger lazily, so this import
+  // gets the same copy.
+  (await import("./session-ledger.js")).closeAllLedgers();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 type Handler = (event: unknown, ctx?: PluginHookAgentContext) => unknown;
 type Retained = { content: string; document_id: string };
 
-async function loadPlugin(extraConfig: Record<string, unknown> = {}) {
+type CommittingEngine = { commitTurn(params: unknown): Promise<{ status: string }> };
+type PluginHost = {
+  /** The host's state directory: with it (and `durableTurns`) turns are durable work items. */
+  stateRoot?: string;
+  register?: typeof registerPlugin;
+};
+
+function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "hindsight-reset-"));
   dirs.push(dir);
+  return dir;
+}
+
+async function loadPlugin(extraConfig: Record<string, unknown> = {}, host: PluginHost = {}) {
+  const dir = tempDir();
   const retained: Retained[] = [];
   vi.stubGlobal(
     "fetch",
@@ -91,7 +114,8 @@ async function loadPlugin(extraConfig: Record<string, unknown> = {}) {
     })
   );
   const hooks = new Map<string, Handler>();
-  const api: MoltbotPluginAPI = {
+  let engine: (() => unknown) | undefined;
+  const api = {
     config: {
       plugins: {
         entries: {
@@ -111,17 +135,21 @@ async function loadPlugin(extraConfig: Record<string, unknown> = {}) {
         },
       },
     },
-    registerService: (registered) => {
+    ...(host.stateRoot ? { runtime: { state: { resolveStateDir: () => host.stateRoot } } } : {}),
+    registerContextEngine: (_id: string, factory: () => unknown) => {
+      engine = factory;
+    },
+    registerService: (registered: ServiceConfig) => {
       service = registered;
     },
-    on: (name, handler) => {
+    on: (name: string, handler: unknown) => {
       hooks.set(name, handler as Handler);
     },
     logger: { info: () => {}, warn: () => {}, error: () => {} },
-  };
-  registerPlugin(api);
+  } as unknown as MoltbotPluginAPI;
+  (host.register ?? registerPlugin)(api);
   await service!.start();
-  return { hooks, retained };
+  return { hooks, retained, engine: () => engine!() as CommittingEngine };
 }
 
 const ctx = {
@@ -140,11 +168,20 @@ const turn = (n: string) => [
 ];
 
 /** One agent turn: the host saves it, then fires agent_end with the full history. */
-async function runTurn(hooks: Map<string, Handler>, history: unknown[], n: string) {
+async function runTurn(
+  hooks: Map<string, Handler>,
+  history: unknown[],
+  n: string,
+  extraCtx: Record<string, unknown> = {}
+) {
   const messages = turn(n);
   transcript.append(...messages);
   history.push(...messages);
-  await hooks.get("agent_end")!({ success: true, messages: [...history] }, ctx);
+  await hooks.get("agent_end")!({ success: true, messages: [...history] }, {
+    ...ctx,
+    runId: `run-${n}`,
+    ...extraCtx,
+  } as PluginHookAgentContext);
 }
 
 describe("retain after /new or /reset (#4622)", () => {
@@ -209,20 +246,180 @@ describe("retain after /new or /reset (#4622)", () => {
   });
 });
 
+// The retain above works from the transcript, so it can ask the host where the window starts. A
+// durable turn is delivered from the session state, maybe after another /new or a restart, when
+// the host only knows the newest window.
+describe("durable turns keep the document of the window they ran in", () => {
+  const key = ctx.sessionKey!;
+  const durable = { durableTurns: true };
+  /** Capture ids of the turns whose text reached the server. */
+  const sentIds = (retained: Retained[]) =>
+    [
+      ...retained
+        .map((r) => r.content)
+        .join("\n")
+        .matchAll(/question (\d+)/g),
+    ].map((m) => `run-${m[1]}`);
+  const settled = async (root: string, retained: Retained[], count: number) => {
+    await vi.waitFor(() => {
+      expect(retained).toHaveLength(count);
+      expect(loadSessionState(root, key).deliveredCaptureIds).toHaveLength(
+        sentIds(retained).length
+      );
+    });
+    return loadSessionState(root, key);
+  };
+
+  it("sends a turn captured before /new to the old document and later turns to the new one", async () => {
+    const root = tempDir();
+    const { hooks, retained } = await loadPlugin(
+      { ...durable, retainEveryNTurns: 3 },
+      { stateRoot: root }
+    );
+    const history: unknown[] = [];
+    await runTurn(hooks, history, "1");
+    await runTurn(hooks, history, "2");
+    expect(retained).toHaveLength(0);
+    transcript.reset();
+    await runTurn(hooks, history, "3");
+
+    // The closed window goes out whole; the turn after /new still waits for its cadence.
+    let state = await settled(root, retained, 1);
+    expect(retained[0].document_id).toBe(sessionDoc);
+    expect(sentIds(retained)).toEqual(["run-1", "run-2"]);
+    expect(state.deliveredCaptureIds).toEqual(["run-1", "run-2"]);
+    expect(state.pendingLegacy.map((item) => [item.id, item.resetId])).toEqual([["run-3", "e5"]]);
+
+    await runTurn(hooks, history, "4");
+    await runTurn(hooks, history, "5");
+    state = await settled(root, retained, 2);
+    expect(retained[1].document_id).toBe(`${sessionDoc}:reset:e5`);
+    expect(sentIds(retained)).toEqual(["run-1", "run-2", "run-3", "run-4", "run-5"]);
+    expect(state.deliveredCaptureIds).toEqual(sentIds(retained));
+    expect(state.pendingLegacy).toEqual([]);
+  });
+
+  it("knows the old window after another reset and a restart into a fresh module copy", async () => {
+    const root = tempDir();
+    const config = { ...durable, retainEveryNTurns: 2 };
+    const before = await loadPlugin(config, { stateRoot: root });
+    const history: unknown[] = [];
+    transcript.append(...turn("0"));
+    transcript.reset();
+    await runTurn(before.hooks, history, "1");
+    expect(before.retained).toHaveLength(0);
+    await service!.stop();
+
+    transcript.reset();
+    vi.resetModules();
+    const { default: register } = await import("./index.js");
+    const after = await loadPlugin(config, { stateRoot: root, register });
+    await runTurn(after.hooks, history, "2");
+    // session_end closes what is left below the cadence, each turn in its own document.
+    await after.hooks.get("session_end")!({ sessionId: "s1", sessionKey: key, reason: "new" }, ctx);
+
+    const state = await settled(root, after.retained, 2);
+    expect(after.retained.map((r) => [r.document_id, sentIds([r])])).toEqual([
+      [`${sessionDoc}:reset:e3`, ["run-1"]],
+      [`${sessionDoc}:reset:e5`, ["run-2"]],
+    ]);
+    expect(state.deliveredCaptureIds).toEqual(["run-1", "run-2"]);
+    expect(state.pendingLegacy).toEqual([]);
+  });
+
+  it("leaves a turn pending, not delivered, when its batch is not sent", async () => {
+    const root = tempDir();
+    const { hooks, retained } = await loadPlugin(
+      // Only assistant text is retained, so a turn without any has nothing to send.
+      { ...durable, retainRoles: ["assistant"] },
+      { stateRoot: root }
+    );
+    const silent = { role: "user", content: "question 1" };
+    transcript.append(silent);
+    await hooks.get("agent_end")!({ success: true, messages: [silent] }, {
+      ...ctx,
+      runId: "run-1",
+    } as PluginHookAgentContext);
+    transcript.reset();
+    await runTurn(hooks, [silent], "2");
+
+    await vi.waitFor(() =>
+      expect(loadSessionState(root, key).deliveredCaptureIds).toEqual(["run-2"])
+    );
+    expect(retained.map((r) => r.document_id)).toEqual([`${sessionDoc}:reset:e2`]);
+    expect(loadSessionState(root, key).pendingLegacy.map((item) => item.id)).toEqual(["run-1"]);
+  });
+
+  it("commits a turn into the window it ran in, also when the commit arrives after /new", async () => {
+    const root = tempDir();
+    const { hooks, retained, engine } = await loadPlugin(durable, { stateRoot: root });
+    const commit = (n: string, start: number) =>
+      engine().commitTurn({
+        sessionKey: key,
+        sessionId: "s1",
+        advancementKey: `turn-${n}`,
+        admission: { rawSeq: start, agentId: "main" },
+        terminal: { rawSeq: start + 1, generation: "g" },
+        messages: turn(n),
+      });
+    const owned = (n: string) => ({
+      contextEngineTurn: { enginePluginId: "hindsight-openclaw", logicalTurnId: `turn-${n}` },
+    });
+    const history: unknown[] = [];
+    transcript.append(...turn("0"));
+    transcript.reset();
+    // The host accepted turn 1 but still owes its commit when the user resets.
+    await runTurn(hooks, history, "1", owned("1"));
+    transcript.reset();
+    transcript.append(...turn("2"));
+    expect(await commit("1", 3)).toEqual({ status: "committed" });
+    expect(await commit("2", 5)).toEqual({ status: "committed" });
+    expect(
+      loadSessionState(root, key).pendingRetain.map((range) => [range.key, range.resetId])
+    ).toEqual([
+      ["turn-1", "e3"],
+      ["turn-2", "e5"],
+    ]);
+
+    await hooks.get("session_end")!({ sessionId: "s1", sessionKey: key, reason: "new" }, ctx);
+    await vi.waitFor(() => expect(loadSessionState(root, key).pendingRetain).toEqual([]));
+    expect(retained.map((r) => [r.document_id, sentIds([r])])).toEqual([
+      [`${sessionDoc}:reset:e3`, ["run-1"]],
+      [`${sessionDoc}:reset:e5`, ["run-2"]],
+    ]);
+  });
+
+  it("does not give a turn the id of a window that started after it", async () => {
+    const load = async () => transcript.read;
+    const ref = { sessionKey: key, sessionId: "s1", agentId: "main" };
+    transcript.append(...turn("1"));
+    expect(await resetIdForCommittedTurn({ ...ref, endSeq: 2 }, load)).toBeUndefined();
+    transcript.reset();
+    transcript.append(...turn("2"));
+    expect(await resetIdForCommittedTurn({ ...ref, endSeq: 4 }, load)).toBe("e3");
+    expect(await resetIdForCommittedTurn({ ...ref, endSeq: 2 }, load)).toBeUndefined();
+  });
+});
+
 describe("readResetWindow", () => {
   const load = async () => transcript.read;
 
   it("names no reset while the session was never reset", async () => {
     transcript.append(...turn("1"));
-    expect(await readResetWindow(ctx, 10, load)).toEqual({ resetId: undefined, messageCount: 2 });
+    expect(await readResetWindow(ctx, 10, load)).toEqual({
+      resetId: undefined,
+      messageCount: 2,
+      firstSeq: 1,
+    });
   });
 
   it("counts the window only when it read all of it", async () => {
     transcript.append(...turn("1"));
     transcript.reset();
     transcript.append(...turn("2"), ...turn("3"));
-    expect(await readResetWindow(ctx, 10, load)).toEqual({ resetId: "e3", messageCount: 4 });
-    expect(await readResetWindow(ctx, 2, load)).toEqual({ resetId: "e3", messageCount: undefined });
+    const window = { resetId: "e3", firstSeq: 3 };
+    expect(await readResetWindow(ctx, 10, load)).toEqual({ ...window, messageCount: 4 });
+    expect(await readResetWindow(ctx, 2, load)).toEqual({ ...window, messageCount: undefined });
   });
 
   it("gives up, keeping the old behaviour, when it cannot place the reset", async () => {

@@ -12,7 +12,7 @@ import {
   type HindsightClientOptions,
   type MinScores,
 } from "@vectorize-io/hindsight-client";
-import { RetainQueue, sameCommittedWork } from "./retain-queue.js";
+import { RetainQueue, sameCommittedWork, type RetainCompletionAction } from "./retain-queue.js";
 import { isTurnOwnedByEngine } from "./engine-compat.js";
 import {
   appendPendingLegacy,
@@ -23,6 +23,7 @@ import {
 import {
   createRetainTransport,
   reconcileRetainQueue,
+  retainTargetFingerprint,
   type RetainTransport,
 } from "./retain-delivery.js";
 import { createMemoryProviderRuntime } from "./memory-provider.js";
@@ -174,7 +175,11 @@ function captureHookLifecycle(): { signal: AbortSignal | undefined; isCurrent: (
 // In-flight recall deduplication: concurrent recalls for the same bank reuse one promise
 import type { RecallResponse } from "./types.js";
 import { qualityGateSkipReason } from "./retain-quality-gate.js";
-import { marksPolicyFromConfig, registerHindsightContextEngine } from "./context-engine.js";
+import {
+  marksPolicyFromConfig,
+  registerHindsightContextEngine,
+  type CommittedTurnRef,
+} from "./context-engine.js";
 import { callLlm, type PassProvider } from "./pass-provider.js";
 import {
   createHindsightGather,
@@ -484,7 +489,16 @@ const skipHindsightTurnBySession = new Map<string, IdentitySkipReason>();
 const documentSequenceBySession = new Map<string, number>();
 // The reset window the last agent_end retained into, per session key. session_end
 // flushes those same turns, after the host may already have opened the next window.
+// Durable turns do not use it: each one stores its own window (PendingRange.resetId).
 const resetIdBySession = new Map<string, string | undefined>();
+
+/** The messages one retain sends, all from one reset window and so for one document. */
+type RetainBatch = {
+  messages: any[];
+  resetId: string | undefined;
+  /** Durable turns: the work this retain settles once the server confirms it. */
+  marker?: NonNullable<RetainCompletionAction["marker"]>;
+};
 
 // Random token minted once per host process and mixed into fallback (non-append)
 // document ids. `documentSequenceBySession` lives only in memory, so it restarts
@@ -603,6 +617,9 @@ export async function flushRetainQueue(
       activeClient = currentLifecycle().client;
     }
     if (!activeClient && !transportOverride) return;
+    // Rows queued before /version answered carry a per-turn document id; the probe above or an
+    // earlier one has since said whether the API appends.
+    if (lifecycle.supportsUpdateModeAppend) activeQueue.useSessionDocuments();
     const transport =
       transportOverride ?? createRetainTransport(activeClient!, getActiveApiEndpoint(), USER_AGENT);
     const completed = await reconcileRetainQueue({
@@ -714,7 +731,7 @@ export async function sessionEndMessages(
 
 /** One page of OpenClaw's `readSessionTranscriptVisibleMessageDelta`, as far as we use it. */
 type TranscriptPage =
-  | { kind: "page"; entries: readonly { entryId: string }[]; hasMore: boolean }
+  | { kind: "page"; entries: readonly { entryId: string; seq?: number }[]; hasMore: boolean }
   | { kind: "reset" | "unavailable" | "missing" };
 export type TranscriptPageReader = (params: {
   agentId?: string;
@@ -750,6 +767,8 @@ export interface ResetWindow {
   resetId: string | undefined;
   /** Messages in the window; `undefined` when there are more than were read. */
   messageCount: number | undefined;
+  /** Transcript seq of the window's first message, when the host reports it. */
+  firstSeq?: number;
 }
 
 /**
@@ -788,11 +807,27 @@ export async function readResetWindow(
     return {
       resetId: windowStart === transcript.entries[0]?.entryId ? undefined : windowStart,
       messageCount: window.hasMore ? undefined : window.entries.length,
+      firstSeq: window.entries[0]?.seq,
     };
   } catch (error) {
     debug(`[Hindsight Hook] Could not read the reset window: ${error}`);
     return undefined;
   }
+}
+
+/**
+ * The reset id of the window a committed turn ran in. OpenClaw drains commits it still owes at the
+ * start of the next run, so a `/new` may lie between the turn and its commit: a turn that ends
+ * before the current window starts is not given that window's id. The reader cannot name an older
+ * window, so such a turn falls back to the session document.
+ */
+export async function resetIdForCommittedTurn(
+  turn: CommittedTurnRef,
+  load?: () => Promise<TranscriptPageReader | undefined>
+): Promise<string | undefined> {
+  const window = await readResetWindow(turn, 1, load);
+  if (window?.firstSeq !== undefined && turn.endSeq < window.firstSeq) return undefined;
+  return window?.resetId;
 }
 
 export function formatCurrentTimeForRecall(date = new Date()): string {
@@ -2192,6 +2227,17 @@ function getActiveApiEndpoint(): { apiUrl: string | null; apiToken: string | nul
   return { apiUrl: lifecycle.hindsightServer?.getBaseUrl() ?? null, apiToken: null };
 }
 
+/**
+ * The destination of a retain queued while there is no client: the configured external API, which
+ * is what the client will be built from. Undefined when none is configured (the local daemon's URL
+ * is not known before it starts) or its token is an unresolved SecretRef (#6201).
+ */
+function configuredTargetFingerprint(): string | undefined {
+  const { apiUrl, apiToken } = detectExternalApi(currentLifecycle().config ?? undefined);
+  if (!apiUrl || (apiToken !== null && typeof apiToken !== "string")) return undefined;
+  return retainTargetFingerprint(apiUrl, apiToken);
+}
+
 function sameEndpoint(a: string | null | undefined, b: string | null | undefined): boolean {
   return (a ?? "").replace(/\/+$/, "") === (b ?? "").replace(/\/+$/, "");
 }
@@ -2331,10 +2377,12 @@ const CAPABILITY_PROBE_RETRY_DELAY_MS = 1000;
  * the right call when we can't be sure.
  *
  * Only a missing answer is retried, up to `attempts` tries: a 4xx or a parsed
- * payload is the server's answer. The (re)connect callers pass 3, like the
- * health check before them, because one blip there used to leave append off
- * until restart (#7066). The per-retain and queue-flush callers keep 1: they
- * run again on the next turn or timer, and retries would stall a turn.
+ * payload is the server's answer. A lazy (re)connect passes 3, like the health
+ * check before it, because one blip there used to leave append off until
+ * restart (#7066). The per-retain and queue-flush callers keep 1: they run
+ * again on the next turn or timer, and retries would stall a turn. start()
+ * keeps 1 too: it blocks until init is done, on the host's start limit, and
+ * those same callers recover append after it.
  */
 export async function fetchHindsightApiCapabilities(
   apiUrl: string,
@@ -2894,6 +2942,7 @@ export default function (api: MoltbotPluginAPI) {
           (lifecycle.queue?.pendingForSession(sessionKey) ?? []).flatMap(
             (item) => item.completion?.marker?.legacyIds ?? []
           ),
+        resetIdForTurn: (turn) => resetIdForCommittedTurn(turn),
       }
     );
 
@@ -2925,6 +2974,10 @@ export default function (api: MoltbotPluginAPI) {
           lifecycle.generation === startGeneration &&
           lifecycle.serviceController === serviceController &&
           !serviceController.signal.aborted;
+        // One try per probe: start() blocks and the host limits how long it may take. Without an
+        // answer append support stays "unanswered", and the next retain or queue flush asks again.
+        const probeCapabilitiesOnce = (apiUrl: string, apiToken: string | null) =>
+          detectAppendCapability(apiUrl, apiToken, startIsCurrent, serviceController.signal, 1);
         log.info("service.start invoked");
         debug("[Hindsight] Service start called - beginning heavy initialization...");
 
@@ -3007,12 +3060,7 @@ export default function (api: MoltbotPluginAPI) {
               // External API mode - check health, skip daemon startup
               debug("[Hindsight] External API mode - skipping local daemon...");
               await checkExternalApiHealth(externalApi.apiUrl, externalApi.apiToken);
-              await detectAppendCapability(
-                externalApi.apiUrl,
-                externalApi.apiToken,
-                startIsCurrent,
-                serviceController.signal
-              );
+              await probeCapabilitiesOnce(externalApi.apiUrl, externalApi.apiToken);
               if (!startIsCurrent()) return;
 
               // Initialize client for external API
@@ -3066,12 +3114,7 @@ export default function (api: MoltbotPluginAPI) {
               // The daemon is a Hindsight API like any other: probe it for the
               // same capabilities as an external one, or retains here silently
               // fall back to per-turn document ids. (#3686)
-              await detectAppendCapability(
-                lifecycle.hindsightServer.getBaseUrl(),
-                null,
-                startIsCurrent,
-                serviceController.signal
-              );
+              await probeCapabilitiesOnce(lifecycle.hindsightServer.getBaseUrl(), null);
               if (!startIsCurrent()) return;
 
               // Initialize client pointed at the local daemon URL
@@ -3122,12 +3165,7 @@ export default function (api: MoltbotPluginAPI) {
           if (externalApi.apiUrl && lifecycle.isInitialized) {
             try {
               await checkExternalApiHealth(externalApi.apiUrl, externalApi.apiToken);
-              await detectAppendCapability(
-                externalApi.apiUrl,
-                externalApi.apiToken,
-                startIsCurrent,
-                serviceController.signal
-              );
+              await probeCapabilitiesOnce(externalApi.apiUrl, externalApi.apiToken);
               debug("[Hindsight] External API is healthy");
               return;
             } catch (error) {
@@ -3148,12 +3186,7 @@ export default function (api: MoltbotPluginAPI) {
               // Same re-probe the external branch does after its health check:
               // the daemon may have been restarted (SIGUSR1) onto a different
               // embed version since we last looked. (#3686)
-              await detectAppendCapability(
-                lifecycle.hindsightServer.getBaseUrl(),
-                null,
-                startIsCurrent,
-                serviceController.signal
-              );
+              await probeCapabilitiesOnce(lifecycle.hindsightServer.getBaseUrl(), null);
               debug("[Hindsight] Daemon is healthy");
               return;
             }
@@ -3181,12 +3214,7 @@ export default function (api: MoltbotPluginAPI) {
             lifecycle.usingExternalApi = true;
 
             await checkExternalApiHealth(externalApi.apiUrl, externalApi.apiToken);
-            await detectAppendCapability(
-              externalApi.apiUrl,
-              externalApi.apiToken,
-              startIsCurrent,
-              serviceController.signal
-            );
+            await probeCapabilitiesOnce(externalApi.apiUrl, externalApi.apiToken);
             if (!startIsCurrent()) return;
 
             lifecycle.clientOptions = buildClientOptions(
@@ -3224,12 +3252,7 @@ export default function (api: MoltbotPluginAPI) {
             });
 
             await lifecycle.hindsightServer.start();
-            await detectAppendCapability(
-              lifecycle.hindsightServer.getBaseUrl(),
-              null,
-              startIsCurrent,
-              serviceController.signal
-            );
+            await probeCapabilitiesOnce(lifecycle.hindsightServer.getBaseUrl(), null);
             if (!startIsCurrent()) return;
 
             lifecycle.clientOptions = { baseUrl: lifecycle.hindsightServer.getBaseUrl() };
@@ -4340,12 +4363,10 @@ export default function (api: MoltbotPluginAPI) {
           : [];
         let messagesToRetain = allMessages;
         let retainFullWindow = false;
-        // Owned-work delivery (9c76cbda9): what this retain drains, cleared from the session
-        // state by the completion writer once the server confirms the retain.
-        let markerAdvance: { seq: number; hashes: string[]; generation: string | null } | null =
-          null;
-        let drainedRanges: Array<{ start: number; end: number; key?: string }> = [];
-        let drainedLegacyIds: string[] = [];
+        // Owned-work delivery (9c76cbda9): one batch per reset window, each cleared from the
+        // session state by the completion writer once the server confirms its retain.
+        const batches: RetainBatch[] = [];
+        let stateGeneration: string | null = null;
 
         if (markerSessionKey && durableStateRoot) {
           // Every un-retained turn is a durable work item tagged with its owner - committed
@@ -4355,6 +4376,11 @@ export default function (api: MoltbotPluginAPI) {
           const ownedByEngine = isTurnOwnedByEngine(ctx);
           const endedSessionId =
             force && typeof event?.sessionId === "string" ? event.sessionId : undefined;
+          // The window this turn ran in, stored with its capture. Read before the state document,
+          // so nothing awaits between loading that and writing the capture.
+          const captureResetId = force
+            ? undefined
+            : (await readResetWindow(resolvedCtxForRetain, 1))?.resetId;
           // R27.3: strict - a corrupt or unreconciled document throws here (caught below), so
           // nothing is captured, submitted or overwritten until it is reconciled.
           let state = loadSessionState(durableStateRoot, markerSessionKey, true);
@@ -4404,6 +4430,7 @@ export default function (api: MoltbotPluginAPI) {
                     ...(typeof ctx?.sessionId === "string" ? { sessionId: ctx.sessionId } : {}),
                     messages: turnMessages,
                     at: Date.now(),
+                    ...(captureResetId !== undefined ? { resetId: captureResetId } : {}),
                   },
                   (m) => log.warn(m)
                 ),
@@ -4439,10 +4466,9 @@ export default function (api: MoltbotPluginAPI) {
             }
             pendingRanges = pendingRanges.filter((range) => range.messages.length > 0);
           }
-          // Work older than DURABLE_STUCK_MS drains below cadence; unstamped ranges count as
+          // Work older than DURABLE_STUCK_MS drains below cadence; unstamped ranges (at 0) count as
           // stuck. Age only speeds delivery of work that exists - it never settles a turn.
-          const isStuck = (at: number | undefined) =>
-            typeof at !== "number" || Date.now() - at > DURABLE_STUCK_MS;
+          const isStuck = (at: number) => Date.now() - at > DURABLE_STUCK_MS;
           const pendingLegacy = state.pendingLegacy.filter(
             (item) =>
               ownedByCaller(item.sessionId) &&
@@ -4454,40 +4480,70 @@ export default function (api: MoltbotPluginAPI) {
             debug(`[Hindsight Hook] owned work: nothing deliverable for ${markerSessionKey}`);
             return;
           }
-          const stuckPending = [...pendingRanges, ...pendingLegacy].some((w) => isStuck(w.at));
-          const pendingTurns =
-            pendingLegacy.length +
-            pendingRanges.flatMap((r) => r.messages).filter((m: any) => m?.role === "user").length;
-          if (!force && !stuckPending && pendingTurns < retainEveryN) {
-            debug(
-              `[Hindsight Hook] owned work: ${pendingTurns}/${retainEveryN} un-retained turns - holding`
+          // Deliver in capture order; ranges written before the stamp sort first. Turns are
+          // grouped by the window stored with them, never by the host's current one: trimming to
+          // that window cut turns whose ids the marker then still settled as delivered.
+          const work = [
+            ...pendingRanges.map((range) => ({
+              at: range.at ?? 0,
+              resetId: range.resetId,
+              messages: range.messages,
+              turns: range.messages.filter((m: any) => m?.role === "user").length,
+              range,
+              legacyId: undefined,
+            })),
+            ...pendingLegacy.map((item) => ({
+              at: item.at,
+              resetId: item.resetId,
+              messages: item.messages,
+              turns: 1,
+              range: undefined,
+              legacyId: item.id,
+            })),
+          ].sort((a, b) => a.at - b.at);
+          for (const resetId of new Set(work.map((w) => w.resetId))) {
+            const group = work.filter((w) => w.resetId === resetId);
+            const turns = group.reduce((sum, w) => sum + w.turns, 0);
+            // A window that a reset has closed gets no more turns, so waiting for the cadence
+            // would only leave its last turns to the age backstop.
+            const closed = resetId !== captureResetId;
+            if (!force && !closed && turns < retainEveryN && !group.some((w) => isStuck(w.at))) {
+              debug(
+                `[Hindsight Hook] owned work: ${turns}/${retainEveryN} un-retained turns - holding`
+              );
+              continue;
+            }
+            const messages = group.flatMap((w) => w.messages);
+            const ranges = group.flatMap(({ range }) =>
+              range
+                ? [
+                    {
+                      start: range.start,
+                      end: range.end,
+                      ...(range.key !== undefined ? { key: range.key } : {}),
+                    },
+                  ]
+                : []
             );
-            return;
+            const legacyIds = group.flatMap((w) => w.legacyId ?? []);
+            batches.push({
+              messages,
+              resetId,
+              marker: {
+                // Legacy turns carry no transcript seq; only committed ranges advance the position.
+                seq: Math.max(0, ...ranges.map((r) => r.end)),
+                hashes: messages.map(retainMessageHash),
+                ranges,
+                ...(legacyIds.length > 0 ? { legacyIds } : {}),
+              },
+            });
+            debug(
+              `[Hindsight Hook] owned work: retaining ${messages.length} msgs / ${turns} turns (${ranges.length} ranges, ${legacyIds.length} legacy, reset ${resetId ?? "none"})`
+            );
           }
-          // Deliver in capture order; ranges written before the stamp sort first.
-          const deliverMsgs = [
-            ...pendingRanges.map((r) => ({ at: r.at ?? 0, messages: r.messages })),
-            ...pendingLegacy.map((l) => ({ at: l.at, messages: l.messages })),
-          ]
-            .sort((a, b) => a.at - b.at)
-            .flatMap((w) => w.messages);
-          messagesToRetain = deliverMsgs;
+          if (batches.length === 0) return;
           retainFullWindow = true;
-          drainedRanges = pendingRanges.map((r) => ({
-            start: r.start,
-            end: r.end,
-            ...(r.key !== undefined ? { key: r.key } : {}),
-          }));
-          drainedLegacyIds = pendingLegacy.map((item) => item.id);
-          markerAdvance = {
-            // Legacy turns carry no transcript seq; only committed ranges advance the position.
-            seq: pendingRanges.length > 0 ? Math.max(...pendingRanges.map((r) => r.end)) : 0,
-            hashes: deliverMsgs.map(retainMessageHash),
-            generation: state.lastGenerationSeen,
-          };
-          debug(
-            `[Hindsight Hook] owned work: retaining ${deliverMsgs.length} msgs / ${pendingTurns} turns (${pendingRanges.length} ranges, ${pendingLegacy.length} legacy)`
-          );
+          stateGeneration = state.lastGenerationSeen;
         } else if (retainEveryN > 1) {
           const sessionTrackingKey = `${bankId}:${effectiveCtx?.sessionKey || "session"}`;
           // session_end is a flush, not a turn — don't increment the counter.
@@ -4553,103 +4609,119 @@ export default function (api: MoltbotPluginAPI) {
         // past it (#4622). session_end flushes the turns the last agent_end counted: on a
         // reset the host has already opened the next window, so it reuses that agent_end's
         // document, and its transcript (`endedTranscript`) already stops at the boundary.
-        const resetKey = effectiveCtx?.sessionKey || "session";
-        let resetId: string | undefined;
-        if (force) {
-          resetId = resetIdBySession.get(resetKey);
-          resetIdBySession.delete(resetKey);
-        } else {
-          const window = await readResetWindow(
-            resolvedCtxForRetain,
-            retainFullWindow ? messagesToRetain.length : 1
+        // Durable batches carry the window of their own turns instead.
+        if (batches.length === 0) {
+          const resetKey = effectiveCtx?.sessionKey || "session";
+          let resetId: string | undefined;
+          if (force) {
+            resetId = resetIdBySession.get(resetKey);
+            resetIdBySession.delete(resetKey);
+          } else {
+            const window = await readResetWindow(
+              resolvedCtxForRetain,
+              retainFullWindow ? messagesToRetain.length : 1
+            );
+            resetId = window?.resetId;
+            setCappedMapValue(resetIdBySession, resetKey, resetId);
+            // The window counts the transcript from the boundary on; the newest that many
+            // messages of the snapshot are the ones after it.
+            const windowSize = window?.messageCount;
+            if (
+              retainFullWindow &&
+              windowSize !== undefined &&
+              windowSize < messagesToRetain.length
+            ) {
+              debug(
+                `[Hindsight Hook] Dropping ${messagesToRetain.length - windowSize} messages from before the last reset`
+              );
+              messagesToRetain = messagesToRetain.slice(messagesToRetain.length - windowSize);
+            }
+          }
+          batches.push({ messages: messagesToRetain, resetId });
+        }
+
+        // A batch skipped here is not sent and not settled: durable turns in it stay pending.
+        const prepared: Array<{
+          batch: RetainBatch;
+          inlineRetainTags: string[];
+          transcript: string;
+          messageCount: number;
+        }> = [];
+        for (const batch of batches) {
+          let messages = batch.messages;
+          const inlineRetainTags = normalizeRetainTags(
+            messages.flatMap((msg: any) => {
+              if (msg?.role !== "user") {
+                return [];
+              }
+
+              const content =
+                typeof msg?.content === "string"
+                  ? msg.content
+                  : Array.isArray(msg?.content)
+                    ? msg.content
+                        .filter(
+                          (block: any) => block?.type === "text" && typeof block?.text === "string"
+                        )
+                        .map((block: any) => block.text)
+                        .join("\n")
+                    : "";
+
+              return extractInlineRetainTags(content);
+            })
           );
-          resetId = window?.resetId;
-          setCappedMapValue(resetIdBySession, resetKey, resetId);
-          // The window counts the transcript from the boundary on; the newest that many
-          // messages of the snapshot are the ones after it.
-          const windowSize = window?.messageCount;
+
+          const runStartIdx = retainFullWindow ? undefined : retainStartIndex(messages, runStart);
+          if (runStart !== undefined && runStartIdx === undefined) {
+            debug(
+              "[Hindsight Hook] Run start not found in transcript, retaining from the last user message"
+            );
+          }
           if (
-            retainFullWindow &&
-            windowSize !== undefined &&
-            windowSize < messagesToRetain.length
+            runStartIdx !== undefined &&
+            runUserText &&
+            !messages.slice(runStartIdx).some((m: any) => m?.role === "user")
           ) {
             debug(
-              `[Hindsight Hook] Dropping ${messagesToRetain.length - windowSize} messages from before the last reset`
+              "[Hindsight Hook] Run has no user message in its snapshot, restoring its request"
             );
-            messagesToRetain = messagesToRetain.slice(messagesToRetain.length - windowSize);
+            messages = [
+              ...messages.slice(0, runStartIdx),
+              { role: "user", content: runUserText },
+              ...messages.slice(runStartIdx),
+            ];
           }
-        }
-
-        const inlineRetainTags = normalizeRetainTags(
-          messagesToRetain.flatMap((msg: any) => {
-            if (msg?.role !== "user") {
-              return [];
-            }
-
-            const content =
-              typeof msg?.content === "string"
-                ? msg.content
-                : Array.isArray(msg?.content)
-                  ? msg.content
-                      .filter(
-                        (block: any) => block?.type === "text" && typeof block?.text === "string"
-                      )
-                      .map((block: any) => block.text)
-                      .join("\n")
-                  : "";
-
-            return extractInlineRetainTags(content);
-          })
-        );
-
-        const runStartIdx = retainFullWindow
-          ? undefined
-          : retainStartIndex(messagesToRetain, runStart);
-        if (runStart !== undefined && runStartIdx === undefined) {
-          debug(
-            "[Hindsight Hook] Run start not found in transcript, retaining from the last user message"
+          const retention = prepareRetentionTranscript(
+            messages,
+            pluginConfig,
+            retainFullWindow,
+            runStartIdx
           );
-        }
-        if (
-          runStartIdx !== undefined &&
-          runUserText &&
-          !messagesToRetain.slice(runStartIdx).some((m: any) => m?.role === "user")
-        ) {
-          debug("[Hindsight Hook] Run has no user message in its snapshot, restoring its request");
-          messagesToRetain = [
-            ...messagesToRetain.slice(0, runStartIdx),
-            { role: "user", content: runUserText },
-            ...messagesToRetain.slice(runStartIdx),
-          ];
-        }
-        const retention = prepareRetentionTranscript(
-          messagesToRetain,
-          pluginConfig,
-          retainFullWindow,
-          runStartIdx
-        );
-        if (!retention) {
-          debug("[Hindsight Hook] No messages to retain (filtered/short/no-user)");
-          return;
-        }
-        const { transcript, messageCount } = retention;
-
-        if (isEphemeralOperationalText(transcript)) {
-          debug("[Hindsight Hook] Transcript is operational/ephemeral noise, skipping retention");
-          return;
-        }
-
-        if (pluginConfig.retainQualityGate) {
-          try {
-            const skipReason = qualityGateSkipReason(transcript);
-            if (skipReason) {
-              debug(`[Hindsight] Skipping retain - quality gate: ${skipReason}`);
-              return;
-            }
-          } catch (e) {
-            debug(`[Hindsight] Quality gate error: ${e}`);
+          if (!retention) {
+            debug("[Hindsight Hook] No messages to retain (filtered/short/no-user)");
+            continue;
           }
+          const { transcript, messageCount } = retention;
+
+          if (isEphemeralOperationalText(transcript)) {
+            debug("[Hindsight Hook] Transcript is operational/ephemeral noise, skipping retention");
+            continue;
+          }
+
+          if (pluginConfig.retainQualityGate) {
+            try {
+              const skipReason = qualityGateSkipReason(transcript);
+              if (skipReason) {
+                debug(`[Hindsight] Skipping retain - quality gate: ${skipReason}`);
+                continue;
+              }
+            } catch (e) {
+              debug(`[Hindsight] Quality gate error: ${e}`);
+            }
+          }
+          prepared.push({ batch, inlineRetainTags, transcript, messageCount });
         }
+        if (prepared.length === 0) return;
 
         // Wait for client to be ready
         const clientGlobal = (global as any).__hindsightClient;
@@ -4672,97 +4744,102 @@ export default function (api: MoltbotPluginAPI) {
         // The probe also refreshes append support, so it runs before the request
         // is built: once a start probe that got no answer is answered here, this
         // turn already goes to the session document (#7066). No client means
-        // the API is down and the turn is queued, so there is nothing to ask.
+        // the API is down and the turn is queued, so there is nothing to ask;
+        // the queued row switches to the session document once /version answers.
         const retainOperationIdCapability =
           client && lifecycle.asyncRetainOperationIdCapability === "unknown"
             ? await refreshQueueOperationIdCapability(retainGeneration, retainSignal)
             : lifecycle.asyncRetainOperationIdCapability;
         if (!retainLifecycleIsCurrent()) return;
-        const retainNow = Date.now();
-        // Feature register L12 (12-22): the drained ranges' ledger topics, on a document of
-        // their own so they tag only these turns (retain-topic-tags.ts).
-        const rangeTopicTags = topicTagsForRanges(
-          markerSessionKey,
-          drainedRanges,
-          (lifecycle.config || pluginConfig).retainTopicTags
-        );
-        const rangeSuffix =
-          rangeTopicTags.length > 0 ? rangeDocumentSuffix(drainedRanges) : undefined;
-        const retainRequest = buildRetainRequest(
-          transcript,
-          messageCount,
-          effectiveCtxForRetain,
-          pluginConfig,
-          retainNow,
-          {
-            retentionScope: retainFullWindow ? "window" : "turn",
-            windowTurns: retainFullWindow
-              ? (pluginConfig.retainEveryNTurns ?? 1) + (pluginConfig.retainOverlapTurns ?? 0)
-              : undefined,
-            tags: rangeSuffix ? [...inlineRetainTags, ...rangeTopicTags] : inlineRetainTags,
-            appendSupported: lifecycle.supportsUpdateModeAppend,
-            operationId: createAsyncRetainOperationId(),
-            ...(rangeSuffix ? { documentSuffix: rangeSuffix } : {}),
-            resetId,
-          }
-        );
-
-        if (!client) {
-          // No client means the API was unreachable at start or at lazy init: the
-          // exact case the queue exists for, so don't drop the turn. (#6196)
-          if (lifecycle.queue) {
-            lifecycle.queue.enqueue(bankId, retainRequest, retainRequest.metadata);
-            log.warn(
-              `API unreachable - retain queued (${lifecycle.queue.size()} pending, bank: ${bankId}): client not initialized`
-            );
-          } else {
-            log.warn("client not initialized and no retain queue, skipping retain");
-          }
-          return;
-        }
-
-        // Retain to Hindsight
-        debug(
-          `[Hindsight] Retaining to bank ${bankId}, document: ${retainRequest.documentId}, chars: ${transcript.length}\n---\n${transcript.substring(0, 500)}${transcript.length > 500 ? "\n...(truncated)" : ""}\n---`
-        );
-
-        if (!lifecycle.queue) {
+        const rawClient = lifecycle.client;
+        if (client && !lifecycle.queue) {
           throw new Error("Retain queue is unavailable; refusing an untracked memory submission");
         }
-        const rawClient = lifecycle.client;
-        if (!rawClient) throw new Error("Retain client is unavailable");
-        const transport = createRetainTransport(rawClient, getActiveApiEndpoint(), USER_AGENT);
-        if (!retainLifecycleIsCurrent()) return;
-        // Durable capture precedes every network await (e8cb94b7a): the queue line is written
-        // synchronously before the hook can return.
-        lifecycle.queue.enqueue(
-          bankId,
-          {
+        if (client && !rawClient) throw new Error("Retain client is unavailable");
+        const transport =
+          client && rawClient
+            ? createRetainTransport(rawClient, getActiveApiEndpoint(), USER_AGENT)
+            : undefined;
+        // Without a client the row still names its destination, the configured API: a row that
+        // names none is never submitted (retain-delivery.ts).
+        const targetFingerprint = transport?.targetFingerprint ?? configuredTargetFingerprint();
+        const retainNow = Date.now();
+        for (const { batch, inlineRetainTags, transcript, messageCount } of prepared) {
+          // Feature register L12 (12-22): the drained ranges' ledger topics, on a document of
+          // their own so they tag only these turns (retain-topic-tags.ts).
+          const drainedRanges = batch.marker?.ranges ?? [];
+          const rangeTopicTags = topicTagsForRanges(
+            markerSessionKey,
+            drainedRanges,
+            (lifecycle.config || pluginConfig).retainTopicTags
+          );
+          const rangeSuffix =
+            rangeTopicTags.length > 0 ? rangeDocumentSuffix(drainedRanges) : undefined;
+          const retainRequest = buildRetainRequest(
+            transcript,
+            messageCount,
+            effectiveCtxForRetain,
+            pluginConfig,
+            retainNow,
+            {
+              retentionScope: retainFullWindow ? "window" : "turn",
+              windowTurns: retainFullWindow
+                ? (pluginConfig.retainEveryNTurns ?? 1) + (pluginConfig.retainOverlapTurns ?? 0)
+                : undefined,
+              tags: rangeSuffix ? [...inlineRetainTags, ...rangeTopicTags] : inlineRetainTags,
+              appendSupported: lifecycle.supportsUpdateModeAppend,
+              operationId: createAsyncRetainOperationId(),
+              ...(rangeSuffix ? { documentSuffix: rangeSuffix } : {}),
+              resetId: batch.resetId,
+            }
+          );
+          const queued = {
             ...retainRequest,
-            targetFingerprint: transport.targetFingerprint,
-            ...(markerSessionKey && markerAdvance
+            targetFingerprint,
+            ...(markerSessionKey && batch.marker
               ? {
                   completion: {
                     sessionKey: markerSessionKey,
-                    generation: markerAdvance.generation,
-                    marker: {
-                      seq: markerAdvance.seq,
-                      hashes: markerAdvance.hashes,
-                      ranges: drainedRanges,
-                      ...(drainedLegacyIds.length > 0 ? { legacyIds: drainedLegacyIds } : {}),
-                    },
+                    generation: stateGeneration,
+                    marker: batch.marker,
                   },
                 }
               : {}),
-          },
-          retainRequest.metadata
-        );
+          };
+
+          if (!client) {
+            // No client means the API was unreachable at start or at lazy init: the
+            // exact case the queue exists for, so don't drop the turn. (#6196)
+            if (batch.marker && !targetFingerprint) {
+              // The row could not be delivered, yet would hold these turns back. They are
+              // already durable in the session state; the next delivery point takes them.
+              log.warn(`API unreachable - durable turns stay pending (bank: ${bankId})`);
+            } else if (lifecycle.queue) {
+              lifecycle.queue.enqueue(bankId, queued, retainRequest.metadata);
+              log.warn(
+                `API unreachable - retain queued (${lifecycle.queue.size()} pending, bank: ${bankId}): client not initialized`
+              );
+            } else {
+              log.warn("client not initialized and no retain queue, skipping retain");
+            }
+            continue;
+          }
+
+          // Retain to Hindsight
+          debug(
+            `[Hindsight] Retaining to bank ${bankId}, document: ${retainRequest.documentId}, chars: ${transcript.length}\n---\n${transcript.substring(0, 500)}${transcript.length > 500 ? "\n...(truncated)" : ""}\n---`
+          );
+          // Durable capture precedes every network await (e8cb94b7a): the queue line is written
+          // synchronously before the hook can return.
+          lifecycle.queue!.enqueue(bankId, queued, retainRequest.metadata);
+        }
+        if (!rawClient || !transport) return;
         if (pluginConfig.debugPerfTiming) {
           log.info(
             formatHookPerf(hookName, Date.now() - perfHookStart, {
               outcome: "queued",
               bank: bankId,
-              messages: messageCount,
+              messages: prepared.reduce((sum, p) => sum + p.messageCount, 0),
             })
           );
         }
@@ -5154,6 +5231,18 @@ export function buildRetainRequest(
     ...(options?.tags ?? []),
   ]);
 
+  const sessionMetadata = {
+    source: pluginConfig.retainSource || "openclaw",
+    retention_scope: retentionScope,
+    session_key: resolvedCtx?.sessionKey,
+    agent_id: resolvedCtx?.agentId || parsedSession.agentId,
+    provider,
+    channel_type: channelType,
+    channel_id: channelId,
+    thread_id: threadId,
+    sender_id: resolvedCtx?.senderId,
+  };
+
   return {
     content: transcript,
     documentId: documentId,
@@ -5174,19 +5263,16 @@ export function buildRetainRequest(
               ? { window_turns: String(options.windowTurns) }
               : {}),
           }),
-      source: pluginConfig.retainSource || "openclaw",
-      retention_scope: retentionScope,
-      session_key: resolvedCtx?.sessionKey,
-      agent_id: resolvedCtx?.agentId || parsedSession.agentId,
-      provider,
-      channel_type: channelType,
-      channel_id: channelId,
-      thread_id: threadId,
-      sender_id: resolvedCtx?.senderId,
+      ...sessionMetadata,
     },
     tags: mergedTags.length > 0 ? mergedTags : undefined,
     ...(options?.operationId ? { operationId: options.operationId } : {}),
     updateMode: useSessionScopedDoc ? "append" : undefined,
+    // `appendSupported: false` may only mean that /version has not answered (yet, or since a
+    // reload), so the queue gets the session-document form to switch to at delivery.
+    ...(useSessionScopedDoc || ownDocument
+      ? {}
+      : { ifAppendSupported: { documentId: documentBase, metadata: sessionMetadata } }),
   };
 }
 

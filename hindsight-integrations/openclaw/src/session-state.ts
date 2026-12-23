@@ -17,8 +17,21 @@ export type PendingRange = {
   at?: number;
   sessionId?: string;
   key?: string;
+  /**
+   * The reset window the turn ran in (`readResetWindow`), read when the turn was recorded; absent
+   * when the session had no reset. It names the document the turn belongs to, which the host can
+   * no longer tell once a later `/new` moved its window (#4622).
+   */
+  resetId?: string;
 };
-export type PendingLegacy = { id: string; sessionId?: string; messages: unknown[]; at: number };
+export type PendingLegacy = {
+  id: string;
+  sessionId?: string;
+  messages: unknown[];
+  at: number;
+  /** See `PendingRange.resetId`. */
+  resetId?: string;
+};
 export type SessionState = {
   lastRetainedSeq: number;
   lastAppliedRetainId?: string;
@@ -139,7 +152,8 @@ export function parseState(p: any): SessionState {
             typeof r.start === "number" &&
             typeof r.end === "number" &&
             Array.isArray(r.messages) &&
-            (r.key === undefined || typeof r.key === "string")
+            (r.key === undefined || typeof r.key === "string") &&
+            (r.resetId === undefined || typeof r.resetId === "string")
         )
       : [],
     pendingLegacy: Array.isArray(p?.pendingLegacy)
@@ -149,7 +163,8 @@ export function parseState(p: any): SessionState {
             typeof l.id === "string" &&
             typeof l.at === "number" &&
             Array.isArray(l.messages) &&
-            (l.sessionId === undefined || typeof l.sessionId === "string")
+            (l.sessionId === undefined || typeof l.sessionId === "string") &&
+            (l.resetId === undefined || typeof l.resetId === "string")
         )
       : [],
     deliveredCaptureIds: strings(p?.deliveredCaptureIds),

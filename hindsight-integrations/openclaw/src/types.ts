@@ -340,6 +340,18 @@ export interface RetainRequest {
    * per-turn document id and leaves this unset.
    */
   updateMode?: "replace" | "append";
+  /** Set on a per-turn document id: what this retain is if the API turns out to append. */
+  ifAppendSupported?: SessionDocumentVariant;
+}
+
+/**
+ * The session-document form of a retain built with a per-turn document id because the API was not
+ * known to append. The queue switches the row to it before the first submission, once `/version`
+ * has answered that it can.
+ */
+export interface SessionDocumentVariant {
+  documentId: string;
+  metadata: Record<string, unknown>;
 }
 
 /**

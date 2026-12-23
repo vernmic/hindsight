@@ -17,6 +17,7 @@ import {
   unlinkSync,
 } from "fs";
 import { randomBytes } from "crypto";
+import type { SessionDocumentVariant } from "./types.js";
 
 /** Applied only after the server's terminal completion proof is durable. */
 export type RetainCompletionAction = {
@@ -59,6 +60,7 @@ export interface QueuedRetainPayload {
   tags?: string[];
   operationId?: string;
   updateMode?: "replace" | "append";
+  ifAppendSupported?: SessionDocumentVariant;
 }
 
 export interface QueuedRetain {
@@ -77,6 +79,8 @@ export interface QueuedRetain {
   tags?: string[];
   operationId?: string;
   updateMode?: "replace" | "append";
+  /** Present until the row is switched to it or submitted; see `useSessionDocuments`. */
+  ifAppendSupported?: SessionDocumentVariant;
   createdAt: string; // ISO 8601
 }
 
@@ -116,6 +120,7 @@ export class RetainQueue {
       tags: request.tags,
       operationId: request.operationId,
       updateMode: request.updateMode,
+      ifAppendSupported: request.ifAppendSupported,
       createdAt: new Date().toISOString(),
     };
     appendFileSync(this.filePath, JSON.stringify(item) + "\n", "utf8");
@@ -174,6 +179,24 @@ export class RetainQueue {
     Object.assign(item, patch);
     this.writeAll(items);
     return item;
+  }
+
+  /**
+   * Point rows queued before the API was known to append at their session document, now that it
+   * is. Only rows never submitted: a replay must repeat what its operation id already sent. Runs
+   * before a delivery pass picks its rows, because a row's document is also its place in line -
+   * appends to one document have to go out one at a time, oldest first.
+   */
+  useSessionDocuments(): void {
+    const items = this.readAll();
+    let changed = false;
+    for (const item of items) {
+      if (!item.ifAppendSupported || item.deliveryState !== undefined) continue;
+      Object.assign(item, item.ifAppendSupported, { updateMode: "append" });
+      delete item.ifAppendSupported;
+      changed = true;
+    }
+    if (changed) this.writeAll(items);
   }
 
   /** Raw ranges already held by this owner must not be submitted again. */

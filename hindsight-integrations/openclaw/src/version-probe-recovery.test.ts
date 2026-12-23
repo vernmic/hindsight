@@ -57,8 +57,8 @@ function installServer(outcomes: Array<"down" | 503 | 404>, then: "up" | "down" 
     })
   );
   return {
-    updateMode: (index: number) =>
-      (retainBodies[index].items as Array<{ update_mode?: string }>)[0].update_mode,
+    retained: (index: number) =>
+      (retainBodies[index].items as Array<{ update_mode?: string; document_id?: string }>)[0],
     retainCount: () => retainBodies.length,
     versionRequests: () => versionRequests,
     bringUp: () => {
@@ -68,12 +68,7 @@ function installServer(outcomes: Array<"down" | 503 | 404>, then: "up" | "down" 
   };
 }
 
-/** Our start() waits for init, so its retry delays run while it is still pending. */
-async function startAndAdvance(ms: number) {
-  const starting = service!.start();
-  await vi.advanceTimersByTimeAsync(ms);
-  await starting;
-}
+const SESSION_KEY = "agent:main:discord:direct:probe";
 
 function startPlugin() {
   const dir = mkdtempSync(join(tmpdir(), "hindsight-version-probe-"));
@@ -124,7 +119,7 @@ function startPlugin() {
         },
         {
           agentId: "main",
-          sessionKey: "agent:main:discord:direct:probe",
+          sessionKey: SESSION_KEY,
           messageProvider: "discord",
           channelId: "direct:probe",
           senderId: "user:probe",
@@ -134,29 +129,38 @@ function startPlugin() {
   };
 }
 
-it("retries a /version blip at start instead of falling back to per-turn documents", async () => {
+it("start() does not wait on an unanswered /version; the next retain asks again and appends", async () => {
+  // Nothing advances these timers, so a retry delay inside start() would hang this test.
   vi.useFakeTimers();
   const server = installServer(["down", 503]);
   const plugin = startPlugin();
-  await startAndAdvance(5_000);
+  await service!.start();
 
-  expect(isAppendModeSupported()).toBe(true);
-  expect(plugin.warnings).toEqual([]);
+  // One request for init, one for the health recheck.
+  expect(server.versionRequests()).toBe(2);
+  expect(vi.getTimerCount()).toBe(1); // the queue flush interval only
+  expect(isAppendModeSupported()).toBe(false);
+
   await plugin.turn("First turn.");
+  expect(server.versionRequests()).toBe(3);
+  expect(isAppendModeSupported()).toBe(true);
   // agent_end returns once the retain is queued; delivery runs in the background.
   await vi.waitFor(() => expect(server.retainCount()).toBe(1));
-  expect(server.updateMode(0)).toBe("append");
+  expect(server.retained(0)).toMatchObject({
+    update_mode: "append",
+    document_id: `openclaw:${SESSION_KEY}`,
+  });
 });
 
 it("names why /version failed, then recovers on the next turn without a restart", async () => {
   vi.useFakeTimers();
   const server = installServer([], "down");
   const plugin = startPlugin();
-  await startAndAdvance(10_000);
+  await service!.start();
 
   expect(isAppendModeSupported()).toBe(false);
-  // Start probe and the health recheck each try three times; only one warning.
-  expect(server.versionRequests()).toBe(6);
+  // The start probe and the health recheck each ask once; only one warning.
+  expect(server.versionRequests()).toBe(2);
   const probeWarnings = plugin.warnings.filter((w) => w.includes("/version"));
   expect(probeWarnings).toHaveLength(1);
   expect(probeWarnings[0]).toContain("ECONNREFUSED");
@@ -165,14 +169,14 @@ it("names why /version failed, then recovers on the next turn without a restart"
   await plugin.turn("After the API came back.");
   await vi.waitFor(() => expect(server.retainCount()).toBe(1));
   expect(isAppendModeSupported()).toBe(true);
-  expect(server.updateMode(0)).toBe("append");
+  expect(server.retained(0).update_mode).toBe("append");
 });
 
 it("does not retry a 4xx: the server answered, so it is treated as legacy", async () => {
   vi.useFakeTimers();
   const server = installServer([404, 404]);
   const plugin = startPlugin();
-  await startAndAdvance(10_000);
+  await service!.start();
 
   // One request per probe (start + health recheck), no retries.
   expect(server.versionRequests()).toBe(2);

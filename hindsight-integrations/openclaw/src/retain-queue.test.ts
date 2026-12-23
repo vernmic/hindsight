@@ -184,6 +184,35 @@ describe("RetainQueue operation id persistence", () => {
 });
 
 // Ported from 99ed79c61 + 9c76cbda9 (10.3 rotates the transcript generation every turn).
+describe("useSessionDocuments", () => {
+  it("switches only rows that were never submitted and carry a session form", () => {
+    const path = makeQueuePath();
+    const queue = new RetainQueue({ filePath: path });
+    const perTurn = {
+      targetFingerprint: "unit",
+      content: "queued",
+      documentId: "doc:turn:boot:000001",
+      metadata: { turn_index: "1", session_key: "k" },
+      ifAppendSupported: { documentId: "doc", metadata: { session_key: "k" } },
+    };
+    queue.enqueue("bank-1", perTurn, perTurn.metadata);
+    queue.enqueue("bank-1", perTurn, perTurn.metadata);
+    // A document of its own (a tagged range) is per-turn on purpose.
+    queue.enqueue("bank-1", { ...perTurn, ifAppendSupported: undefined });
+    queue.update(queue.peek(10)[1].id, { deliveryState: "submitting" });
+
+    queue.useSessionDocuments();
+
+    const rows = new RetainQueue({ filePath: path }).peek(10);
+    expect(rows.map((row) => [row.documentId, row.updateMode])).toEqual([
+      ["doc", "append"],
+      [perTurn.documentId, undefined],
+      [perTurn.documentId, undefined],
+    ]);
+    expect(rows[0].metadata).toEqual({ session_key: "k" });
+  });
+});
+
 describe("committed-work identity", () => {
   it("holds a session's queued work across generation rotation", () => {
     const queue = new RetainQueue({ filePath: makeQueuePath() });

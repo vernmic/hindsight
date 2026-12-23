@@ -10,17 +10,24 @@ export type RetainTransport = {
   status(bankId: string, operationId: string, signal?: AbortSignal): Promise<OperationStatus>;
 };
 
+const endpointBase = (apiUrl: string) => new URL(apiUrl).href.replace(/\/$/, "");
+
+/** The destination a queued row belongs to; a row is only ever sent to that one. */
+export function retainTargetFingerprint(apiUrl: string, apiToken: string | null): string {
+  return createHash("sha256")
+    .update(JSON.stringify([endpointBase(apiUrl), apiToken || ""]))
+    .digest("hex");
+}
+
 export function createRetainTransport(
   client: HindsightClient,
   endpoint: { apiUrl: string | null; apiToken: string | null },
   userAgent: string
 ): RetainTransport {
   if (!endpoint.apiUrl) throw new Error("Retain destination is unavailable");
-  const base = new URL(endpoint.apiUrl).href.replace(/\/$/, "");
+  const base = endpointBase(endpoint.apiUrl);
   return {
-    targetFingerprint: createHash("sha256")
-      .update(JSON.stringify([base, endpoint.apiToken || ""]))
-      .digest("hex"),
+    targetFingerprint: retainTargetFingerprint(endpoint.apiUrl, endpoint.apiToken),
     submit: (item, operationId, signal) =>
       client.retain(item.bankId, item.content, {
         documentId: item.documentId,

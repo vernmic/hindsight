@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -18,7 +18,8 @@ afterEach(() => {
 function makeApi(
   queuePath: string,
   flushIntervalMs: number,
-  extraConfig: Record<string, unknown> = {}
+  extraConfig: Record<string, unknown> = {},
+  register: typeof registerPlugin = registerPlugin
 ): {
   api: MoltbotPluginAPI;
   service: () => ServiceConfig;
@@ -65,7 +66,7 @@ function makeApi(
       error: () => undefined,
     },
   };
-  registerPlugin(api);
+  register(api);
   return {
     api,
     service: () => {
@@ -97,6 +98,10 @@ interface FakeServer {
   versionRequests: () => number;
   /** "unknown" makes the probe throw, mimicking an unreachable /version. */
   setCapability: (next: AsyncRetainOperationIdCapability) => void;
+  /** Whether `/version` reports stored document text, which append needs. */
+  setStoresDocumentText: (stores: boolean) => void;
+  /** While down, every request fails: the plugin gets no client at all. */
+  setDown: (down: boolean) => void;
   /** Make the next N retain POSTs fail after the server has seen the body. */
   failRetains: (count: number) => void;
   /** Hold the next probe open; resolves once the handler has been entered. */
@@ -108,6 +113,8 @@ function installFakeServer(initial: AsyncRetainOperationIdCapability): FakeServe
   let capability = initial;
   let versionRequests = 0;
   let retainFailures = 0;
+  let down = false;
+  let storesDocumentText = true;
   let deferNext = false;
   let resolveDeferred: ((response: Response) => void) | undefined;
   let notifyDeferredStarted: (() => void) | undefined;
@@ -116,6 +123,7 @@ function installFakeServer(initial: AsyncRetainOperationIdCapability): FakeServe
 
   const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
+    if (down) throw new Error("connect ECONNREFUSED");
     if (request.url.endsWith("/health")) {
       return new Response(JSON.stringify({ status: "ok" }), {
         status: 200,
@@ -135,7 +143,7 @@ function installFakeServer(initial: AsyncRetainOperationIdCapability): FakeServe
       return new Response(
         JSON.stringify({
           api_version: capability === "supported" ? "0.8.6" : "0.8.5",
-          features: { store_document_text: true },
+          features: { store_document_text: storesDocumentText },
         }),
         { status: 200, headers: { "content-type": "application/json" } }
       );
@@ -179,6 +187,12 @@ function installFakeServer(initial: AsyncRetainOperationIdCapability): FakeServe
     versionRequests: () => versionRequests,
     setCapability: (next) => {
       capability = next;
+    },
+    setStoresDocumentText: (stores) => {
+      storesDocumentText = stores;
+    },
+    setDown: (next) => {
+      down = next;
     },
     failRetains: (count) => {
       retainFailures = count;
@@ -228,13 +242,19 @@ function makeQueuePath(): string {
   return join(dir, "retains.jsonl");
 }
 
-function readQueue(queuePath: string): Array<{ operationId?: string }> {
+type QueueRow = {
+  operationId?: string;
+  documentId?: string;
+  updateMode?: string;
+  metadata?: Record<string, unknown>;
+};
+function readQueue(queuePath: string): QueueRow[] {
   // A fully drained queue removes its file, so "missing" and "empty" are the
   // same observation here.
   if (!existsSync(queuePath)) return [];
   const raw = readFileSync(queuePath, "utf8").trim();
   if (!raw) return [];
-  return raw.split("\n").map((line) => JSON.parse(line) as { operationId?: string });
+  return raw.split("\n").map((line) => JSON.parse(line) as QueueRow);
 }
 
 describe("retain queue idempotent replay", () => {
@@ -282,11 +302,7 @@ describe("retain queue idempotent replay", () => {
     const server = installFakeServer("unknown");
     const api = makeApi(queuePath, 1_000);
     const service = api.service();
-    // The start probe retries an unanswered /version (1 s apart) before it gives up, and our
-    // start() waits for init: run those timers while it is pending.
-    const starting = service.start();
-    await vi.advanceTimersByTimeAsync(5_000);
-    await starting;
+    await service.start();
     const { event, ctx } = conversation("Remember this while /version is down.", "integration");
     await api.agentEnd()(event, ctx);
     expect(server.retainBodies).toHaveLength(0);
@@ -354,6 +370,142 @@ describe("retain queue idempotent replay", () => {
     // The stopped generation must not resume against a restarted client.
     expect(server.retainBodies).toHaveLength(1);
     expect(readQueue(queuePath)).toHaveLength(1);
+  });
+});
+
+type RetainItem = {
+  document_id: string;
+  update_mode?: string;
+  content: string;
+  metadata: Record<string, string>;
+};
+const retainedItems = (server: FakeServer) =>
+  server.retainBodies.map((body) => (body.items as RetainItem[])[0]);
+
+// A document id is built when the turn is queued. Built before /version answered, it was a
+// per-turn id, and the turn stayed out of the session document even though the API that finally
+// received it can append.
+describe("rows queued while append support is unknown pick their document at delivery", () => {
+  const sessionDoc = (ctx: PluginHookAgentContext) => `openclaw:${ctx.sessionKey}`;
+
+  // What /version answered outlives a service, so each test starts from a fresh module copy: a
+  // process that never reached the API.
+  let register: typeof registerPlugin;
+  beforeEach(async () => {
+    vi.resetModules();
+    ({ default: register } = await import("./index.js"));
+  });
+
+  it("goes to the session document once a queue flush gets the answer", async () => {
+    vi.useFakeTimers();
+    const queuePath = makeQueuePath();
+    const server = installFakeServer("unknown");
+    const api = makeApi(queuePath, 1_000, {}, register);
+    const service = api.service();
+    await service.start();
+    const { event, ctx } = conversation("Queued before /version answered.", "unknown-append");
+    await api.agentEnd()(event, ctx);
+    await api.agentEnd()(conversation("Queued second.", "unknown-append").event, ctx);
+    const queued = readQueue(queuePath);
+    expect(queued.map((row) => row.documentId)).toEqual([
+      expect.stringMatching(/:turn:[^:]+:\d{6}$/),
+      expect.stringMatching(/:turn:[^:]+:\d{6}$/),
+    ]);
+
+    server.setCapability("supported");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(readQueue(queuePath)).toHaveLength(0));
+    const items = retainedItems(server);
+    expect(items.map((i) => [i.document_id, i.update_mode])).toEqual([
+      [sessionDoc(ctx), "append"],
+      [sessionDoc(ctx), "append"],
+    ]);
+    // Appends to one document go out in the order the turns happened.
+    expect(items[0].content).toContain("Queued before /version answered.");
+    expect(items[1].content).toContain("Queued second.");
+    // An append stamps its metadata on the whole document, so per-turn values stay out (#6241).
+    expect(Object.keys(items[0].metadata)).not.toContain("turn_index");
+    expect(Object.keys(items[0].metadata)).not.toContain("retained_at");
+    expect(server.retainBodies[0].operation_id).toBe(queued[0].operationId);
+    await service.stop();
+  });
+
+  it("keeps the per-turn document when the answer is that the API cannot append", async () => {
+    vi.useFakeTimers();
+    const queuePath = makeQueuePath();
+    const server = installFakeServer("unknown");
+    server.setStoresDocumentText(false);
+    const api = makeApi(queuePath, 1_000, {}, register);
+    const service = api.service();
+    await service.start();
+    const { event, ctx } = conversation("Queued for a server without append.", "no-append");
+    await api.agentEnd()(event, ctx);
+    const [queued] = readQueue(queuePath);
+
+    server.setCapability("supported");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(readQueue(queuePath)).toHaveLength(0));
+    const [item] = retainedItems(server);
+    expect(item.document_id).toBe(queued.documentId);
+    expect(item.update_mode).toBeUndefined();
+    expect(item.metadata.turn_index).toBe("1");
+    await service.stop();
+  });
+
+  it("does not take an answer from before a reload for the current one", async () => {
+    vi.useFakeTimers();
+    const queuePath = makeQueuePath();
+    const server = installFakeServer("supported");
+    server.setStoresDocumentText(false);
+    const api = makeApi(queuePath, 1_000, {}, register);
+    const service = api.service();
+    await service.start();
+    await service.stop();
+    // The API now stores document text, but /version is unavailable when the plugin starts again.
+    server.setStoresDocumentText(true);
+    server.setCapability("unknown");
+    await service.start();
+    const { event, ctx } = conversation("Queued after the reload.", "reload-append");
+    await api.agentEnd()(event, ctx);
+    expect(readQueue(queuePath)[0].documentId).toMatch(/:turn:/);
+
+    server.setCapability("supported");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(readQueue(queuePath)).toHaveLength(0));
+    expect(retainedItems(server).map((i) => [i.document_id, i.update_mode])).toEqual([
+      [sessionDoc(ctx), "append"],
+    ]);
+    await service.stop();
+  });
+
+  it("delivers a turn queued with no client at all to the session document", async () => {
+    vi.useFakeTimers();
+    const queuePath = makeQueuePath();
+    const server = installFakeServer("supported");
+    server.setDown(true);
+    const api = makeApi(queuePath, 1_000, {}, register);
+    const service = api.service();
+    const started = service.start().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await started).toBeInstanceOf(Error);
+
+    const { event, ctx } = conversation("Said while the API was down.", "no-client");
+    const queueing = api.agentEnd()(event, ctx);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await queueing;
+    expect(readQueue(queuePath)[0].documentId).toMatch(/:turn:/);
+
+    server.setDown(false);
+    await vi.advanceTimersByTimeAsync(30_000); // the cooldown after a failed lazy init
+    await api.agentEnd()(conversation("Said after it came back.", "no-client").event, ctx);
+    await vi.waitFor(() => expect(readQueue(queuePath)).toHaveLength(0));
+    const items = retainedItems(server);
+    expect(items.map((i) => [i.document_id, i.update_mode])).toEqual([
+      [sessionDoc(ctx), "append"],
+      [sessionDoc(ctx), "append"],
+    ]);
+    expect(items[0].content).toContain("Said while the API was down.");
+    await service.stop();
   });
 });
 
