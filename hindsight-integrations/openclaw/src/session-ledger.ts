@@ -726,6 +726,13 @@ export function readLiveTopicsDetail(
   }
 }
 
+/** The session's open ledger handle, or undefined when it is not open in this process (a cold
+ *  handle after a restart, or a key the router does not serve). For readers outside this module
+ *  (topic-derivations.ts); like every reader here, callers treat undefined as "nothing yet". */
+export function getCachedLedger(sessionKey: string): DatabaseSync | undefined {
+  return sessionKey ? cache.get(sessionKey) : undefined;
+}
+
 /** Document ids already served per live topic, for the enrich delta rule. */
 export function readEnrichServed(sessionKey: string): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();

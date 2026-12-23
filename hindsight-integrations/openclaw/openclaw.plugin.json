@@ -50,7 +50,7 @@
       },
       "bankMission": {
         "type": "string",
-        "description": "Mission stamped onto the bank's reflect_mission column on first use. Only affects the /reflect operation \u2014 does not steer retain or recall. Leave unset (or empty) to manage missions out-of-band via PATCH /banks/{id}."
+        "description": "Mission stamped onto the bank's reflect_mission column on first use. Only affects the /reflect operation — does not steer retain or recall. Leave unset (or empty) to manage missions out-of-band via PATCH /banks/{id}."
       },
       "retainMission": {
         "type": "string",
@@ -197,7 +197,11 @@
       },
       "memoryMode": {
         "type": "string",
-        "enum": ["hybrid", "context", "tools"],
+        "enum": [
+          "hybrid",
+          "context",
+          "tools"
+        ],
         "description": "Same as Hermes's memory_mode. 'hybrid': auto-recall plus the agent tools (hindsight_retain, hindsight_recall, hindsight_reflect and the page tools); 'context': auto-recall only, no tools; 'tools': the tools only, no auto-recall. The tools always use the agent's own bank.",
         "default": "hybrid"
       },
@@ -271,7 +275,7 @@
       },
       "retainToolCalls": {
         "type": "boolean",
-        "description": "When true (default) and retainFormat is 'json', each message's content is an Anthropic-shaped array of typed blocks including tool_use (agent tool calls) and tool_result (truncated at 2000 chars). Operational MCP tools \u2014 Hindsight's own recall/retain/search \u2014 are filtered out to avoid feedback loops. Set to false to retain text-only content, one string per message.",
+        "description": "When true (default) and retainFormat is 'json', each message's content is an Anthropic-shaped array of typed blocks including tool_use (agent tool calls) and tool_result (truncated at 2000 chars). Operational MCP tools — Hindsight's own recall/retain/search — are filtered out to avoid feedback loops. Set to false to retain text-only content, one string per message.",
         "default": true
       },
       "retainEveryNTurns": {
@@ -344,10 +348,27 @@
       },
       "enrichSidecar": {
         "type": "object",
-        "description": "Async post-turn enrichment (port of the astinus enrich sidecar). Writes the per-session inject file the host reads next turn. Default off; turn it on only with passProviders set.",
+        "description": "Async post-turn enrichment (port of the astinus enrich sidecar). Writes the per-session inject file the inject folder delivers next turn, labelled as background information. Desk chats only, 90 s per-session debounce, at most 6 runs in flight, fires on topic novelty from the session ledger. Synthesis uses passProviders (without them the raw hits are written). Default ON.",
         "properties": {
           "enabled": {
-            "type": "boolean"
+            "type": "boolean",
+            "default": true
+          },
+          "debounceMs": {
+            "type": "number",
+            "description": "Per-session debounce. Default 90000."
+          },
+          "maxConcurrent": {
+            "type": "number",
+            "description": "Runs in flight across sessions. Default 6."
+          },
+          "deltaTurns": {
+            "type": "number",
+            "description": "Classified turns looked back for topic novelty. Default 8."
+          },
+          "deskOnly": {
+            "type": "boolean",
+            "description": "Only agent:main:main and main-agent telegram/dashboard sessions. Default true."
           },
           "maxAgeHours": {
             "type": "number"
@@ -411,7 +432,7 @@
             "observation"
           ]
         },
-        "description": "Memory types to recall. Defaults to ['observation'] \u2014 surfaces only the consolidated, deduplicated view; raw world/experience facts can drive the same answer multiple times when many memories say the same thing.",
+        "description": "Memory types to recall. Defaults to ['observation'] — surfaces only the consolidated, deduplicated view; raw world/experience facts can drive the same answer multiple times when many memories say the same thing.",
         "default": [
           "observation"
         ]
@@ -610,10 +631,22 @@
         "description": "Inject folder mailbox: each plain file in <dir> is delivered once as <injected file=...> in the next prompt and deleted; <dir>/astinus/<session>.md goes only to its own session (files older than keyedMaxAgeHours are deleted unread); heartbeat sessions also get heartbeatFile, which is kept. Plugin errors worth seeing next turn are written here. Default on; enabled: false turns it off.",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": true },
-          "dir": { "type": "string", "description": "Mailbox directory; relative paths resolve against the agent workspace. Default 'inject'." },
-          "heartbeatFile": { "type": "string", "description": "File given to heartbeat sessions, relative to the workspace. Default 'heartbeat-full.md'; empty turns it off." },
-          "keyedMaxAgeHours": { "type": "number", "description": "Keyed per-session files older than this are deleted unread. Default 6." }
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "dir": {
+            "type": "string",
+            "description": "Mailbox directory; relative paths resolve against the agent workspace. Default 'inject'."
+          },
+          "heartbeatFile": {
+            "type": "string",
+            "description": "File given to heartbeat sessions, relative to the workspace. Default 'heartbeat-full.md'; empty turns it off."
+          },
+          "keyedMaxAgeHours": {
+            "type": "number",
+            "description": "Keyed per-session files older than this are deleted unread. Default 6."
+          }
         }
       },
       "retainTopicTags": {
@@ -621,8 +654,14 @@
         "description": "Durable retains are tagged with their seq ranges' ledger topics (topic:<slug>, model-written only) and written to a document of their own (<session document>:range:<first>-<last>, replace mode), because an append that states tags re-tags every memory of the session document. Retains with no ledger topics keep the session-append path. Default on.",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": true },
-          "maxTags": { "type": "number", "description": "Most topic tags on one retain. Default 12." }
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "maxTags": {
+            "type": "number",
+            "description": "Most topic tags on one retain. Default 12."
+          }
         }
       },
       "remember": {
@@ -630,9 +669,21 @@
         "description": "A user message that is an explicit request to remember something ('remember that ...', 'please remember ...', 'Fizban, remember ...', 'don't forget ...') is saved to Hindsight at once, outside the retain pipeline, on a document keyed by session and text, and the agent is told it was saved (an informational note). Questions ('remember when ...?') are not saved. Default on.",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": true },
-          "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags besides the configured retain tags. Default ['remember']." },
-          "timeoutMs": { "type": "number", "description": "How long to wait for the server to accept the save. Default 8000." }
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Tags besides the configured retain tags. Default ['remember']."
+          },
+          "timeoutMs": {
+            "type": "number",
+            "description": "How long to wait for the server to accept the save. Default 8000."
+          }
         }
       },
       "turnNote": {
@@ -640,7 +691,10 @@
         "description": "turn_note tool: the model keeps one note per turn (repeat calls replace it, 2 KB cap, clipped with a notice); turn_middle redaction prints the newest note of a redacted span in its tombstone, and a copy is kept in an existing session ledger. Default on; enabled: false turns it off.",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": true }
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          }
         }
       },
       "startupMandate": {
@@ -648,8 +702,14 @@
         "description": "Startup mandate: a <startup_mandate> grounding block in the prepended context of the first prompt the plugin sees for each session in this gateway process (so long-running sessions get it again after a restart). text replaces the default body. Default on; enabled: false turns it off.",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": true },
-          "text": { "type": "string", "description": "Block body, without the tags. Default: read todos.md, NEXT_SESSION.md and gateway.md; verify everything." }
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "text": {
+            "type": "string",
+            "description": "Block body, without the tags. Default: read todos.md, NEXT_SESSION.md and gateway.md; verify everything."
+          }
         }
       },
       "recallSources": {
@@ -661,23 +721,56 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "enabled": { "type": "boolean", "default": true },
-              "bank": { "type": "string", "description": "Bank holding derived principles. Default: the bank the turn recalls from." },
-              "tag": { "type": "string", "description": "Tag marking a derived principle. Default 'type:derived_principles'." },
-              "timeoutMs": { "type": "number", "description": "Deadline for the wisdom recall. Default 1500." },
-              "maxResults": { "type": "number", "description": "Most candidates. Default 5." },
-              "cacheTtlMs": { "type": "number", "description": "Cache lifetime per query. Default 1800000." }
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              },
+              "bank": {
+                "type": "string",
+                "description": "Bank holding derived principles. Default: the bank the turn recalls from."
+              },
+              "tag": {
+                "type": "string",
+                "description": "Tag marking a derived principle. Default 'type:derived_principles'."
+              },
+              "timeoutMs": {
+                "type": "number",
+                "description": "Deadline for the wisdom recall. Default 1500."
+              },
+              "maxResults": {
+                "type": "number",
+                "description": "Most candidates. Default 5."
+              },
+              "cacheTtlMs": {
+                "type": "number",
+                "description": "Cache lifetime per query. Default 1800000."
+              }
             }
           },
           "thinSubjects": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "enabled": { "type": "boolean", "default": true },
-              "thinTurnMax": { "type": "number", "description": "A live topic is thin below this many classified turns. Default 3." },
-              "maxRows": { "type": "number", "description": "Subject rows read from the session ledger. Default 6." },
-              "timeoutMs": { "type": "number", "description": "Deadline for the whole probe lane. Default 3000." },
-              "maxHits": { "type": "number", "description": "Most hits kept. Default 2." }
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              },
+              "thinTurnMax": {
+                "type": "number",
+                "description": "A live topic is thin below this many classified turns. Default 3."
+              },
+              "maxRows": {
+                "type": "number",
+                "description": "Subject rows read from the session ledger. Default 6."
+              },
+              "timeoutMs": {
+                "type": "number",
+                "description": "Deadline for the whole probe lane. Default 3000."
+              },
+              "maxHits": {
+                "type": "number",
+                "description": "Most hits kept. Default 2."
+              }
             }
           }
         }
@@ -687,22 +780,65 @@
         "description": "Jev recall gate: recall fetches a wider pool (poolMaxTokens), Jev judges each memory with one Noul (would showing it to the assistant working on the current task help rather than distract), and only memories at or above threshold are injected, best first, up to maxMemories - possibly none. Any Jev failure falls back to the server order (recallTopK). Every decision is appended to a JSONL log for threshold refits. Default on; inert without a credential (apiKey or the OPENROUTER_API_KEY environment variable).",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": true },
-          "apiKey": { "type": "string", "description": "OpenRouter key. Default: the OPENROUTER_API_KEY environment variable." },
-          "baseUrl": { "type": "string", "description": "Gateway base; the System One route is <baseUrl>/v1/systemone. Default https://openrouter.ai/api." },
-          "model": { "type": "string", "description": "Default typesafe/jev-1.13." },
-          "threshold": { "type": "number", "minimum": 0, "maximum": 1, "description": "Lowest Noul a memory needs to be injected. Default 0.5." },
-          "maxMemories": { "type": "integer", "minimum": 1, "description": "Most memories injected. Default 5." },
-          "maxCandidates": { "type": "integer", "minimum": 1, "description": "Most pool memories judged. Default 30." },
-          "poolMaxTokens": { "type": "integer", "minimum": 256, "description": "Recall token budget for the pool while the gate is on. Default 4096." },
-          "timeoutMs": { "type": "integer", "minimum": 100, "description": "Jev request timeout. Default 4000." },
-          "logPath": { "type": "string", "description": "Decision log (JSONL). Default <state>/data/hindsight-jev-recall.jsonl." },
-          "chooseQuery": { "type": "boolean", "default": true, "description": "Jev also chooses the recall query: the message, the stored derivations of the 2 newest ledger topics, new reasoning on a reasoning rebuild, or skip (inject nothing). One Choice asked in both option orders, averaged. Any failure searches for the message. Default true." }
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "apiKey": {
+            "type": "string",
+            "description": "OpenRouter key. Default: the OPENROUTER_API_KEY environment variable."
+          },
+          "baseUrl": {
+            "type": "string",
+            "description": "Gateway base; the System One route is <baseUrl>/v1/systemone. Default https://openrouter.ai/api."
+          },
+          "model": {
+            "type": "string",
+            "description": "Default typesafe/jev-1.13."
+          },
+          "threshold": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Lowest Noul a memory needs to be injected. Default 0.5."
+          },
+          "maxMemories": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Most memories injected. Default 5."
+          },
+          "maxCandidates": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Most pool memories judged. Default 30."
+          },
+          "poolMaxTokens": {
+            "type": "integer",
+            "minimum": 256,
+            "description": "Recall token budget for the pool while the gate is on. Default 4096."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 100,
+            "description": "Jev request timeout. Default 4000."
+          },
+          "logPath": {
+            "type": "string",
+            "description": "Decision log (JSONL). Default <state>/data/hindsight-jev-recall.jsonl."
+          },
+          "chooseQuery": {
+            "type": "boolean",
+            "default": true,
+            "description": "Jev also chooses the recall query: the message, the stored derivations of the 2 newest ledger topics, new reasoning on a reasoning rebuild, or skip (inject nothing). One Choice asked in both option orders, averaged. Any failure searches for the message. Default true."
+          }
         }
       },
       "recallTrigger": {
         "type": "string",
-        "enum": ["turn-and-reasoning", "every-build"],
+        "enum": [
+          "turn-and-reasoning",
+          "every-build"
+        ],
         "default": "turn-and-reasoning",
         "description": "When auto-recall fires. turn-and-reasoning (default): at a turn start (first prompt build of a run, or a new user message) and on a rebuild only when the newest assistant message carries reasoning not yet recalled for; tool-call rebuilds recall nothing. every-build: every prompt build (the old behaviour)."
       },
@@ -711,9 +847,21 @@
         "description": "Suit router: one agent serving several desks. <dir>/registry.json maps session keys (exact, then most specific '*' pattern, then '*') to suit directories; a routed session gets the suit's AGENTS.md and SOUL.md appended to its system prompt, its tools.json allowlist, and its MODEL.md 'primary: provider/model'. Subagent sessions are never routed. Default on; enabled: false turns it off.",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": true },
-          "dir": { "type": "string", "description": "Suits directory; relative paths resolve against the agent workspace. Default 'suits'." },
-          "agents": { "type": "array", "items": { "type": "string" }, "description": "Agent ids whose sessions are routed. Default ['main']." }
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "dir": {
+            "type": "string",
+            "description": "Suits directory; relative paths resolve against the agent workspace. Default 'suits'."
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Agent ids whose sessions are routed. Default ['main']."
+          }
         }
       },
       "deriveHeartbeatFromSessionKey": {
@@ -738,7 +886,43 @@
       },
       "senderPrefixPattern": {
         "type": "string",
-        "description": "Regex matching a human display-name prefix some channels prepend to user text (e.g. 'Alice: today weather?'). Supply the name part only \u2014 'Alice|Bob' or '[A-Za-z ]{1,20}' \u2014 the ':' separator and anchoring are added by the plugin. When set, the prefix is stripped from both recall queries and retained transcripts. Unset strips nothing; an invalid regex is ignored."
+        "description": "Regex matching a human display-name prefix some channels prepend to user text (e.g. 'Alice: today weather?'). Supply the name part only — 'Alice|Bob' or '[A-Za-z ]{1,20}' — the ':' separator and anchoring are added by the plugin. When set, the prefix is stripped from both recall queries and retained transcripts. Unset strips nothing; an invalid regex is ignored."
+      },
+      "pressurePause": {
+        "type": "object",
+        "description": "Pressure pause: while the context engine's last assembled view of a chat is at or above pauseAtPressure of its token budget, recall, the inject-folder drain and enrich add nothing to it. Default ON.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "pauseAtPressure": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Default 0.8."
+          }
+        }
+      },
+      "topicDerivations": {
+        "type": "object",
+        "description": "After a desk turn, passProviders write about perTopic uncorrelated search queries for each live ledger topic that has none; stored on the topic (static once set) and read by recall as query candidates. Default ON.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "perTopic": {
+            "type": "number",
+            "description": "Queries per topic. Default 3."
+          },
+          "maxTopicsPerRun": {
+            "type": "number",
+            "description": "Topics derived per turn. Default 2."
+          }
+        }
       }
     },
     "additionalProperties": false
@@ -746,7 +930,7 @@
   "uiHints": {
     "enrichSidecar": {
       "label": "Enrich Sidecar",
-      "placeholder": "default off (needs passProviders)"
+      "placeholder": "{ enabled: true } (synthesis needs passProviders)"
     },
     "daemonIdleTimeout": {
       "label": "Daemon Idle Timeout",
@@ -774,23 +958,23 @@
     },
     "enableObservations": {
       "label": "Enable Observations",
-      "placeholder": "true or false \u2014 stamped on first bank use"
+      "placeholder": "true or false — stamped on first bank use"
     },
     "enableAutoConsolidation": {
       "label": "Enable Auto Consolidation",
-      "placeholder": "true or false \u2014 stamped on first bank use"
+      "placeholder": "true or false — stamped on first bank use"
     },
     "dispositionSkepticism": {
       "label": "Disposition Skepticism",
-      "placeholder": "1\u20135"
+      "placeholder": "1–5"
     },
     "dispositionLiteralism": {
       "label": "Disposition Literalism",
-      "placeholder": "1\u20135"
+      "placeholder": "1–5"
     },
     "dispositionEmpathy": {
       "label": "Disposition Empathy",
-      "placeholder": "1\u20135"
+      "placeholder": "1–5"
     },
     "entityLabels": {
       "label": "Entity Labels",
@@ -900,7 +1084,7 @@
     },
     "retainToolCalls": {
       "label": "Retain Tool Calls",
-      "placeholder": "true (default) \u2014 include tool_use / tool_result blocks in retained JSON"
+      "placeholder": "true (default) — include tool_use / tool_result blocks in retained JSON"
     },
     "retainEveryNTurns": {
       "label": "Retain Every N Turns",
@@ -990,7 +1174,7 @@
     },
     "debugPerfTiming": {
       "label": "Debug Perf Timing",
-      "placeholder": "false (default) \u2014 enable to log per-hook latency"
+      "placeholder": "false (default) — enable to log per-hook latency"
     },
     "enableKnowledgeTools": {
       "label": "Deprecated (ignored)",
@@ -1086,6 +1270,14 @@
     "senderPrefixPattern": {
       "label": "Sender Prefix Pattern",
       "placeholder": "e.g. Alice|Bob (strips 'Alice: ' from recall and retain)"
+    },
+    "pressurePause": {
+      "label": "Pressure Pause",
+      "placeholder": "{ enabled: true, pauseAtPressure: 0.8 }"
+    },
+    "topicDerivations": {
+      "label": "Topic Derivations",
+      "placeholder": "{ enabled: true, perTopic: 3 }"
     }
   }
 }

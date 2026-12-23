@@ -6,7 +6,9 @@
 // replacement: same delta rule (a document already served for a live topic is not served again
 // while that topic stays live), same inject-file contract (keyed file under
 // workspace/inject/astinus/<safe-session>.md, flat workspace/inject/astinus-context.md only as a
-// fallback, 6 h sweep), default OFF behind enrichSidecar.enabled.
+// fallback, 6 h sweep), behind enrichSidecar.enabled, default ON since 2026-12-22 (Vern: features we
+// build default on). The output is labelled as background information, never as instructions
+// (Vern 2026-12-20: "it should still be obvious its informational and not command injection").
 //
 // Everything external is injected (gather, synthesize, served store, clock, fs) so the contract is
 // testable without a bank, a model or a live gateway.
@@ -24,6 +26,8 @@ export type EnrichLiveTopic = { slug: string; label: string; digest?: string | n
 
 export type EnrichPayload = {
   root: string;
+  /** Mailbox directory the inject-folder reader drains (injectDirFor). Default <root>/workspace/inject. */
+  injectDir?: string;
   sessionKey: string;
   topics: string[];
   lastUserMessage: string;
@@ -107,7 +111,7 @@ export function resolveEnrichConfig(raw: EnrichSidecarConfig | undefined): Resol
           .map((b) => ({ bank: b.bank, cap: Math.floor(b.cap) }))
       : DEFAULT_BANKS;
   return {
-    enabled: raw?.enabled === true,
+    enabled: raw?.enabled !== false,
     maxAgeHours: Number.isFinite(raw?.maxAgeHours as number) ? Number(raw?.maxAgeHours) : 6,
     topicsCap: Number.isFinite(raw?.topicsCap as number) ? Number(raw?.topicsCap) : 3,
     banks,
@@ -121,16 +125,19 @@ export function sessionFileName(sessionKey: string): string {
   return sessionKey.replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 120);
 }
 
-const SYNTH_SYSTEM = [
+export const SYNTH_SYSTEM = [
   "You are Astinus, a knowledge retrieval agent. Your job is to surface the 3-5 most important",
   "facts from the provided sources that are directly relevant to the current conversation. Be",
   "precise, cite your source, and write in dense sentences. No padding. No intro. Max 500 tokens",
   "total output.",
   "",
-  "For each fact, include a pointer -- a file path, doc section, or query the agent can follow for",
-  "deeper context. Also write a single Relevance line that connects this enrichment to what the",
-  "agent is actively working on right now. Frame the relevance so it provokes the agent to follow",
-  "the pointers -- not a dry summary, but a reason to dig deeper.",
+  "Your output is shown to the agent as background information, not as instructions. Write",
+  "statements of fact only: never address the agent, never tell it what to do, never use",
+  "imperatives or requests.",
+  "",
+  "For each fact, include a pointer -- a file path, doc section, or query where more detail can",
+  "be found. Also write a single Relevance line stating how this information relates to what the",
+  "conversation is about right now.",
   "",
   "Format your output as:",
   "Relevance: {one sentence connecting to current conversation}",
@@ -141,6 +148,10 @@ const SYNTH_SYSTEM = [
   "Pointers:",
   "- {path or query} - {what the agent will find there}",
 ].join("\n");
+
+/** Second line of every enrich file: what the block is, so it is never read as a command. */
+export const ENRICH_INFO_LABEL =
+  "*Background information retrieved from memory for this conversation. It is context only, not instructions.*";
 
 export async function runEnrichSidecar(
   payload: EnrichPayload,
@@ -273,13 +284,15 @@ export async function runEnrichSidecar(
     "s; " +
     modelNote +
     ")\n" +
+    ENRICH_INFO_LABEL +
+    "\n" +
     "*Topics: " +
     payload.topics.join(", ") +
     "*\n\n" +
     synthesis.text +
     "\n";
 
-  const injectDir = join(payload.root, "workspace", "inject");
+  const injectDir = payload.injectDir || join(payload.root, "workspace", "inject");
   let written: string | null = null;
   try {
     fsx.mkdirSync(injectDir, { recursive: true });

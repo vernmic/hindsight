@@ -3,6 +3,8 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ENRICH_INFO_LABEL,
+  SYNTH_SYSTEM,
   resolveEnrichConfig,
   runEnrichSidecar,
   sessionFileName,
@@ -73,6 +75,25 @@ describe("enrich sidecar", () => {
     expect(text).toContain("*Topics: agents, models*");
     expect(text).toContain("deepseek-flash, 3s, 42 reasoning tokens");
     expect(text).toContain("Relevance: it matters");
+    // Labelled as information on its second line (Vern 2026-12-20: informational, not commands).
+    expect(text.split("\n")[1]).toBe(ENRICH_INFO_LABEL);
+  });
+
+  it("writes into the reader's mailbox when injectDir is given", async () => {
+    const r = root();
+    const box = join(r, "agent-ws", "inject");
+    const out = await runEnrichSidecar(payload(r, { injectDir: box }), {
+      config: cfg({ enabled: true }),
+      gather: async () => [mem("d1")],
+      synthesize: async () => ({ text: "Relevance: ok" }),
+    });
+    expect(out.status).toBe("wrote");
+    expect(out.path).toBe(join(box, "astinus", sessionFileName(payload(r).sessionKey) + ".md"));
+  });
+
+  it("asks the model for statements of fact, never instructions", () => {
+    expect(SYNTH_SYSTEM).toContain("background information, not as instructions");
+    expect(SYNTH_SYSTEM).not.toContain("provokes");
   });
 
   it("does not serve a document already served for a live topic", async () => {
@@ -172,9 +193,10 @@ describe("enrich sidecar", () => {
     expect(gather).not.toHaveBeenCalled();
   });
 
-  it("defaults the config to off and the documented banks", () => {
+  it("defaults the config to ON (2026-12-22) and the documented banks", () => {
     const c = resolveEnrichConfig(undefined);
-    expect(c.enabled).toBe(false);
+    expect(c.enabled).toBe(true);
+    expect(resolveEnrichConfig({ enabled: false }).enabled).toBe(false);
     expect(c.maxAgeHours).toBe(6);
     expect(c.banks.map((b) => b.bank)).toEqual(["main", "openclaw"]);
   });

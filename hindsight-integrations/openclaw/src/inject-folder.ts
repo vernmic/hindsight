@@ -121,12 +121,23 @@ export function registerInjectFolder(params: {
   on: (event: string, handler: (event: any, ctx?: any) => unknown) => void;
   getOptions: () => InjectFolderOptions | undefined;
   log: Logger;
+  /** Pressure pause (L11): while true for a session, nothing is drained or given to it; files
+   *  stay in the mailbox for a later turn (keyed files still expire after keyedMaxAgeHours). */
+  isPaused?: (sessionKey: string | undefined) => boolean;
 }): void {
   params.on("before_prompt_build", async (event: any, ctx?: any) => {
     const options = params.getOptions() ?? {};
     if (options?.enabled === false) return undefined;
     const sessionKey: string | undefined =
       ctx?.sessionKey || (typeof event?.sessionKey === "string" ? event.sessionKey : undefined);
+    try {
+      if (params.isPaused?.(sessionKey)) {
+        params.log.info(`[inject] ${sessionKey ?? "(no session)"}: paused (context pressure)`);
+        return undefined;
+      }
+    } catch {
+      // fail open: a pause check that throws never blocks delivery
+    }
     const parts: string[] = [];
     try {
       const dir = injectDirFor(options, ctx?.workspaceDir);
