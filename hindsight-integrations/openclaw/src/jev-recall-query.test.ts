@@ -159,6 +159,7 @@ describe("recall hook: trigger and Jev query choice", () => {
                 retainQueuePath: join(directory, "queue.jsonl"),
                 logLevel: "error",
                 jevRecallGate: { apiKey: KEY, logPath: logFile() },
+                recallSources: { wisdom: { enabled: false }, thinSubjects: { enabled: false } },
               },
             },
           },

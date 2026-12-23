@@ -13,6 +13,7 @@ import {
   selectByNoul,
   splitJevRequests,
 } from "./jev-recall-gate.js";
+import { clearWisdomCache } from "./recall-sources.js";
 import type { MoltbotPluginAPI, PluginHookAgentContext, ServiceConfig } from "./types.js";
 
 const KEY = "test-key-not-real";
@@ -181,6 +182,20 @@ describe("recall hook with the gate", () => {
       ["m-c", true],
       ["m-d", false],
     ]);
+  });
+
+  it("judges a wisdom candidate with the server pool and can inject it", async () => {
+    clearWisdomCache();
+    jevAnswer = () => jevReply({ m0: 0.1, m1: 0.1, m2: 0.1, m3: 0.1, m4: 0.95 });
+    vi.spyOn(HindsightClient.prototype, "recall").mockImplementation((async (_bank: string, _q: string, opts?: { tags?: string[] }) =>
+      opts?.tags?.includes("type:derived_principles")
+        ? { results: [{ id: "w-1", text: "Echo principle: verify before claiming done", type: "observation", tags: ["type:derived_principles"] }] }
+        : pool) as never);
+    const out = (await run()) as { prependContext: string };
+    expect(out.prependContext).toContain("Echo principle");
+    expect(out.prependContext).not.toContain("Alpha memory");
+    const decision = logged().find((d: { kind: string }) => d.kind === "select");
+    expect(decision.candidates.at(-1)).toEqual(expect.objectContaining({ id: "w-1", selected: true, source: "wisdom" }));
   });
 
   it("injects nothing when Jev keeps no memory", async () => {

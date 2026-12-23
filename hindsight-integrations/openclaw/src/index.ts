@@ -195,7 +195,8 @@ import {
 } from "./session-ledger.js";
 import { EnrichTrigger, isDeskSession as isDeskSessionKey, resolveEnrichTrigger } from "./enrich-trigger.js";
 import { isRecallPaused } from "./pressure-pause.js";
-import { resolveTopicDerivations, runTopicDerivations } from "./topic-derivations.js";
+import { readTopicDerivations, resolveTopicDerivations, runTopicDerivations } from "./topic-derivations.js";
+import { readThinTopicSubjects } from "./session-ledger.js";
 import {
   createTurnNoteTool,
   TURN_NOTE_PROMPT_GUIDANCE,
@@ -205,7 +206,7 @@ import { resolveHostStateRoot, resolveRetainQueuePath } from "./host-paths.js";
 import { registerSuitRouter } from "./suit-router.js";
 import { injectDirFor, registerInjectFolder, writeInjectError } from "./inject-folder.js";
 import { registerStartupMandate } from "./startup-mandate.js";
-import { parseRecallSources } from "./recall-sources.js";
+import { gatherRecallSources, parseRecallSources } from "./recall-sources.js";
 import {
   jevRecallGateActive,
   judgeMemories,
@@ -219,6 +220,7 @@ import {
   chooseRecallQuery,
   getTopicDerivations,
   resolveRecallTrigger,
+  setTopicDerivationsProvider,
 } from "./jev-recall-query.js";
 import {
   lifecycleAuthorityFor,
@@ -3200,6 +3202,11 @@ export default function (api: MoltbotPluginAPI) {
       isPaused: (key) => isRecallPaused(hostStateRoot, key, lifecycle.config?.pressurePause).paused,
     });
     // Startup mandate (feature register L4): grounding block on a session's first prompt.
+    // Jev query candidates: the stored derivations of the two newest ledger topics (enrich track).
+    setTopicDerivationsProvider(async (sessionKey) =>
+      readTopicDerivations(sessionKey, 2).flatMap((topic) => topic.derivations)
+    );
+
     registerStartupMandate({
       on: (event, handler) => onScoped(event, handler as any),
       getOptions: () => lifecycle.config?.startupMandate,
@@ -3595,7 +3602,23 @@ export default function (api: MoltbotPluginAPI) {
           : response.results;
         let results = serverOrder;
         if (jevGateOn) {
-          const pool = response.results.slice(0, jevGate.maxCandidates);
+          // Extra candidates (wisdom, thin-subject probes) join the server pool; the gate judges all.
+          const sourced = currentLifecycle().client
+            ? await gatherRecallSources({
+                client: currentLifecycle().client as any,
+                bank: bankId,
+                query: prompt,
+                sessionKey: resolvedCtxForRecall?.sessionKey,
+                options: pluginConfig.recallSources,
+                readThin: readThinTopicSubjects,
+              }).catch(() => [])
+            : [];
+          if (!isCurrentRecall()) return;
+          const serverPool = response.results.slice(0, jevGate.maxCandidates);
+          const seenIds = new Set(serverPool.map((r: any) => r.id));
+          const extra = sourced.filter((c) => !seenIds.has(c.id) && (seenIds.add(c.id), true));
+          const pool = [...serverPool, ...extra.map((c) => c.result as any)];
+          const poolSource = [...serverPool.map(() => "recall"), ...extra.map((c) => c.source)];
           const decisionBase = {
             kind: "select" as const,
             at: new Date().toISOString(),
@@ -3629,6 +3652,7 @@ export default function (api: MoltbotPluginAPI) {
                   id: typeof r.id === "string" ? r.id : null,
                   noul: judged.nouls[i],
                   selected: pickedSet.has(i),
+                  source: poolSource[i],
                 })),
               },
               (m) => log.warn(m)
