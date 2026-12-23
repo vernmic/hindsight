@@ -178,6 +178,9 @@ export interface PluginConfig {
   // Jev recall gate: judge a wider recall pool per memory and inject only the useful ones
   // (maybe none). Default on; inert without an OpenRouter credential.
   jevRecallGate?: import("./jev-recall-gate.js").JevRecallGateOptions;
+  // When auto-recall fires: "turn-and-reasoning" (default: a turn start, or new reasoning on a
+  // rebuild) or "every-build" (every prompt build, the old behaviour).
+  recallTrigger?: import("./jev-recall-query.js").RecallTrigger;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
   embedPackagePath?: string; // Local path to hindsight package (e.g. '/path/to/hindsight')

@@ -638,8 +638,15 @@
           "maxCandidates": { "type": "integer", "minimum": 1, "description": "Most pool memories judged. Default 30." },
           "poolMaxTokens": { "type": "integer", "minimum": 256, "description": "Recall token budget for the pool while the gate is on. Default 4096." },
           "timeoutMs": { "type": "integer", "minimum": 100, "description": "Jev request timeout. Default 4000." },
-          "logPath": { "type": "string", "description": "Decision log (JSONL). Default <state>/data/hindsight-jev-recall.jsonl." }
+          "logPath": { "type": "string", "description": "Decision log (JSONL). Default <state>/data/hindsight-jev-recall.jsonl." },
+          "chooseQuery": { "type": "boolean", "default": true, "description": "Jev also chooses the recall query: the message, the stored derivations of the 2 newest ledger topics, new reasoning on a reasoning rebuild, or skip (inject nothing). One Choice asked in both option orders, averaged. Any failure searches for the message. Default true." }
         }
+      },
+      "recallTrigger": {
+        "type": "string",
+        "enum": ["turn-and-reasoning", "every-build"],
+        "default": "turn-and-reasoning",
+        "description": "When auto-recall fires. turn-and-reasoning (default): at a turn start (first prompt build of a run, or a new user message) and on a rebuild only when the newest assistant message carries reasoning not yet recalled for; tool-call rebuilds recall nothing. every-build: every prompt build (the old behaviour)."
       },
       "suitRouter": {
         "type": "object",
@@ -946,6 +953,10 @@
     "jevRecallGate": {
       "label": "Jev Recall Gate",
       "placeholder": "{ enabled: true }"
+    },
+    "recallTrigger": {
+      "label": "Recall Trigger",
+      "placeholder": "turn-and-reasoning"
     },
     "suitRouter": {
       "label": "Suit Router",

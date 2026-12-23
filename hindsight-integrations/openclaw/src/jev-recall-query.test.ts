@@ -1,0 +1,251 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HindsightClient } from "@vectorize-io/hindsight-client";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import plugin from "./index.js";
+import { resolveJevRecallGate } from "./jev-recall-gate.js";
+import {
+  RecallTriggerTracker,
+  buildQueryCandidates,
+  buildQueryChoiceQuestions,
+  chooseRecallQuery,
+  getTopicDerivations,
+  latestReasoning,
+  setTopicDerivationsProvider,
+} from "./jev-recall-query.js";
+import type { MoltbotPluginAPI, PluginHookAgentContext, ServiceConfig } from "./types.js";
+
+const KEY = "test-key-not-real";
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const choiceReply = (fwd: Record<string, number>, rev: Record<string, number>) =>
+  json({
+    answers: { fwd: { type: "choice", probabilities: fwd }, rev: { type: "choice", probabilities: rev } },
+    model: "typesafe/jev-1.13-20260917",
+    usage: { input_tokens: 50 },
+  });
+
+const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+const assistant = (...blocks: Array<Record<string, unknown>>) => ({ role: "assistant", content: blocks });
+
+describe("latestReasoning", () => {
+  it("reads the newest assistant message's thinking or reasoning blocks", () => {
+    expect(
+      latestReasoning([
+        assistant({ type: "thinking", thinking: "old" }),
+        user("hi"),
+        assistant({ type: "thinking", thinking: "first" }, { type: "reasoning", text: "second" }, { type: "text", text: "x" }),
+      ])
+    ).toBe("first\n\nsecond");
+  });
+  it("is null when the newest assistant message carries no reasoning", () => {
+    expect(latestReasoning([assistant({ type: "thinking", thinking: "old" }), assistant({ type: "toolCall", name: "exec" })])).toBeNull();
+    expect(latestReasoning([user("only")])).toBeNull();
+  });
+});
+
+describe("RecallTriggerTracker", () => {
+  const base = [user("fix it"), assistant({ type: "thinking", thinking: "previous turn" })];
+  it("fires at a turn start, not on a tool-call rebuild, again on new reasoning, once per reasoning", () => {
+    const t = new RecallTriggerTracker();
+    const d = (firstBuildOfRun: boolean, messages: unknown[], userText = "fix it") =>
+      t.decide("turn-and-reasoning", "s", { firstBuildOfRun, userText, messages });
+    expect(d(true, base)).toEqual({ fire: true, trigger: "turn-start" });
+    expect(d(false, [...base, assistant({ type: "toolCall", name: "exec" })])).toEqual({ fire: false });
+    const withReasoning = [...base, assistant({ type: "thinking", thinking: "check the liveness probe" })];
+    expect(d(false, withReasoning)).toEqual({ fire: true, trigger: "reasoning", reasoning: "check the liveness probe" });
+    expect(d(false, withReasoning)).toEqual({ fire: false });
+    expect(d(false, withReasoning, "a new message")).toEqual({ fire: true, trigger: "turn-start" });
+    expect(d(true, withReasoning, "a new message")).toEqual({ fire: true, trigger: "turn-start" });
+  });
+  it("every-build always fires; no session key keeps the old behaviour", () => {
+    const t = new RecallTriggerTracker();
+    expect(t.decide("every-build", "s", { firstBuildOfRun: false, userText: "x", messages: [] })).toEqual({ fire: true, trigger: "every-build" });
+    expect(t.decide("turn-and-reasoning", undefined, { firstBuildOfRun: false, userText: "x", messages: [] }).fire).toBe(true);
+  });
+});
+
+describe("query candidates and choice", () => {
+  const gate = resolveJevRecallGate({ apiKey: KEY }, {});
+  it("orders message, topics, reasoning and drops duplicates", () => {
+    const c = buildQueryCandidates({ message: "msg", derivations: ["Topic A", "msg", " topic a "], reasoning: "think" });
+    expect(c.map((x) => [x.key, x.source, x.text])).toEqual([
+      ["q0", "message", "msg"],
+      ["q1", "topic", "Topic A"],
+      ["q2", "reasoning", "think"],
+    ]);
+  });
+  it("asks the same Choice forward with skip last and fully reversed", () => {
+    const { fwd, rev } = buildQueryChoiceQuestions(buildQueryCandidates({ message: "m", derivations: ["t"] }));
+    expect(Object.keys(fwd.criteria)).toEqual(["q0", "q1", "skip"]);
+    expect(Object.keys(rev.criteria)).toEqual(["skip", "q1", "q0"]);
+    expect(fwd.criteria.q1).toBe("Search for: t");
+  });
+  it("averages both orders, so a first-option lean alone does not decide", async () => {
+    const cands = buildQueryCandidates({ message: "m", derivations: ["t"] });
+    const fetchMock = vi.fn(async () => choiceReply({ q0: 0.55, q1: 0.4, skip: 0.05 }, { skip: 0.05, q1: 0.75, q0: 0.2 }));
+    const got = await chooseRecallQuery(gate, "task", null, cands, { fetch: fetchMock as typeof fetch });
+    expect(got.choice?.key).toBe("q1");
+    expect(got.probabilities.q1).toBeCloseTo(0.575);
+  });
+  it("returns null for skip and throws on a missing option", async () => {
+    const cands = buildQueryCandidates({ message: "m" });
+    const skip = await chooseRecallQuery(gate, "t", null, cands, {
+      fetch: (async () => choiceReply({ q0: 0.3, skip: 0.7 }, { skip: 0.6, q0: 0.4 })) as typeof fetch,
+    });
+    expect(skip.choice).toBeNull();
+    await expect(
+      chooseRecallQuery(gate, "t", null, cands, { fetch: (async () => choiceReply({ q0: 1 }, { q0: 1 })) as typeof fetch })
+    ).rejects.toThrow("missing option skip");
+  });
+  it("never lets a failing derivations provider cost the turn", async () => {
+    setTopicDerivationsProvider(async () => {
+      throw new Error("ledger locked");
+    });
+    expect(await getTopicDerivations("s")).toEqual([]);
+    setTopicDerivationsProvider(null);
+    expect(await getTopicDerivations("s")).toEqual([]);
+  });
+});
+
+describe("recall hook: trigger and Jev query choice", () => {
+  let service: ServiceConfig;
+  let hooks: Map<string, Parameters<MoltbotPluginAPI["on"]>[1]>;
+  let directory: string;
+  let choose: (fwdKeys: string[]) => Response;
+  let jevDown = false;
+  const queries: Array<Record<string, { criteria: Record<string, string> }>> = [];
+  const pool = { results: [{ id: "m-a", text: "Alpha memory", type: "observation" as const }] };
+  const logFile = () => join(directory, "jev.jsonl");
+  const logged = () => readFileSync(logFile(), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  let session = 0;
+  let ctx: PluginHookAgentContext;
+
+  beforeEach(async () => {
+    session += 1;
+    ctx = { agentId: "main", sessionKey: `agent:main:telegram:group:-1:topic:q${session}`, messageProvider: "telegram", channelId: "c", senderId: "u" };
+    directory = mkdtempSync(join(tmpdir(), "hindsight-jev-query-"));
+    hooks = new Map();
+    queries.length = 0;
+    jevDown = false;
+    // Default: Jev picks the message.
+    choose = (keys) => choiceReply(Object.fromEntries(keys.map((k) => [k, k === "q0" ? 0.8 : 0.1])), Object.fromEntries(keys.map((k) => [k, k === "q0" ? 0.8 : 0.1])));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (!String(url).endsWith("/v1/systemone")) return json({ api_version: "0.10.0", features: { store_document_text: true } });
+        if (jevDown) return new Response("down", { status: 503 });
+        const body = JSON.parse(String(init?.body));
+        if (body.questions.fwd) {
+          queries.push(body.questions);
+          return choose(Object.keys(body.questions.fwd.criteria));
+        }
+        return json({ answers: Object.fromEntries(Object.keys(body.questions).map((k) => [k, { type: "noul", noul: 0.9 }])) });
+      })
+    );
+    const api: MoltbotPluginAPI = {
+      config: {
+        plugins: {
+          entries: {
+            "hindsight-openclaw": {
+              config: {
+                hindsightApiUrl: "http://localhost:8888",
+                bankId: "test-bank",
+                dynamicBankId: false,
+                autoRecall: true,
+                autoRetain: false,
+                recallTimeoutMs: 1000,
+                retainQueuePath: join(directory, "queue.jsonl"),
+                logLevel: "error",
+                jevRecallGate: { apiKey: KEY, logPath: logFile() },
+              },
+            },
+          },
+        },
+      },
+      registerService: (registered) => {
+        service = registered;
+      },
+      on: (name, handler) => {
+        hooks.set(name, handler);
+      },
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    };
+    plugin(api);
+    await service.start();
+  });
+  afterEach(async () => {
+    setTopicDerivationsProvider(null);
+    await service.stop();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const msg = "How did we fix the gateway liveness?";
+  const build = (messages: unknown[]) =>
+    hooks.get("before_prompt_build")!({ currentUserMessage: msg, messages: [...messages, user(msg)] }, ctx);
+
+  it("recalls at the turn start and not on a plain tool-call rebuild", async () => {
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    const first = (await build([])) as { prependContext: string };
+    expect(first.prependContext).toContain("Alpha memory");
+    expect(recall).toHaveBeenCalledTimes(1);
+    expect(recall.mock.calls[0][1]).toBe(msg);
+    expect(await build([assistant({ type: "toolCall", name: "exec" })])).toBeUndefined();
+    expect(recall).toHaveBeenCalledTimes(1);
+  });
+
+  it("recalls on new reasoning and offers it as a query candidate", async () => {
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    await build([]);
+    choose = (keys) => {
+      const pick = keys.find((k) => k !== "skip" && k !== "q0") ?? "q0";
+      const p = Object.fromEntries(keys.map((k) => [k, k === pick ? 0.9 : 0.05]));
+      return choiceReply(p, p);
+    };
+    const out = (await build([assistant({ type: "thinking", thinking: "check the health probe history" })])) as { prependContext: string };
+    expect(out.prependContext).toContain("Alpha memory");
+    expect(recall).toHaveBeenCalledTimes(2);
+    expect(Object.values(queries[1].fwd.criteria)).toContain("Search for: check the health probe history");
+    expect(recall.mock.calls[1][1]).toBe("check the health probe history");
+    const q = logged().filter((d) => d.kind === "query");
+    expect(q.map((d) => d.trigger)).toEqual(["turn-start", "reasoning"]);
+  });
+
+  it("injects nothing when Jev chooses skip", async () => {
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    choose = (keys) => {
+      const p = Object.fromEntries(keys.map((k) => [k, k === "skip" ? 0.9 : 0.1]));
+      return choiceReply(p, p);
+    };
+    expect(await build([])).toBeUndefined();
+    expect(recall).not.toHaveBeenCalled();
+    const [d] = logged();
+    expect([d.kind, d.outcome]).toEqual(["query", "skip"]);
+  });
+
+  it("searches for a chosen topic derivation", async () => {
+    setTopicDerivationsProvider(async (key) => (key === ctx.sessionKey ? ["gateway watchdog restart history"] : []));
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    choose = (keys) => {
+      const p = Object.fromEntries(keys.map((k) => [k, k === "q1" ? 0.9 : 0.05]));
+      return choiceReply(p, p);
+    };
+    await build([]);
+    expect(recall.mock.calls[0][1]).toBe("gateway watchdog restart history");
+    expect(logged()[0].candidates.map((c: { source: string }) => c.source)).toEqual(["message", "topic", "skip"]);
+  });
+
+  it("falls back to the message and normal recall when Jev fails", async () => {
+    jevDown = true;
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    const out = (await build([])) as { prependContext: string };
+    expect(recall.mock.calls[0][1]).toBe(msg);
+    expect(out.prependContext).toContain("Alpha memory");
+    expect(logged().map((d) => [d.kind, d.outcome])).toEqual([
+      ["query", "fallback"],
+      ["select", "fallback"],
+    ]);
+  });
+});

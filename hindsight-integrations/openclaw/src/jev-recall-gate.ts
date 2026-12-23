@@ -40,6 +40,8 @@ export type JevRecallGateOptions = {
   timeoutMs?: number;
   /** Decision log (JSONL). Default <state>/hindsight-jev-recall.jsonl. */
   logPath?: string;
+  /** Jev also chooses the recall query (message, topic derivations, reasoning, or skip). Default true. */
+  chooseQuery?: boolean;
 };
 
 export type ResolvedJevRecallGate = Required<Omit<JevRecallGateOptions, "apiKey" | "logPath">> & {
@@ -89,6 +91,7 @@ export function resolveJevRecallGate(
     poolMaxTokens: Math.floor(num(o.poolMaxTokens, (n) => n >= 256, JEV_RECALL_DEFAULTS.poolMaxTokens)),
     timeoutMs: Math.floor(num(o.timeoutMs, (n) => n >= 100, JEV_RECALL_DEFAULTS.timeoutMs)),
     logPath: typeof o.logPath === "string" && o.logPath.trim() ? o.logPath.trim() : defaultLogPath,
+    chooseQuery: o.chooseQuery !== false,
   };
 }
 
@@ -106,6 +109,8 @@ export function buildJevRecallState(task: string, context: string | null | undef
   return c && c !== t ? `Current task:\n${t}\n\nRecent conversation:\n${c}` : `Current task:\n${t}`;
 }
 
+/** Any System One question (Noul, Choice, ...): the wire object, passed through untouched. */
+export type SystemOneQuestion = { type: string; instructions: unknown; criteria?: unknown };
 type Question = { type: "noul"; instructions: { task: string; memory: string } };
 
 /** One Noul per memory, keyed m0, m1, ... in pool order; the memory rides in its own question. */
@@ -118,15 +123,15 @@ export function buildJevRecallQuestions(memories: string[]): Record<string, Ques
 }
 
 /** Questions grouped so each request body stays under `maxBytes`; never an empty group. */
-export function splitJevRequests(
+export function splitJevRequests<Q extends SystemOneQuestion>(
   model: string,
   state: string,
-  questions: Record<string, Question>,
+  questions: Record<string, Q>,
   maxBytes = MAX_REQUEST_BYTES
-): Array<Record<string, Question>> {
+): Array<Record<string, Q>> {
   const base = Buffer.byteLength(JSON.stringify({ model, state, questions: {} }), "utf8");
-  const groups: Array<Record<string, Question>> = [];
-  let current: Record<string, Question> = {};
+  const groups: Array<Record<string, Q>> = [];
+  let current: Record<string, Q> = {};
   let used = base;
   for (const [key, q] of Object.entries(questions)) {
     const size = Buffer.byteLength(JSON.stringify({ [key]: q }), "utf8");
@@ -142,26 +147,32 @@ export function splitJevRequests(
   return groups;
 }
 
-export type JevJudgement = {
-  nouls: Array<number | null>;
+/** A System One answer as the gateway returns it (Noul: `noul`; Choice: `choice` + `probabilities`). */
+export type SystemOneAnswer = { type?: string; noul?: unknown; choice?: unknown; probabilities?: unknown };
+
+export type SystemOneReply = {
+  answers: Record<string, SystemOneAnswer>;
   model: string | null;
   requests: number;
   inputTokens: number;
   elapsedMs: number;
 };
 
-/** Asks every question; throws on any transport, status or envelope failure (caller falls back). */
-export async function judgeMemories(
+export type JevDeps = { fetch?: typeof fetch; signal?: AbortSignal };
+
+/**
+ * The one Jev client: asks `questions` over one `state` on `<baseUrl>/v1/systemone`, split into
+ * requests under MAX_REQUEST_BYTES and sent in parallel, all under the gate's timeout. Throws on
+ * any transport, status or envelope failure, so every caller can fall back.
+ */
+export async function askSystemOne(
   gate: ResolvedJevRecallGate,
-  task: string,
-  context: string | null | undefined,
-  memories: string[],
-  deps: { fetch?: typeof fetch; signal?: AbortSignal } = {}
-): Promise<JevJudgement> {
+  state: string,
+  questions: Record<string, SystemOneQuestion>,
+  deps: JevDeps = {}
+): Promise<SystemOneReply> {
   if (!gate.apiKey) throw new Error("no Jev credential");
   const doFetch = deps.fetch ?? fetch;
-  const state = buildJevRecallState(task, context);
-  const questions = buildJevRecallQuestions(memories);
   const groups = splitJevRequests(gate.model, state, questions);
   const started = Date.now();
   const timeout = AbortSignal.timeout(gate.timeoutMs);
@@ -180,25 +191,49 @@ export async function judgeMemories(
       if (!payload || typeof payload !== "object" || payload.error || !payload.answers) {
         throw new Error("Jev reply has no answers");
       }
-      return payload as { answers: Record<string, { noul?: unknown }>; model?: string; usage?: { input_tokens?: number } };
+      return payload as { answers: Record<string, SystemOneAnswer>; model?: string; usage?: { input_tokens?: number } };
     })
   );
-  const nouls: Array<number | null> = memories.map(() => null);
+  const answers: Record<string, SystemOneAnswer> = {};
   let inputTokens = 0;
   let model: string | null = null;
   for (const reply of replies) {
     inputTokens += Number(reply.usage?.input_tokens) || 0;
     model = model ?? (typeof reply.model === "string" ? reply.model : null);
-    for (const [key, answer] of Object.entries(reply.answers)) {
-      const i = Number(key.slice(1));
-      const v = answer?.noul;
-      if (key.startsWith("m") && Number.isInteger(i) && i >= 0 && i < nouls.length && typeof v === "number" && Number.isFinite(v)) {
-        nouls[i] = Math.min(1, Math.max(0, v));
-      }
-    }
+    Object.assign(answers, reply.answers);
   }
+  return { answers, model, requests: groups.length, inputTokens, elapsedMs: Date.now() - started };
+}
+
+/** Each key's Noul in [0, 1], or null when unanswered or malformed. */
+export function readNouls(answers: Record<string, SystemOneAnswer>, keys: string[]): Array<number | null> {
+  return keys.map((key) => {
+    const v = answers[key]?.noul;
+    return typeof v === "number" && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : null;
+  });
+}
+
+export type JevJudgement = {
+  nouls: Array<number | null>;
+  model: string | null;
+  requests: number;
+  inputTokens: number;
+  elapsedMs: number;
+};
+
+/** One Noul per memory over the task state; throws on failure (caller falls back). */
+export async function judgeMemories(
+  gate: ResolvedJevRecallGate,
+  task: string,
+  context: string | null | undefined,
+  memories: string[],
+  deps: JevDeps = {}
+): Promise<JevJudgement> {
+  const questions = buildJevRecallQuestions(memories);
+  const reply = await askSystemOne(gate, buildJevRecallState(task, context), questions, deps);
+  const nouls = readNouls(reply.answers, Object.keys(questions));
   if (nouls.every((n) => n === null)) throw new Error("Jev answered none of the memories");
-  return { nouls, model, requests: groups.length, inputTokens, elapsedMs: Date.now() - started };
+  return { nouls, model: reply.model, requests: reply.requests, inputTokens: reply.inputTokens, elapsedMs: reply.elapsedMs };
 }
 
 /** Pool indices at or above the threshold, best first (ties keep pool order), at most `max`. */
@@ -212,11 +247,16 @@ export function selectByNoul(nouls: Array<number | null>, threshold: number, max
 }
 
 export type JevRecallDecision = {
+  /** "select": the pool judgement; "query": the recall-query choice. Absent on old lines = select. */
+  kind?: "select" | "query";
   at: string;
   bank: string;
   session?: string;
   queryHash: string;
-  outcome: "selected" | "none" | "fallback";
+  /** select: selected | none | fallback. query: chosen | skip | fallback. */
+  outcome: "selected" | "none" | "fallback" | "chosen" | "skip";
+  /** query only: what fired the recall ("turn-start" | "reasoning" | "every-build"). */
+  trigger?: string;
   reason?: string;
   model?: string | null;
   threshold: number;

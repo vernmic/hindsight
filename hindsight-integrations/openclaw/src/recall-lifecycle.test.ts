@@ -57,6 +57,8 @@ describe("automatic recall service lifecycle", () => {
                 autoRecall: true,
                 autoRetain: false,
                 recallTimeoutMs: 1000,
+                // Repeated builds of one message model concurrent builds, not tool-call rebuilds.
+                recallTrigger: "every-build",
                 retainQueuePath: join(directory, "queue.jsonl"),
                 logLevel: "error",
               },

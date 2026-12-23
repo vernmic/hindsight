@@ -205,6 +205,13 @@ import {
   selectByNoul,
 } from "./jev-recall-gate.js";
 import {
+  RecallTriggerTracker,
+  buildQueryCandidates,
+  chooseRecallQuery,
+  getTopicDerivations,
+  resolveRecallTrigger,
+} from "./jev-recall-query.js";
+import {
   lifecycleAuthorityFor,
   lifecycleScope as sharedLifecycleScope,
   newLifecycleAuthority,
@@ -396,6 +403,8 @@ function retainMessageHash(message: unknown): string {
 // Where the running agent run started in each session's transcript, recorded by
 // before_prompt_build and consumed by agent_end. See runStartMarker.
 const runStartBySession = new Map<string, string | null>();
+// What recall last fired for, per session (turn start / new reasoning); see jev-recall-query.ts.
+const recallTriggerTracker = new RecallTriggerTracker();
 // The run's request as before_prompt_build saw it. Codex drops an already-persisted
 // user message from agent_end's snapshot, and a run with no user message was
 // never saved. (#6073)
@@ -2472,6 +2481,10 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
         : undefined,
     jevRecallGate:
       config.jevRecallGate && typeof config.jevRecallGate === "object" ? { ...config.jevRecallGate } : undefined,
+    recallTrigger:
+      config.recallTrigger === "every-build" || config.recallTrigger === "turn-and-reasoning"
+        ? config.recallTrigger
+        : undefined,
     turnMiddleAgeTurns:
       Number.isInteger(config.turnMiddleAgeTurns) && config.turnMiddleAgeTurns! >= 1
         ? config.turnMiddleAgeTurns
@@ -3139,6 +3152,8 @@ export default function (api: MoltbotPluginAPI) {
       // Prompts are rebuilt inside a run (tool loops, a user message sent while the
       // agent works), so only the first build of a run marks where it started.
       const runSessionKey = ctx?.sessionKey;
+      // Read before the marker below is set: true only on the first build of a run.
+      const firstBuildOfRun = runSessionKey ? !runStartBySession.has(runSessionKey) : true;
       if (
         runSessionKey &&
         !runStartBySession.has(runSessionKey) &&
@@ -3266,6 +3281,16 @@ export default function (api: MoltbotPluginAPI) {
         const recallContextTurns = pluginConfig.recallContextTurns ?? 1;
         const recallMaxQueryChars = pluginConfig.recallMaxQueryChars ?? 800;
         const sessionMessages = event.context?.sessionEntry?.messages ?? event.messages ?? [];
+        // Recall fires at a turn start and on new reasoning, not on tool-call rebuilds (jev-recall-query.ts).
+        const recallFire = recallTriggerTracker.decide(
+          resolveRecallTrigger(pluginConfig.recallTrigger),
+          sessionKeyForCache,
+          { firstBuildOfRun, userText: extracted, messages: event.messages ?? sessionMessages }
+        );
+        if (!recallFire.fire) {
+          debug("[Hindsight] Prompt rebuild with no new turn or reasoning, skipping recall");
+          return;
+        }
         const messageCount = sessionMessages.length;
         debug(
           `[Hindsight] event.messages count: ${messageCount}, roles: ${sessionMessages.map((m: any) => m.role).join(",")}`
@@ -3323,8 +3348,83 @@ export default function (api: MoltbotPluginAPI) {
           ? Math.max(pluginConfig.recallMaxTokens || 1024, jevGate.poolMaxTokens)
           : pluginConfig.recallMaxTokens || 1024;
 
+        // Jev chooses the query: the message, topic derivations, new reasoning, or skip.
+        let recallQuery = prompt;
+        if (jevGateOn && jevGate.chooseQuery) {
+          const queryCandidates = buildQueryCandidates({
+            message: prompt,
+            derivations: await getTopicDerivations(sessionKeyForCache),
+            reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
+          });
+          const messageHash = createHash("sha256")
+            .update(prompt.trim().toLowerCase().replace(/\s+/g, " "))
+            .digest("hex")
+            .slice(0, 16);
+          const queryBase = {
+            kind: "query" as const,
+            at: new Date().toISOString(),
+            bank: bankId,
+            session: sessionKeyForCache,
+            queryHash: messageHash,
+            trigger: recallFire.trigger,
+            threshold: jevGate.threshold,
+          };
+          try {
+            const picked = await chooseRecallQuery(jevGate, extracted, composedPrompt, queryCandidates, {
+              signal: recallLifecycle.signal,
+            });
+            if (!isCurrentRecall()) return;
+            logJevRecallDecision(
+              jevGate.logPath,
+              {
+                ...queryBase,
+                outcome: picked.choice ? "chosen" : "skip",
+                model: picked.model,
+                elapsedMs: picked.elapsedMs,
+                requests: picked.requests,
+                inputTokens: picked.inputTokens,
+                candidates: [
+                  ...queryCandidates.map((c) => ({
+                    id: c.key,
+                    noul: picked.probabilities[c.key] ?? null,
+                    selected: picked.choice?.key === c.key,
+                    source: c.source,
+                  })),
+                  { id: "skip", noul: picked.probabilities.skip ?? null, selected: !picked.choice, source: "skip" },
+                ],
+              },
+              (m) => log.warn(m)
+            );
+            if (!picked.choice) {
+              log.info(`jev recall query: skip (${recallFire.trigger}, bank: ${bankId})`);
+              return;
+            }
+            recallQuery =
+              picked.choice.source === "message"
+                ? prompt
+                : picked.choice.text.slice(0, recallMaxQueryChars);
+            log.info(
+              `jev recall query: ${picked.choice.source} of ${queryCandidates.length} (${recallFire.trigger}, ${picked.elapsedMs}ms, bank: ${bankId})`
+            );
+          } catch (err) {
+            if (!isCurrentRecall()) return;
+            const reason = err instanceof Error ? err.message : String(err);
+            logJevRecallDecision(
+              jevGate.logPath,
+              {
+                ...queryBase,
+                outcome: "fallback",
+                reason,
+                candidates: queryCandidates.map((c) => ({ id: c.key, noul: null, selected: c.source === "message", source: c.source })),
+              },
+              (m) => log.warn(m)
+            );
+            log.warn(`jev recall query: ${reason}; searching for the message instead`);
+          }
+        }
+
         // Recall with deduplication: reuse in-flight request for same bank
-        const normalizedPrompt = prompt.trim().toLowerCase().replace(/\s+/g, " ");
+        const normalizedPrompt = recallQuery.trim().toLowerCase().replace(/\s+/g, " ");
         const queryHash = createHash("sha256").update(normalizedPrompt).digest("hex").slice(0, 16);
         const recallKey = `${bankId}::${queryHash}`;
         const existing = inflightRecalls.get(recallKey);
@@ -3336,7 +3436,7 @@ export default function (api: MoltbotPluginAPI) {
           const recallTimeoutMs = pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS;
           recallPromise = client.recall(
             {
-              query: prompt,
+              query: recallQuery,
               maxTokens: recallMaxTokens,
               budget: pluginConfig.recallBudget,
               types: pluginConfig.recallTypes,
@@ -3386,6 +3486,7 @@ export default function (api: MoltbotPluginAPI) {
         if (jevGateOn) {
           const pool = response.results.slice(0, jevGate.maxCandidates);
           const decisionBase = {
+            kind: "select" as const,
             at: new Date().toISOString(),
             bank: bankId,
             session: resolvedCtxForRecall?.sessionKey,
