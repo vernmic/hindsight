@@ -64,6 +64,8 @@ describe("request building and selection", () => {
     expect(selectByNoul([0.9, 0.2, 0.7, null, 0.7], 0.5, 5)).toEqual([0, 2, 4]);
     expect(selectByNoul([0.9, 0.2, 0.7], 0.5, 1)).toEqual([0]);
     expect(selectByNoul([0.1, 0.2], 0.5, 5)).toEqual([]);
+    const texts = ["gateway-watchdog.cmd wraps gateway.cmd in a restart loop and logs crashes", "The watchdog gateway-watchdog.cmd wraps gateway.cmd in an infinite restart loop, logging crashes", "Nothing supervises the gateway process today"];
+    expect(selectByNoul([0.77, 0.71, 0.6], 0.5, 5, texts)).toEqual([0, 2]);
   });
 });
 

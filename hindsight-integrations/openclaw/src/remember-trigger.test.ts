@@ -29,6 +29,14 @@ describe("parseRememberRequest", () => {
       "Remember to always use pwsh 7 for the kit scripts",
       "to always use pwsh 7 for the kit scripts",
     ],
+    [
+      "Claude here, smoke test 5. Remember that the OC2 smoke passed the gate check.",
+      "the OC2 smoke passed the gate check.",
+    ],
+    [
+      "Looks good.\nPlease remember: enrich runs only on desk chats\n\nNow check the build",
+      "enrich runs only on desk chats",
+    ],
   ])("saves %j", (text, expected) => {
     expect(parseRememberRequest(text)).toBe(expected);
   });
@@ -42,6 +50,8 @@ describe("parseRememberRequest", () => {
     "remember this",
     "what did we decide yesterday",
     "can you remember the port",
+    "The build is done. Do you remember the port?",
+    "Earlier we said I remember that build",
     "",
   ])("ignores %j", (text) => {
     expect(parseRememberRequest(text)).toBeNull();

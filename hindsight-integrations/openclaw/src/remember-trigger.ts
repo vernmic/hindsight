@@ -44,11 +44,12 @@ const MIN_CONTENT_CHARS = 8;
 const MAX_CONTENT_CHARS = 4000;
 const RESULT_CACHE_MAX = 500;
 
-// Start of message, an optional vocative ("@bot " or "Fizban, "), optional "please", then the
+// Start of the message OR of any later sentence or line (12-22 OC2: "Claude here, test 5. Remember
+// that ..." was missed), an optional vocative ("@bot " or "Fizban, "), optional "please", then the
 // verb. A bare name without a comma is not taken as a vocative, so "we remember that ..." and
-// "do you remember ..." never match.
+// "do you remember ..." never match. The content runs to the end of that paragraph.
 const REMEMBER_RE =
-  /^\s*(?:@[\w.-]{1,40}[\s,:]+|[a-z][\w-]{1,30}\s*[,:]\s*)?(?:please[\s,]+)?(?:remember|memorize|memorise|don't forget|do not forget)(?:\s+(?:that|this))?\s*[:,-]?\s+([\s\S]+)$/i;
+  /(?:^|[.!?]\s+|\n\s*)(?:@[\w.-]{1,40}[\s,:]+|[a-z][\w-]{1,30}\s*[,:]\s*)?(?:please[\s,]+)?(?:remember|memorize|memorise|don't forget|do not forget)(?:\s+(?:that|this))?\s*[:,-]?\s+([^\n]+(?:\n(?!\s*\n)[^\n]+)*)/i;
 
 /** The content to save when `text` is an explicit request to remember it, else null. */
 export function parseRememberRequest(text: string | undefined | null): string | null {

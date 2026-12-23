@@ -3665,7 +3665,12 @@ export default function (api: MoltbotPluginAPI) {
               { signal: recallLifecycle.signal }
             );
             if (!isCurrentRecall()) return;
-            const picked = selectByNoul(judged.nouls, jevGate.threshold, jevGate.maxMemories);
+            const picked = selectByNoul(
+              judged.nouls,
+              jevGate.threshold,
+              jevGate.maxMemories,
+              pool.map((r: any) => String(r.text ?? ""))
+            );
             const pickedSet = new Set(picked);
             results = picked.map((i) => pool[i]);
             logJevRecallDecision(

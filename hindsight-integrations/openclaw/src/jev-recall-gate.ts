@@ -237,13 +237,44 @@ export async function judgeMemories(
 }
 
 /** Pool indices at or above the threshold, best first (ties keep pool order), at most `max`. */
-export function selectByNoul(nouls: Array<number | null>, threshold: number, max: number): number[] {
-  return nouls
+/** Word overlap at or above which two memories count as the same fact (12-22 OC2: the bank held
+    the watchdog fact four times and all four were kept). */
+export const NEAR_DUPLICATE_OVERLAP = 0.7;
+
+function words(text: string): Set<string> {
+  return new Set(text.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2));
+}
+
+/** Share of the smaller word set that the other one also has. */
+export function wordOverlap(a: string, b: string): number {
+  const x = words(a);
+  const y = words(b);
+  if (x.size === 0 || y.size === 0) return 0;
+  let shared = 0;
+  for (const w of x) if (y.has(w)) shared++;
+  return shared / Math.min(x.size, y.size);
+}
+
+/** Pool indices at or above the threshold, best first (ties keep pool order), at most `max`.
+ *  With `texts`, a memory repeating one already kept (word overlap >= NEAR_DUPLICATE_OVERLAP) is
+ *  skipped, so the cap fills with distinct facts. */
+export function selectByNoul(
+  nouls: Array<number | null>,
+  threshold: number,
+  max: number,
+  texts?: string[]
+): number[] {
+  const ranked = nouls
     .map((n, i) => ({ n, i }))
     .filter((x): x is { n: number; i: number } => x.n !== null && x.n >= threshold)
-    .sort((a, b) => b.n - a.n || a.i - b.i)
-    .slice(0, max)
-    .map((x) => x.i);
+    .sort((a, b) => b.n - a.n || a.i - b.i);
+  const kept: number[] = [];
+  for (const { i } of ranked) {
+    if (kept.length >= max) break;
+    if (texts && kept.some((k) => wordOverlap(texts[k] ?? "", texts[i] ?? "") >= NEAR_DUPLICATE_OVERLAP)) continue;
+    kept.push(i);
+  }
+  return kept;
 }
 
 export type JevRecallDecision = {
