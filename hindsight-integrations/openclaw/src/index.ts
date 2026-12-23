@@ -40,6 +40,7 @@ import {
   isOperationalSessionKey,
   matchesSessionPattern,
 } from "./session-patterns.js";
+import { withoutPluginSteering } from "./message-filter.js";
 import { parseSessionFile } from "./session-file.js";
 import { createHash, randomUUID } from "crypto";
 import { dirname, join } from "path";
@@ -1584,8 +1585,7 @@ export function jevConversationEntries(messages: any[] | undefined): Conversatio
         .join("\n");
     }
     content = stripMemoryTags(content).trim();
-    content = stripMetadataEnvelopes(content);
-    content = stripRuntimeEnvelope(stripInlineTimestampPrefix(content)).trim();
+    content = cleanRecallText(content).trim();
     if (content) out.push({ role, text: content });
   }
   return out;
@@ -3633,15 +3633,24 @@ export default function (api: MoltbotPluginAPI) {
           event.context?.sessionEntry?.messages ?? event.messages ?? []
         );
         // Recall fires at a turn start and on new reasoning, not on tool-call rebuilds (jev-recall-query.ts).
+        // The trigger reads the same steering-free messages the recall context does.
+        const steeringFreeMessages = Array.isArray(event.messages)
+          ? withoutPluginSteering(event.messages)
+          : sessionMessages;
         const recallFire = recallTriggerTracker.decide(
           resolveRecallTrigger(pluginConfig.recallTrigger),
           sessionKeyForCache,
-          { firstBuildOfRun, userText: extracted, messages: event.messages ?? sessionMessages }
+          { firstBuildOfRun, userText: extracted, messages: steeringFreeMessages }
         );
         if (!recallFire.fire) {
           debug("[Hindsight] Prompt rebuild with no new turn or reasoning, skipping recall");
           return;
         }
+        // Host markers in reasoning never reach a search or the Jev state (upstream stripHostMarkers).
+        const recallReasoning =
+          recallFire.trigger === "reasoning" && recallFire.reasoning
+            ? cleanRecallText(recallFire.reasoning).trim() || null
+            : null;
         const messageCount = sessionMessages.length;
         debug(
           `[Hindsight] event.messages count: ${messageCount}, roles: ${sessionMessages.map((m: any) => m.role).join(",")}`
@@ -3726,11 +3735,11 @@ export default function (api: MoltbotPluginAPI) {
             task: extracted,
             recent: recentConversation(
               jevConversationEntries(
-                Array.isArray(event.messages) && event.messages.length ? event.messages : sessionMessages
+                steeringFreeMessages.length ? steeringFreeMessages : sessionMessages
               ),
               extracted
             ),
-            reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
+            reasoning: recallReasoning,
             now: firingNow,
           });
           const stateInfo = { hash: jevState.hash, length: jevState.length, truncated: jevState.truncated };
@@ -3754,8 +3763,10 @@ export default function (api: MoltbotPluginAPI) {
           if (jevGateOn && jevGate.chooseQuery) {
             const queryCandidates = buildQueryCandidates({
               message: bareMessage,
-              derivations: await getTopicDerivations(sessionKeyForCache),
-              reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
+              derivations: (await getTopicDerivations(sessionKeyForCache))
+                .map((d) => cleanRecallText(d).trim())
+                .filter((d) => d.length > 0),
+              reasoning: recallReasoning,
             });
             const messageHash = sha16(prompt.trim().toLowerCase().replace(/\s+/g, " "));
             const queryBase = () => ({
@@ -5297,17 +5308,7 @@ function messageFingerprint(message: unknown): string {
     .digest("hex");
 }
 
-/**
- * Drops the messages a host plugin pushed into a running turn (OpenClaw's Advisor
- * steering a run off course): role "user", but text no user wrote. Kept, they were
- * stored as the user's words, moved where a run's retention starts, and counted as
- * turns (#6918). OpenClaw stamps them with `__openclaw.pluginSteering`. `display:
- * false` and `internal_system` provenance are not used as signals: OpenClaw also sets
- * them on real requests (goal resumes, cron prompts, agent-run prompts).
- */
-export function withoutPluginSteering<T>(messages: T[]): T[] {
-  return messages.filter((m: any) => m?.__openclaw?.pluginSteering === undefined);
-}
+export { withoutPluginSteering } from "./message-filter.js";
 
 function messageText(message: any): string {
   const content = message?.content;

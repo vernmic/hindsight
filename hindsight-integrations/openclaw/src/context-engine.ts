@@ -38,6 +38,7 @@ import {
 } from "./count-anchor.js";
 import { shouldQueueRetain, type RetainScopeConfig } from "./retain-scope.js";
 import { isOperationalSessionKey } from "./session-patterns.js";
+import { withoutPluginSteering } from "./message-filter.js";
 import { countPromptTokens, type PromptMessage } from "./token-count.js";
 import { ENGINE_ID } from "./engine-compat.js";
 import {
@@ -816,7 +817,7 @@ async function commitTurn(
   if (loadSessionState(root, key, true).committedKeys.includes(advancementKey)) {
     return { status: "duplicate" };
   }
-  const messages = Array.isArray(params.messages) ? params.messages : [];
+  const messages = Array.isArray(params.messages) ? withoutPluginSteering(params.messages) : [];
   const heartbeat =
     params.isHeartbeat === true ||
     (options.deriveHeartbeatFromSessionKey === true && isOperationalSessionKey(key));

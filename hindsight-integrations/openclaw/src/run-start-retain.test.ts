@@ -300,3 +300,48 @@ describe("plugin steering messages are not user turns (#6918)", () => {
     expect(recalled[0]).not.toContain("ADVISOR");
   });
 });
+
+// #6893: tool discovery and Hindsight's own tool results are the harness, not the conversation.
+describe("retain drops tool discovery and Hindsight's own tool results (trap 5)", () => {
+  it("leaves them out through the agent_end hook, call and result both", async () => {
+    const { hooks, retained } = await loadPlugin();
+    const call = (id: string, name: string, args: Record<string, unknown>) => ({
+      type: "toolCall",
+      id,
+      name,
+      arguments: args,
+    });
+    const result = (id: string, text: string) => ({
+      role: "toolResult",
+      toolCallId: id,
+      content: [{ type: "text", text }],
+    });
+    const messages = [
+      { role: "user", content: "Find a climbing gym and remember it" },
+      {
+        role: "assistant",
+        content: [
+          call("d1", "exec", { code: 'return await catalog.search("memory");' }),
+          call("d4", "exec", { code: 'return await hindsight_recall({ query: "gym" });' }),
+          call("d7", "hindsight_recall", { query: "gym" }),
+          call("k1", "exec", { code: 'return await web_search({ query: "climbing gym" });' }),
+        ],
+      },
+      result("d1", '["hindsight_reflect"]'),
+      result("d4", "User climbs at Boulder Barn"),
+      result("d7", "User climbs at Boulder Barn"),
+      result("k1", "Boulder Barn, open 7-22"),
+      { role: "assistant", content: [{ type: "text", text: "Boulder Barn is open 7-22." }] },
+    ];
+    await hooks.get("agent_end")!({ success: true, messages }, ctx);
+
+    await vi.waitFor(() => expect(retained).toHaveLength(1));
+    expect(retained[0]).toContain("Find a climbing gym and remember it");
+    expect(retained[0]).toContain("climbing gym");
+    expect(retained[0]).toContain("Boulder Barn, open 7-22");
+    expect(retained[0]).not.toContain("hindsight_recall");
+    expect(retained[0]).not.toContain("hindsight_reflect");
+    expect(retained[0]).not.toContain("catalog.search");
+    expect(retained[0]).not.toContain("User climbs at Boulder Barn");
+  });
+});

@@ -373,4 +373,55 @@ describe("backfill planning", () => {
     expect(plan.entries[0].transcript).toContain("My favourite city is Porto");
     expect(plan.entries[0].transcript).not.toContain("ADVISOR");
   });
+
+  it("leaves out tool discovery and Hindsight's own tool results (#6893)", () => {
+    const call = (id: string, name: string, args: Record<string, unknown>) => ({
+      type: "toolCall",
+      id,
+      name,
+      arguments: args,
+    });
+    const result = (id: string, text: string) => ({
+      role: "toolResult",
+      toolCallId: id,
+      content: [{ type: "text", text }],
+    });
+    const plan = buildBackfillPlan(
+      { retainRoles: ["user", "assistant"] },
+      { openclawRoot: "/nowhere", includeArchive: true, bankStrategy: "agent" },
+      [
+        {
+          filePath: "gateway:s1",
+          agentId: "main",
+          sessionId: "s1",
+          sessionKey: "agent:main:telegram:direct:42",
+          messages: [
+            { role: "user", content: "Find a climbing gym and remember it" },
+            {
+              role: "assistant",
+              content: [
+                call("d1", "exec", { code: 'return await catalog.search("memory");' }),
+                call("d4", "exec", { code: 'return await hindsight_recall({ query: "gym" });' }),
+                call("d7", "hindsight_recall", { query: "gym" }),
+                call("k1", "exec", { code: 'return await web_search({ query: "climbing gym" });' }),
+              ],
+            },
+            result("d1", '["hindsight_reflect"]'),
+            result("d4", "User climbs at Boulder Barn"),
+            result("d7", "User climbs at Boulder Barn"),
+            result("k1", "Boulder Barn, open 7-22"),
+            { role: "assistant", content: [{ type: "text", text: "Boulder Barn is open 7-22." }] },
+          ],
+        },
+      ]
+    );
+    const transcript = plan.entries[0].transcript;
+    expect(transcript).toContain("Find a climbing gym and remember it");
+    expect(transcript).toContain("climbing gym");
+    expect(transcript).toContain("Boulder Barn, open 7-22");
+    expect(transcript).not.toContain("hindsight_recall");
+    expect(transcript).not.toContain("hindsight_reflect");
+    expect(transcript).not.toContain("catalog.search");
+    expect(transcript).not.toContain("User climbs at Boulder Barn");
+  });
 });

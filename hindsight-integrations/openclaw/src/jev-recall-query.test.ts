@@ -355,4 +355,88 @@ describe("recall hook: trigger and Jev query choice", () => {
       ["select", "fallback"],
     ]);
   });
+
+  it("keeps plugin steering messages out of the Jev state and the trigger", async () => {
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    const decide = vi.spyOn(RecallTriggerTracker.prototype, "decide");
+    const advisor = {
+      role: "user",
+      content: "ADVISOR: stop retrying the same search",
+      __openclaw: { pluginSteering: { pluginId: "advisor" } },
+    };
+    await build([user("earlier question"), advisor, assistant({ type: "text", text: "earlier answer" })]);
+    expect(recall).toHaveBeenCalled();
+    const sentState = states.join("\n");
+    expect(sentState).toContain("earlier answer");
+    expect(sentState).not.toContain("ADVISOR");
+    const input = decide.mock.calls[0]?.[2] as { messages?: unknown[] } | undefined;
+    expect(JSON.stringify(input?.messages ?? [])).toContain("earlier answer");
+    expect(JSON.stringify(input?.messages ?? [])).not.toContain("ADVISOR");
+  });
+
+  it("strips host media and external-content markers from the recall query and the Jev state", async () => {
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    const raw =
+      'Look at this [media attached: 1/1: C:/tmp/photo.png (image/png)] <<<EXTERNAL_UNTRUSTED_CONTENT id="abc">>>\nSource: chat\n---\nThe gateway keeps dropping ticks\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="abc">>>';
+    await hooks.get("before_prompt_build")!({ currentUserMessage: raw, messages: [user(raw)] }, ctx);
+    const used = recall.mock.calls.map((c: any[]) => c[1]).join("\n");
+    expect(used).toContain("The gateway keeps dropping ticks");
+    expect(used).not.toContain("media attached");
+    expect(used).not.toContain("EXTERNAL_UNTRUSTED_CONTENT");
+    const sentState = states.join("\n");
+    expect(sentState).toContain("The gateway keeps dropping ticks");
+    expect(sentState).not.toContain("media attached");
+    expect(sentState).not.toContain("EXTERNAL_UNTRUSTED_CONTENT");
+    expect(JSON.stringify(queries)).not.toContain("media attached");
+    expect(JSON.stringify(queries)).not.toContain("EXTERNAL_UNTRUSTED_CONTENT");
+  });
+
+  it("strips host markers from new reasoning before it becomes a query candidate and the Jev state", async () => {
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    await build([]);
+    choose = (keys) => {
+      const pick = keys.find((k) => k !== "skip" && k !== "q0") ?? "q0";
+      const p = Object.fromEntries(keys.map((k) => [k, k === pick ? 0.9 : 0.05]));
+      return choiceReply(p, p);
+    };
+    const thinking =
+      'Checking [media attached: 1/1: C:/tmp/probe.png (image/png)] <<<EXTERNAL_UNTRUSTED_CONTENT id="r1">>>\nSource: chat\n---\nthe watchdog probe history\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="r1">>>';
+    const out = (await build([assistant({ type: "thinking", thinking })])) as
+      | { prependContext?: string }
+      | undefined;
+    expect(out?.prependContext).toContain("Alpha memory");
+    const used = recall.mock.calls.map((c: any[]) => c[1]).join("\n");
+    expect(used).toContain("the watchdog probe history");
+    expect(used).not.toContain("media attached");
+    expect(used).not.toContain("EXTERNAL_UNTRUSTED_CONTENT");
+    expect(JSON.stringify(queries)).toContain("the watchdog probe history");
+    expect(JSON.stringify(queries)).not.toContain("media attached");
+    expect(JSON.stringify(queries)).not.toContain("EXTERNAL_UNTRUSTED_CONTENT");
+    const sentState = states.join("\n");
+    expect(sentState).toContain("the watchdog probe history");
+    expect(sentState).not.toContain("media attached");
+    expect(sentState).not.toContain("EXTERNAL_UNTRUSTED_CONTENT");
+  });
+
+  it("strips host markers from a chosen topic derivation", async () => {
+    setTopicDerivationsProvider(async (key) =>
+      key === ctx.sessionKey
+        ? [
+            'gateway [media attached: 1/1: C:/tmp/probe.png (image/png)] <<<EXTERNAL_UNTRUSTED_CONTENT id="d1">>>\nSource: chat\n---\nwatchdog restart history\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="d1">>>',
+          ]
+        : []
+    );
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    choose = (keys) => {
+      const p = Object.fromEntries(keys.map((k) => [k, k === "q1" ? 0.9 : 0.05]));
+      return choiceReply(p, p);
+    };
+    await build([]);
+    const used = recall.mock.calls.map((c: any[]) => c[1]).join("\n");
+    expect(used).toContain("watchdog restart history");
+    expect(used).not.toContain("media attached");
+    expect(used).not.toContain("EXTERNAL_UNTRUSTED_CONTENT");
+    expect(JSON.stringify(queries)).not.toContain("media attached");
+    expect(JSON.stringify(queries)).not.toContain("EXTERNAL_UNTRUSTED_CONTENT");
+  });
 });

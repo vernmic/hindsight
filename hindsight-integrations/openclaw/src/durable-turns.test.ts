@@ -118,6 +118,43 @@ describe("commitTurn", () => {
     expect(calls).toHaveLength(2);
   });
 
+  it("drops plugin steering messages and tool output from the durable capture", async () => {
+    const engine = createContextEngine(quiet, {
+      hostStateRoot: root,
+      durableTurns: true,
+      loadLedger: okLedger(),
+    }) as any;
+    const advisor = {
+      role: "user",
+      content: "ADVISOR: stop retrying the same search",
+      __openclaw: { pluginSteering: { pluginId: "advisor" } },
+    };
+    const discovery = {
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "d1", name: "exec", arguments: { code: 'return await catalog.search("memory");' } },
+        { type: "toolCall", id: "d7", name: "hindsight_recall", arguments: { query: "gym" } },
+        { type: "toolCall", id: "k1", name: "exec", arguments: { code: 'return await web_search({ query: "climbing gym" });' } },
+        { type: "text", text: "Boulder Barn is open 7-22." },
+      ],
+    };
+    const result = {
+      role: "toolResult",
+      toolCallId: "d7",
+      content: [{ type: "text", text: "User climbs at Boulder Barn" }],
+    };
+    expect(
+      await engine.commitTurn(
+        commit(3, { messages: [{ role: "user", content: "Find a climbing gym" }, advisor, discovery, result] })
+      )
+    ).toEqual({ status: "committed" });
+    const s = loadSessionState(root, KEY);
+    expect(s.pendingRetain[0].messages).toEqual([
+      { role: "user", content: "Find a climbing gym" },
+      { role: "assistant", content: "Boulder Barn is open 7-22." },
+    ]);
+  });
+
   it("a heartbeat commits without a pending range; a ledger failure is recorded, not thrown", async () => {
     const engine = createContextEngine(quiet, {
       hostStateRoot: root,
