@@ -40,6 +40,7 @@ def test_current_feed_preserves_ids_filters_rescue_and_depth(provider):
                         text="fact " + str(i),
                         tags=["task:test"],
                         occurred_start="2026-10-06",
+                        mentioned_at="2026-10-07T00:00:00Z",
                         scores={"semantic": 0.9},
                     )
                     for i in range(1, 9)
@@ -61,6 +62,10 @@ def test_current_feed_preserves_ids_filters_rescue_and_depth(provider):
     assert result["feed_hash"] == "frozen"
     assert len(result["candidates"]) <= 3 and result["candidates"][0]["id"] == "hermes-ops/1"
     assert result["candidates"][0]["tags"] == ["task:test"]
+    assert result["candidates"][0]["date"] == "2026-10-06"
+    assert [row["id"] for row in result["candidates"]] == [
+        f"hermes-ops/{i}" for i in range(1, len(result["candidates"]) + 1)
+    ]
     assert result["query_provenance"][1]["path"] == "unfiltered_rescue"
     # Uncapped results are not truncated by the existing provider's legacy five-record cap.
     result = provider.prefetch_candidates({"query": "current task", "max_results": 0})

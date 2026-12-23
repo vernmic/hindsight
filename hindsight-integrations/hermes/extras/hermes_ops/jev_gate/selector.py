@@ -4,9 +4,12 @@ import hashlib
 import json
 import time
 from collections import Counter
+from datetime import datetime, timezone
 
 from . import client, ledger
-from .constants import POLICY_VERSION, QUESTIONS, config
+from .constants import POLICY_VERSION, QUESTION_SET_VERSION, QUESTIONS, THRESHOLD_STATUS, config
+
+DEPTH_MAX_RESULTS = {"single_fact": 3, "few_facts": 5, "history": 10, "survey": 0}
 
 
 def noul(text):
@@ -14,15 +17,75 @@ def noul(text):
 
 
 def choice(text, options):
-    if len(options) > 255:
+    if isinstance(options, dict):
+        criteria = dict(options)
+    else:
+        criteria = {}
+        for option in options:
+            if isinstance(option, (tuple, list)) and len(option) == 2:
+                name, description = option
+                criteria[name] = description
+            else:
+                criteria[option] = None
+    if len(criteria) > 255:
         raise ValueError("Choice exceeds 255 options")
-    return {"type": "choice", "instructions": text, "criteria": dict.fromkeys(options)}
+    return {"type": "choice", "instructions": text, "criteria": criteria}
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _parse_utc(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def age_info(row, now, *, hindsight_date=False):
+    """UTC age; Hindsight date is its documented occurrence-or-mention projection."""
+    raw = row.get("occurred_start")
+    basis = "occurred_start"
+    if raw in (None, ""):
+        raw = row.get("mentioned_at")
+        basis = "mentioned_at"
+    if raw in (None, "") and hindsight_date:
+        raw = row.get("date")
+        basis = "hindsight.occurred_start_or_mentioned_at"
+    if raw in (None, ""):
+        return "unknown", "unknown"
+    parsed = _parse_utc(raw)
+    if parsed is None:
+        return "unknown", basis + "_unparsed"
+    if parsed > now:
+        return "in the future", basis
+    days = (now.astimezone(timezone.utc).date() - parsed.date()).days
+    if days <= 0:
+        return "Stored 0 days ago", basis
+    if days == 1:
+        return "Stored 1 day ago", basis
+    return f"Stored {days} days ago", basis
+
+
+def relative_age(row, now):
+    return age_info(row, now)[0]
 
 
 def recent_items(history, current_task, limit):
     from agent.conversation_compression import _is_real_user_message
-    from session_rules.turns import flatten_message_text
     from agent.skill_commands import extract_user_instruction_from_skill_message
+    from session_rules.turns import flatten_message_text
 
     items = []
     for row in history:
@@ -87,6 +150,70 @@ def skill_roster():
     ]
 
 
+def _text_hash(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _trim_recent(recent):
+    return [{"role": row["role"], "text": row["text"]} for row in recent]
+
+
+def _trim_skills(roster):
+    return [{"name": row["name"], "trigger": row.get("trigger", "")} for row in roster]
+
+
+def _calibration_metadata(*, turn_id, session_id, turn_number, phase, questions, result, cfg, extra):
+    result = result if isinstance(result, dict) else {}
+    metadata = {
+        "kind": "jev_calibration_v1",
+        "turn": turn_id,
+        "session_id": session_id,
+        "turn_number": turn_number,
+        "phase": phase,
+        "policy_version": POLICY_VERSION,
+        "question_set": {
+            "version": QUESTION_SET_VERSION,
+            "hash": ledger.question_hash(questions),
+        },
+        "models": {
+            "requested": result.get("requested_model") or cfg["model"],
+            "resolved": result.get("resolved_model"),
+        },
+        "thresholds": {
+            "skill": cfg["skill_threshold"],
+            "memory": cfg["memory_threshold"],
+            "filter": cfg["filter_threshold"],
+            "seed": {"value": cfg.get("seed_threshold"), "obsolete": True},
+            "status": THRESHOLD_STATUS,
+        },
+        "budgets": {
+            key: cfg[key]
+            for key in (
+                "judge_timeout_seconds",
+                "turn_budget_seconds",
+                "recall_timeout_seconds",
+                "max_context_chars",
+                "max_state_chars",
+                "max_injection_chars",
+                "max_memory_chars",
+                "recall_max_tokens",
+                "recall_budget",
+            )
+        },
+    }
+    metadata.update(extra)
+    return metadata
+
+
+def _error_result(exc):
+    result = {"error": exc.disposition, "reason": str(exc)}
+    if getattr(exc, "http_status", None) is not None:
+        result["http_status"] = exc.http_status
+    if getattr(exc, "error_type", None):
+        result["error_type"] = exc.error_type
+    return result
+
+
 def prepare(
     *,
     session_id,
@@ -101,8 +228,8 @@ def prepare(
     **kwargs,
 ):
     from agent.memory_provider import is_trivial_prompt
-    from session_rules.turns import flatten_message_text
     from agent.skill_commands import extract_user_instruction_from_skill_message
+    from session_rules.turns import flatten_message_text
 
     cfg = cfg or config()
     current = extract_user_instruction_from_skill_message(flatten_message_text(user_message)) or ""
@@ -113,48 +240,114 @@ def prepare(
 
         turn_id = f"{session_id}:{uuid.uuid4().hex}"
     deadline = time.monotonic() + cfg["turn_budget_seconds"]
-    state = {
+    recent = recent_items(conversation_history, current, cfg["max_context_chars"])
+    roster_rows = roster if roster is not None else skill_roster()
+    trimmed_recent = _trim_recent(recent)
+    trimmed_skills = _trim_skills(roster_rows)
+
+    registry = cfg["registry"]
+    validated_registry = registry.get("version") not in (None, "", "unvalidated")
+    filter_requested = bool(cfg["tag_filters_enabled"])
+    tag_options = {axis: list(registry.get(axis) or []) for axis in ("task", "target", "value")}
+    filter_active = bool(filter_requested and validated_registry and any(tag_options.values()))
+
+    feed_state = {
         "current_task": current,
-        "recent_items": recent_items(conversation_history, current, cfg["max_context_chars"]),
-        "skills": roster if roster is not None else skill_roster(),
-        "session_id": session_id,
-        "turn_ref": turn_id,
-        "turn_number": turn_number,
-        "registry": cfg["registry"],
-        "policy_version": POLICY_VERSION,
+        "recent_items": trimmed_recent,
+        "skills": trimmed_skills,
     }
-    questions = {
-        f"skill_{i}": noul(QUESTIONS["skill"].format(name=skill["name"])) for i, skill in enumerate(state["skills"])
-    }
-    questions.update({f"seed_{i}": noul(QUESTIONS["seed"].format(index=i)) for i in range(len(state["recent_items"]))})
-    questions.update(
-        filter=noul(QUESTIONS["filter"]),
-        depth=choice(QUESTIONS["depth"], ["3", "5", "10", "uncapped"]),
-        discovery=choice(
-            QUESTIONS["discovery"],
-            ["recurring_multi_step", "one_off_task", "already_covered", "nothing_evident", "other"],
-        ),
+    if filter_active:
+        feed_state["tag_options"] = tag_options
+
+    questions = {}
+    for i in range(len(roster_rows)):
+        questions[f"skill_{i}"] = noul(QUESTIONS["skill"].format(index=i))
+
+    seed_options = []
+    for i, item in enumerate(recent):
+        path = f"recent_items[{i}]"
+        preview = " ".join(item["text"].split())[:200]
+        description = f"{item['role']} message at `{path}`: {preview}"
+        if len(" ".join(item["text"].split())) > 200:
+            description += "..."
+        seed_options.append((path, description))
+    seed_options.append(("current_task", "Use only `current_task` as the retrieval query; no recent item is the seed."))
+    questions["seed_forward"] = choice(QUESTIONS["seed"], dict(seed_options))
+    questions["seed_reverse"] = choice(QUESTIONS["seed"], dict(reversed(seed_options)))
+    questions["depth"] = choice(
+        QUESTIONS["depth"],
+        [
+            ("single_fact", "One specific fact or record is enough to answer `current_task`."),
+            ("few_facts", "A few related facts (about three to five) are needed."),
+            ("history", "A longer sequence of past events or history (up to about ten records) is needed."),
+            ("survey", "A broad survey is needed; do not cap records within the token budget."),
+        ],
     )
-    for axis in ("task", "target", "value"):
-        options = list(cfg["registry"].get(axis, []))
-        questions[axis] = choice(QUESTIONS["axis"].format(axis=axis), options + ["none"])
+    questions["discovery"] = choice(
+        QUESTIONS["discovery"],
+        [
+            (
+                "recurring_multi_step",
+                "`current_task` describes a recurring multi-step procedure that no offered skill covers.",
+            ),
+            ("one_off_task", "`current_task` is a single one-off task, not a recurring procedure."),
+            ("already_covered", "An offered skill in `skills` already covers the recurring procedure."),
+            ("nothing_evident", "No recurring procedure is evident from `current_task` and `skills`."),
+        ],
+    )
+    if filter_active:
+        questions["filter"] = noul(QUESTIONS["filter"])
+        for axis in ("task", "target", "value"):
+            options = tag_options.get(axis) or []
+            if not options:
+                continue
+            criteria = [(value, f"Tag value `{axis}:{value}` offered by the validated registry.") for value in options]
+            criteria.append(("none", "No offered value is supported by the evidence for this axis."))
+            questions[axis] = choice(QUESTIONS["axis"].format(axis=axis), criteria)
+
     try:
-        result = client.decide(state, questions, cfg, timeout=deadline - time.monotonic())
+        result = client.decide(feed_state, questions, cfg, timeout=deadline - time.monotonic())
     except client.Unavailable as exc:
+        metadata = _calibration_metadata(
+            turn_id=turn_id,
+            session_id=session_id,
+            turn_number=turn_number,
+            phase="feed",
+            questions=questions,
+            result={},
+            cfg=cfg,
+            extra={
+                "registry": registry,
+                "filter": {
+                    "requested": filter_requested,
+                    "active": filter_active,
+                    "disabled_reason": (
+                        "unvalidated_registry"
+                        if filter_requested and not validated_registry
+                        else "not_enabled"
+                        if not filter_requested
+                        else None
+                    ),
+                },
+                "roster": roster_rows,
+                "recent_items": recent,
+            },
+        )
         ledger.record(
             session_id,
             turn_id,
             "feed",
-            state,
+            feed_state,
             questions,
-            {"error": exc.disposition, "reason": str(exc)},
+            _error_result(exc),
             mode=cfg["mode"],
-            outcome={"baseline": True},
+            outcome={"baseline": True, "threshold_status": THRESHOLD_STATUS},
+            metadata=metadata,
         )
         return None
     answers = result["answers"]
     ranked = sorted(
-        ((answers[f"skill_{i}"]["noul"], skill) for i, skill in enumerate(state["skills"])),
+        ((answers[f"skill_{i}"]["noul"], skill) for i, skill in enumerate(roster_rows)),
         key=lambda row: (-row[0], row[1]["name"]),
     )
     selected = []
@@ -169,50 +362,105 @@ def prepare(
         if selected
         else ""
     )
-    seeds = [(answers[f"seed_{i}"]["noul"], i) for i in range(len(state["recent_items"]))]
-    best, index = max(seeds, default=(0, -1))
-    feed = None
-    if best >= cfg["seed_threshold"]:
-        seed = state["recent_items"][index]["text"]
+
+    forward = answers["seed_forward"]["probabilities"]
+    reverse = answers["seed_reverse"]["probabilities"]
+    seed_names = [name for name, _ in seed_options]
+    averaged = {name: (float(forward[name]) + float(reverse[name])) / 2.0 for name in seed_names}
+    seed_choice = "current_task"
+    best = float("-inf")
+    for name in seed_names:
+        value = averaged[name]
+        if value > best or (value == best and name == "current_task"):
+            best = value
+            seed_choice = name
+    if seed_choice == "current_task":
+        seed_index = None
+        query = current
+    else:
+        seed_index = int(seed_choice[len("recent_items[") : -1])
+        seed = recent[seed_index]["text"]
         query = current if seed == current else current + "\n\nRelevant recent context:\n" + seed
-        groups = [
-            {"tags": [answers[axis]["choice"]], "match": "any_strict"}
-            for axis in ("task", "target", "value")
-            if answers[axis]["choice"] != "none"
-        ]
-        depth = answers["depth"]["choice"]
-        filtered = (
-            cfg["tag_filters_enabled"]
-            and cfg["registry"]["version"] != "unvalidated"
-            and answers["filter"]["noul"] >= cfg["filter_threshold"]
-        )
-        feed = {
-            "version": "struct_feed_v1",
-            "query": query,
-            "seed_index": index,
-            "tag_groups": groups if filtered else [],
-            "unfiltered_rescue": bool(filtered and groups),
-            "max_results": 0 if depth == "uncapped" else int(depth),
-            "budget": cfg["recall_budget"],
-            "max_tokens": cfg["recall_max_tokens"],
-            "timeout_seconds": cfg["recall_timeout_seconds"],
-            "registry_version": cfg["registry"]["version"],
-        }
-        feed["feed_hash"] = hashlib.sha256(json.dumps(feed, sort_keys=True).encode()).hexdigest()
+
+    filtered = False
+    groups = []
+    if filter_active:
+        if answers["filter"]["noul"] >= cfg["filter_threshold"]:
+            for axis in ("task", "target", "value"):
+                if axis in questions:
+                    value = answers[axis]["choice"]
+                    if value != "none":
+                        groups.append({"tags": [value], "match": "any_strict"})
+            filtered = bool(groups)
+    feed = {
+        "version": "struct_feed_v1",
+        "query": query,
+        "seed_index": seed_index,
+        "seed_choice": seed_choice,
+        "tag_groups": groups if filtered else [],
+        "unfiltered_rescue": bool(filtered and groups),
+        "max_results": DEPTH_MAX_RESULTS[answers["depth"]["choice"]],
+        "budget": cfg["recall_budget"],
+        "max_tokens": cfg["recall_max_tokens"],
+        "timeout_seconds": cfg["recall_timeout_seconds"],
+        "registry_version": cfg["registry"]["version"],
+    }
+    feed["feed_hash"] = hashlib.sha256(json.dumps(feed, sort_keys=True).encode()).hexdigest()
     outcome = {
         "skills": selected,
         "feed": feed,
         "discovery": answers["discovery"]["choice"],
         "skill_context": skill_context,
         "proposed_for_injection": cfg["mode"] == "enforced",
-        "thresholds": {k: cfg[k] for k in ("skill_threshold", "seed_threshold", "filter_threshold")},
+        "thresholds": {
+            k: cfg[k] for k in ("skill_threshold", "seed_threshold", "filter_threshold", "memory_threshold")
+        },
+        "threshold_status": THRESHOLD_STATUS,
     }
-    ledger.record(session_id, turn_id, "feed", state, questions, result, mode=cfg["mode"], outcome=outcome)
-    if answers["discovery"]["choice"] in ("recurring_multi_step", "other"):
-        ledger.discovery(session_id, turn_id, current, state["recent_items"], answers["discovery"])
+    metadata = _calibration_metadata(
+        turn_id=turn_id,
+        session_id=session_id,
+        turn_number=turn_number,
+        phase="feed",
+        questions=questions,
+        result=result,
+        cfg=cfg,
+        extra={
+            "registry": registry,
+            "filter": {
+                "requested": filter_requested,
+                "active": filter_active,
+                "applied": filtered,
+                "groups": groups,
+                "disabled_reason": (
+                    "unvalidated_registry"
+                    if filter_requested and not validated_registry
+                    else "not_enabled"
+                    if not filter_requested
+                    else None
+                ),
+            },
+            "roster": roster_rows,
+            "recent_items": recent,
+            "seed": {
+                "choice": seed_choice,
+                "index": seed_index,
+                "averaged": averaged,
+                "forward": forward,
+                "reverse": reverse,
+                "options": seed_names,
+            },
+        },
+    )
+    ledger.record(
+        session_id, turn_id, "feed", feed_state, questions, result, mode=cfg["mode"], outcome=outcome, metadata=metadata
+    )
+    if answers["discovery"]["choice"] == "recurring_multi_step":
+        ledger.discovery(session_id, turn_id, current, recent, answers["discovery"])
 
     def select_results(batches):
         candidates = []
+        hindsight_dates = set()
         seen = set()
         for batch in batches:
             if batch.get("error"):
@@ -224,6 +472,8 @@ def prepare(
                 if row["id"] not in seen:
                     candidates.append(row)
                     seen.add(row["id"])
+                    if batch.get("provider") == "hindsight":
+                        hindsight_dates.add(row["id"])
         providers = [
             {
                 **{
@@ -235,16 +485,34 @@ def prepare(
             }
             for batch in batches
         ]
+        now = utcnow()
+        today = now.astimezone(timezone.utc).date().isoformat()
+        age_rows = {row["id"]: age_info(row, now, hindsight_date=row["id"] in hindsight_dates) for row in candidates}
+        state_candidates = [{"id": row["id"], "text": row["text"], "age": age_rows[row["id"]][0]} for row in candidates]
         candidate_state = {
             "current_task": current,
-            "recent_items": state["recent_items"],
-            "candidates": candidates,
-            "provider_results": providers,
-            "feed": feed,
+            "recent_items": trimmed_recent,
+            "candidates": state_candidates,
+            "today_utc": today,
         }
         result_questions = {f"memory_{i}": noul(QUESTIONS["memory"].format(index=i)) for i in range(len(candidates))}
-        result_questions["coverage"] = noul(QUESTIONS["coverage"])
+        base_extra = {
+            "feed": feed,
+            "provider_results": providers,
+            "today_utc": today,
+            "now_utc": now.isoformat(),
+        }
         if not candidates:
+            metadata = _calibration_metadata(
+                turn_id=turn_id,
+                session_id=session_id,
+                turn_number=turn_number,
+                phase="results",
+                questions=result_questions,
+                result={},
+                cfg=cfg,
+                extra={**base_extra, "candidates": []},
+            )
             ledger.record(
                 session_id,
                 turn_id,
@@ -253,21 +521,62 @@ def prepare(
                 {},
                 {},
                 mode=cfg["mode"],
-                outcome={"selected": [], "injected_text": ""},
+                outcome={
+                    "selected": [],
+                    "proposed_text": "",
+                    "proposed_for_injection": cfg["mode"] == "enforced",
+                    "threshold": cfg["memory_threshold"],
+                    "threshold_status": THRESHOLD_STATUS,
+                    "injected_text": "",
+                },
+                metadata=metadata,
             )
             return ""
         try:
             judged = client.decide(candidate_state, result_questions, cfg, timeout=deadline - time.monotonic())
         except client.Unavailable as exc:
+            metadata = _calibration_metadata(
+                turn_id=turn_id,
+                session_id=session_id,
+                turn_number=turn_number,
+                phase="results",
+                questions=result_questions,
+                result={},
+                cfg=cfg,
+                extra={
+                    **base_extra,
+                    "candidates": [
+                        {
+                            "id": row["id"],
+                            "text_hash": _text_hash(row["text"]),
+                            "age": age_rows[row["id"]][0],
+                            "age_basis": age_rows[row["id"]][1],
+                            "occurred_start": row.get("occurred_start"),
+                            "mentioned_at": row.get("mentioned_at"),
+                            "date": row.get("date"),
+                            "disposition": "not_judged",
+                        }
+                        for row in candidates
+                    ],
+                },
+            )
             ledger.record(
                 session_id,
                 turn_id,
                 "results",
                 candidate_state,
                 result_questions,
-                {"error": exc.disposition, "reason": str(exc)},
+                _error_result(exc),
                 mode=cfg["mode"],
-                outcome={"selected": [], "injected_text": ""},
+                outcome={
+                    "selected": [],
+                    "proposed_text": "",
+                    "proposed_for_injection": cfg["mode"] == "enforced",
+                    "threshold": cfg["memory_threshold"],
+                    "threshold_status": THRESHOLD_STATUS,
+                    "injected_text": "",
+                },
+                metadata=metadata,
             )
             return ""
         ranked_memories = sorted(
@@ -275,6 +584,7 @@ def prepare(
         )
         lines = []
         dispositions = []
+        disposition_by_id = {}
         selected_text = {}
         for probability, row in ranked_memories:
             line = (
@@ -297,15 +607,46 @@ def prepare(
             if reason == "selected":
                 lines.append(line)
                 selected_text[text_key] = row["id"]
-            dispositions.append(
-                {
-                    "id": row["id"],
-                    "probability": probability,
-                    "disposition": reason,
-                    **({"duplicate_of": duplicate_of} if reason == "duplicate_text" else {}),
-                }
-            )
+            disposition = {
+                "id": row["id"],
+                "probability": probability,
+                "disposition": reason,
+                **({"duplicate_of": duplicate_of} if reason == "duplicate_text" else {}),
+            }
+            dispositions.append(disposition)
+            disposition_by_id[row["id"]] = (probability, reason, duplicate_of)
+        candidate_evidence = []
+        for row in candidates:
+            probability, reason, duplicate_of = disposition_by_id[row["id"]]
+            evidence = {
+                "id": row["id"],
+                "text_hash": _text_hash(row["text"]),
+                "score": probability,
+                "age": age_rows[row["id"]][0],
+                "age_basis": age_rows[row["id"]][1],
+                "disposition": reason,
+                "occurred_start": row.get("occurred_start"),
+                "mentioned_at": row.get("mentioned_at"),
+                "date": row.get("date"),
+                "tags": row.get("tags") or [],
+                "scores": row.get("scores"),
+                "bank": row.get("bank"),
+                "query_path": row.get("query_path"),
+            }
+            if duplicate_of:
+                evidence["duplicate_of"] = duplicate_of
+            candidate_evidence.append(evidence)
         text = "\n".join(lines)
+        metadata = _calibration_metadata(
+            turn_id=turn_id,
+            session_id=session_id,
+            turn_number=turn_number,
+            phase="results",
+            questions=result_questions,
+            result=judged,
+            cfg=cfg,
+            extra={**base_extra, "candidates": candidate_evidence},
+        )
         ledger.record(
             session_id,
             turn_id,
@@ -319,7 +660,9 @@ def prepare(
                 "proposed_text": text,
                 "proposed_for_injection": cfg["mode"] == "enforced",
                 "threshold": cfg["memory_threshold"],
+                "threshold_status": THRESHOLD_STATUS,
             },
+            metadata=metadata,
         )
         return text
 

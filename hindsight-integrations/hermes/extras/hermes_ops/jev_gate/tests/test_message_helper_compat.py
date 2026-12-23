@@ -1,4 +1,5 @@
 """Regression: selector stays compatible with current core message helpers."""
+
 import importlib.util
 import sys
 from copy import deepcopy
@@ -32,17 +33,29 @@ def test_recent_items_flatten_and_prepare_on_current_core(monkeypatch, tmp_path)
             if question["type"] == "noul":
                 answers[key] = {"type": "noul", "noul": 0.95}
             else:
-                selected = "5" if key == "depth" else "already_covered" if key == "discovery" else "none"
-                answers[key] = {"type": "choice", "choice": selected,
-                                "probabilities": {option: float(option == selected) for option in question["criteria"]}}
+                selected = (
+                    "few_facts"
+                    if key == "depth"
+                    else "already_covered"
+                    if key == "discovery"
+                    else next(iter(question["criteria"]))
+                )
+                answers[key] = {
+                    "type": "choice",
+                    "choice": selected,
+                    "probabilities": {option: float(option == selected) for option in question["criteria"]},
+                }
         return {"answers": answers}
 
     monkeypatch.setattr(selector.client, "decide", decide)
     cfg = deepcopy(constants.DEFAULTS)
     cfg["mode"] = "shadow"
     plan = selector.prepare(
-        session_id="s", turn_id="s:t", user_message="Second ask",
-        conversation_history=history, cfg=cfg,
+        session_id="s",
+        turn_id="s:t",
+        user_message="Second ask",
+        conversation_history=history,
+        cfg=cfg,
         roster=[{"name": "debug", "trigger": "Use when debugging"}],
     )
     assert len(calls) == 1

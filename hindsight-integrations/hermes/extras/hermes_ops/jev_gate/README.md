@@ -61,3 +61,37 @@ Thresholds are provisional. Typed protocol and behavior tests do not establish
 real-world relevance improvements. There is no pre-write mutation journal, so a
 crash after a mutation but before both ledger and recovery capture remains a
 documented gap.
+
+## Question and transport audit revision
+
+`jev-hermes-q3-20261222` binds indexed targets with backticked paths. Retrieval
+seeding is a described Choice asked in both option orders in one request, with
+probability vectors averaged in code; the current-task-only option still retrieves.
+Discovery and depth have described options. Unused coverage is removed, and tag
+questions are omitted while the registry is unvalidated.
+
+The decision state contains only the fields read by that phase. Session identity,
+registry, roster statistics, provider provenance and budgets remain in the local
+ledger. Memory candidates carry code-computed UTC ages instead of raw timestamps.
+The Hindsight adapter's existing `date = occurred_start or mentioned_at` projection
+is recognized only for Hindsight batches; arbitrary providers' dates are not guessed.
+Unknown and future timestamps remain explicit.
+
+The client pools connections by home, origin and credential. A caller deadline
+covers pool contention, requests and at most one eligible retry. Numeric and HTTP-date
+`Retry-After` values are honored only within that deadline. Other 4xx responses are
+never retried. HTTP status and nested error type are surfaced without copying the
+provider's arbitrary error message. Context-preserving workers remain bounded to
+two per home and late answers are discarded.
+
+Ledger diagnostics include model identities, question-set hash/version, candidate
+scores, text hashes, ages and dispositions. An additive `metadata_json` column is
+created under a serialized transaction for older ledgers; existing rows are retained.
+Back up the profile ledger before installation. Rolling code back does not require
+removing that diagnostic column.
+
+The active default remains the dated Jev 1.13 model, on `/api/alpha/decisions`.
+Jev 1.16 comparisons are shadow evidence, not a default switch. Thresholds are
+explicitly uncalibrated: record representative labels, split by turn into fitting
+and holdout sets, and refit after question/state/model changes before claiming a
+production operating point. Synthetic fixture success does not establish that fit.
