@@ -277,6 +277,55 @@ export function selectByNoul(
   return kept;
 }
 
+/** Hindsight's dedup question (decision_rerank_interface DEDUP_INSTRUCTIONS / REPEAT_ABOVE). */
+export const REPEAT_INSTRUCTIONS = "Memory B is a repeat of Memory A.";
+export const REPEAT_ABOVE = 0.5;
+
+/**
+ * The selection with repeats removed by Jev: the best memories at or above the threshold (up to
+ * twice `max`) are asked pairwise, better one as Memory A, in one request; a memory Jev calls a
+ * repeat of one already kept is skipped. Word overlap could not tell paraphrases from distinct
+ * facts (OC2 12-22: four paraphrases of one fact overlapped 0.38-0.62). On any Jev failure the
+ * word-overlap selection stands.
+ */
+export async function selectDistinct(
+  gate: ResolvedJevRecallGate,
+  state: string,
+  nouls: Array<number | null>,
+  texts: string[],
+  deps: JevDeps = {}
+): Promise<{ picked: number[]; repeats: number[]; asked: number }> {
+  const ranked = selectByNoul(nouls, gate.threshold, gate.maxMemories * 2);
+  if (ranked.length < 2) return { picked: ranked.slice(0, gate.maxMemories), repeats: [], asked: 0 };
+  const questions: Record<string, SystemOneQuestion> = {};
+  for (let a = 0; a < ranked.length; a++) {
+    for (let b = a + 1; b < ranked.length; b++) {
+      questions[`r${ranked[a]}_${ranked[b]}`] = {
+        type: "noul",
+        instructions: {
+          task: REPEAT_INSTRUCTIONS,
+          memory_a: (texts[ranked[a]] ?? "").slice(0, MAX_MEMORY_CHARS),
+          memory_b: (texts[ranked[b]] ?? "").slice(0, MAX_MEMORY_CHARS),
+        },
+      } as SystemOneQuestion;
+    }
+  }
+  try {
+    const reply = await askSystemOne(gate, state, questions, deps);
+    const picked: number[] = [];
+    const repeats: number[] = [];
+    for (const i of ranked) {
+      if (picked.length >= gate.maxMemories) break;
+      const repeat = picked.some((k) => (readNouls(reply.answers, [`r${k}_${i}`])[0] ?? 0) >= REPEAT_ABOVE);
+      if (repeat) repeats.push(i);
+      else picked.push(i);
+    }
+    return { picked, repeats, asked: Object.keys(questions).length };
+  } catch {
+    return { picked: selectByNoul(nouls, gate.threshold, gate.maxMemories, texts), repeats: [], asked: 0 };
+  }
+}
+
 export type JevRecallDecision = {
   /** "select": the pool judgement; "query": the recall-query choice. Absent on old lines = select. */
   kind?: "select" | "query";

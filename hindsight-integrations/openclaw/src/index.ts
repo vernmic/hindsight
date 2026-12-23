@@ -212,6 +212,8 @@ import {
   logJevRecallDecision,
   resolveJevRecallGate,
   selectByNoul,
+  selectDistinct,
+  buildJevRecallState,
 } from "./jev-recall-gate.js";
 import {
   RecallTriggerTracker,
@@ -3208,20 +3210,25 @@ export default function (api: MoltbotPluginAPI) {
       resolveTarget: async (ctx) => {
         const config = lifecycle.config || pluginConfig;
         const sessionKey: string | undefined = ctx?.sessionKey;
-        if (!sessionKey || isActiveMemoryChildSession(sessionKey)) return null;
+        const skip = (why: string) => {
+          log.info(`[remember] ${sessionKey ?? "(no session)"}: not saved, ${why}`);
+          return null;
+        };
+        if (!sessionKey) return skip("no session key");
+        if (isActiveMemoryChildSession(sessionKey)) return skip("child session");
         const ignore = compileSessionPatterns(config.ignoreSessionPatterns ?? []);
-        if (ignore.length > 0 && matchesSessionPattern(sessionKey, ignore)) return null;
+        if (ignore.length > 0 && matchesSessionPattern(sessionKey, ignore)) return skip("ignored session");
         const { resolvedCtx, skipReason } = resolveAndCacheIdentity({
           sessionKey,
           ctx,
           pluginConfig: config,
         });
-        if (skipReason) return null;
+        if (skipReason) return skip(`identity: ${skipReason}`);
         const clientGlobal = (global as any).__hindsightClient;
-        if (!clientGlobal) return null;
+        if (!clientGlobal) return skip("no Hindsight client yet");
         await clientGlobal.waitForReady();
         const client = await clientGlobal.getClientForContext(resolvedCtx);
-        if (!client) return null;
+        if (!client) return skip("no bank client for this context");
         const identity = resolveSessionIdentity(resolvedCtx);
         return {
           bankId: client.bankId,
@@ -3665,12 +3672,15 @@ export default function (api: MoltbotPluginAPI) {
               { signal: recallLifecycle.signal }
             );
             if (!isCurrentRecall()) return;
-            const picked = selectByNoul(
+            const distinct = await selectDistinct(
+              jevGate,
+              buildJevRecallState(extracted, composedPrompt),
               judged.nouls,
-              jevGate.threshold,
-              jevGate.maxMemories,
-              pool.map((r: any) => String(r.text ?? ""))
+              pool.map((r: any) => String(r.text ?? "")),
+              { signal: recallLifecycle.signal }
             );
+            if (!isCurrentRecall()) return;
+            const picked = distinct.picked;
             const pickedSet = new Set(picked);
             results = picked.map((i) => pool[i]);
             logJevRecallDecision(

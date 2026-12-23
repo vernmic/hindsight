@@ -11,6 +11,7 @@ import {
   jevRecallGateActive,
   resolveJevRecallGate,
   selectByNoul,
+  selectDistinct,
   splitJevRequests,
 } from "./jev-recall-gate.js";
 import { clearWisdomCache } from "./recall-sources.js";
@@ -66,6 +67,26 @@ describe("request building and selection", () => {
     expect(selectByNoul([0.1, 0.2], 0.5, 5)).toEqual([]);
     const texts = ["gateway-watchdog.cmd wraps gateway.cmd in a restart loop and logs crashes", "The watchdog gateway-watchdog.cmd wraps gateway.cmd in an infinite restart loop, logging crashes", "Nothing supervises the gateway process today"];
     expect(selectByNoul([0.77, 0.71, 0.6], 0.5, 5, texts)).toEqual([0, 2]);
+  });
+});
+
+describe("selectDistinct", () => {
+  const gate = resolveJevRecallGate({ apiKey: KEY, maxMemories: 2 }, {});
+  const texts = ["watchdog A", "watchdog A again", "other fact", "third fact"];
+  it("skips a memory Jev calls a repeat of a better one, and fills the cap with the next", async () => {
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const keys = Object.keys(JSON.parse(String(init.body)).questions);
+      return jevReply(Object.fromEntries(keys.map((k) => [k, k === "r0_1" ? 0.9 : 0.1])));
+    });
+    const out = await selectDistinct(gate, "state", [0.9, 0.8, 0.7, 0.6], texts, { fetch: fetchMock as typeof fetch });
+    expect(out.picked).toEqual([0, 2]);
+    expect(out.repeats).toEqual([1]);
+  });
+  it("falls back to the word-overlap selection when Jev fails", async () => {
+    const out = await selectDistinct(gate, "state", [0.9, 0.8, 0.7], texts, {
+      fetch: (async () => new Response("x", { status: 500 })) as typeof fetch,
+    });
+    expect(out.picked).toEqual([0, 2]);
   });
 });
 
