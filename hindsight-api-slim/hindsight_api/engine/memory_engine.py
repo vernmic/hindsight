@@ -73,7 +73,7 @@ from ..extensions.builtin.tenant import DefaultTenantExtension
 from ..extensions.context import DefaultExtensionContext
 from ..extensions.llm_request import LLMRequestExtension, install_llm_request_extension, installed_llm_request_extension
 from ..extensions.loader import load_extension
-from ..extensions.memory_defense import MemoryDefenseExtension, parse_policy
+from ..extensions.memory_defense import DefenseAction, MemoryDefenseExtension, parse_policy
 from ..extensions.operation_validator import (
     BankListContext,
     BankListScope,
@@ -1466,6 +1466,10 @@ class _RawSubBatch:
     chunk_count: int
     # The stored document an append extends, or None when the item is the whole document.
     append_base: str | None = None
+    # The first and last chunk of a slice of an oversized item, for the neighbour context of the
+    # slices next to it. Empty for a sub-batch of whole items: nothing continues across those.
+    first_chunk: str = ""
+    last_chunk: str = ""
 
 
 def _iter_raw_sub_batches(
@@ -1583,15 +1587,17 @@ def _iter_raw_sub_batches(
                         structured_chunk_size,
                         max_attachments_per_chunk=max_attachments_per_chunk,
                     )
-                slices = [(joined, len(run))] if joined is not None else [(chunk, 1) for chunk in run]
-                for slice_text, slice_chunk_count in slices:
+                slices = [(joined, run)] if joined is not None else [(chunk, [chunk]) for chunk in run]
+                for slice_text, slice_chunks in slices:
                     chunk_item = cast(RetainContentDict, {**item, "content": slice_text})
                     yield _RawSubBatch(
                         contents=[chunk_item],
                         origins=[original_idx],
                         item_body=content_str,
-                        chunk_count=slice_chunk_count,
+                        chunk_count=len(slice_chunks),
                         append_base=_append_base,
+                        first_chunk=slice_chunks[0],
+                        last_chunk=slice_chunks[-1],
                     )
             continue
 
@@ -1607,6 +1613,30 @@ def _iter_raw_sub_batches(
     pending = _flush()
     if pending is not None:
         yield pending
+
+
+def _show_slices_to_each_other(held: _RawSubBatch, following: _RawSubBatch, config: HindsightConfig) -> None:
+    """Give two consecutive slices of one oversized item the chunk on the other side of the cut.
+
+    The orchestrator retains each slice on its own, so without this the chunks at every cut were
+    extracted with no neighbour on that side, however the bank's neighbour context is set.
+
+    This text goes into a prompt without passing the per-item Memory Defense screen, so it is redacted
+    here. Redaction covers only ``sensitive_data``: under any rule that could block a slice, or that
+    another detector owns, no text crosses the cut.
+    """
+    from .retain.fact_extraction import neighbour_guard_applies
+    from .retain.orchestrator import redact_document_body
+
+    if held.item_body is None or following.item_body is None or held.origins != following.origins:
+        return
+    if not neighbour_guard_applies(config):
+        return
+    policy = parse_policy(config.memory_defense)
+    if policy.enabled and any(r.on != "sensitive_data" or r.action is DefenseAction.BLOCK for r in policy.rules):
+        return
+    held.contents[0]["context_after"] = redact_document_body(following.first_chunk, config)
+    following.contents[0]["context_before"] = redact_document_body(held.last_chunk, config)
 
 
 def iter_sub_batches(
@@ -1646,6 +1676,7 @@ def iter_sub_batches(
         append_base_text=append_base_text,
     ):
         if held is not None:
+            _show_slices_to_each_other(held, raw, config)
             index += 1
             yield _SubBatch(
                 contents=held.contents,

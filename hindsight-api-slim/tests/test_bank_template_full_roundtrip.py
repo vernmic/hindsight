@@ -94,6 +94,8 @@ _SAMPLE_VALUES: dict[str, Any] = {
     "entities_allow_free_form": False,
     "retain_default_strategy": "meetings",
     "retain_strategies": {"meetings": {"retain_chunk_size": 1200, "retain_extraction_mode": "verbose"}},
+    "retain_chunk_context_tokens": 150,
+    "retain_chunk_context_guard": False,
     "retain_chunk_batch_size": 7,
     "retain_max_attachments_per_chunk": 3,
     "mcp_enabled_tools": ["recall", "retain"],

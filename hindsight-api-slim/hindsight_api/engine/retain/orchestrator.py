@@ -762,7 +762,17 @@ async def _record_retain_event(
 # default — a new retain field round-trips unless someone deliberately excludes it,
 # and the single source of truth becomes what api_retain puts on the content dict.
 _RETAIN_PARAMS_NOT_REPLAYED = frozenset(
-    {"content", "document_id", "update_mode", "tags", "force_reextract", "append_operation_id"}
+    {
+        "content",
+        "document_id",
+        "update_mode",
+        "tags",
+        "force_reextract",
+        "append_operation_id",
+        # Source text of the neighbouring slice: a reprocess cuts its own slices.
+        "context_before",
+        "context_after",
+    }
 )
 
 
@@ -2153,6 +2163,8 @@ async def retain_batch(
             # ...}` is how the oversized-item splitter already re-slices an item, so the two agree.
             existing_content = cast(RetainContentDict, {**first, "content": existing_text})
             existing_content.pop("attachment_filenames", None)
+            # What follows the slice being appended, not the stored text.
+            existing_content.pop("context_after", None)
             if prior_filenames:
                 # The stored document's names, not the new turn's: they describe the base text.
                 existing_content["attachment_filenames"] = prior_filenames
@@ -3298,16 +3310,29 @@ async def _streaming_retain_batch(
         skipped_total = 0
         # The neighbours a chunk is extracted with (#6645), from the same content item only; the
         # prompt trims them. The list entries are freed as the loop and the tasks go, so the
-        # previous chunk is kept here before its entry is cleared.
+        # previous chunks are kept here before their entries are cleared.
         with_context = config.retain_chunk_context_tokens > 0
-        previous_chunk = ""
+        passed: dict[int, str] = {}
+
+        def _text_at(j: int, i: int) -> str:
+            """The text at position ``j`` as chunk ``i`` sees it: "" outside chunk i's own item, except
+            right past its ends, where a slice of an oversized document carries the chunk across the cut."""
+            owner = chunk_to_content[i]
+            if 0 <= j < total_chunks and chunk_to_content[j] == owner:
+                return passed[j] if j < i else all_pre_chunks[j]
+            edge = j + 1 if j < i else j - 1
+            if contents and 0 <= edge < total_chunks and chunk_to_content[edge] == owner:
+                return contents[owner].context_before if j < i else contents[owner].context_after
+            return ""
+
         try:
             for i, chunk_text in enumerate(all_pre_chunks):
-                same_item_before = i > 0 and chunk_to_content[i - 1] == chunk_to_content[i]
-                same_item_after = i + 1 < len(all_pre_chunks) and chunk_to_content[i + 1] == chunk_to_content[i]
-                before = previous_chunk if with_context and same_item_before else ""
-                after = all_pre_chunks[i + 1] if with_context and same_item_after else ""
-                previous_chunk = chunk_text
+                before = after = ""
+                if with_context:
+                    around = fact_extraction.surrounding_text(config, lambda j, i=i: _text_at(j, i), i)
+                    before, after = around.before, around.after
+                    passed[i] = chunk_text
+                    passed.pop(i - 2, None)
                 chunk_hash = chunk_storage.compute_chunk_hash(chunk_text)
                 if chunk_hash in existing_chunk_hashes:
                     # Memory: skipped chunks aren't needed either.
@@ -4525,7 +4550,7 @@ async def _try_delta_retain(
         else ""
     )
     delta_contents, delta_chunk_map = _build_delta_contents(
-        contents, new_chunks_with_contents, chunks_to_process, recut_dates, earlier_text
+        contents, new_chunks_with_contents, chunks_to_process, config, recut_dates, earlier_text
     )
 
     # Only bail out to the metadata-only path when there is genuinely nothing to WRITE — not
@@ -4644,7 +4669,7 @@ async def _try_delta_retain(
         group_set = set(group)
         if len(groups) > 1:
             delta_contents, delta_chunk_map = _build_delta_contents(
-                contents, new_chunks_with_contents, group, recut_dates, earlier_text
+                contents, new_chunks_with_contents, group, config, recut_dates, earlier_text
             )
             log_buffer.append(f"[delta] Batch {group_no + 1}/{len(groups)}: {len(group)} chunks")
         # Extract facts and generate embeddings (shared pipeline). Attribute these
@@ -5178,6 +5203,8 @@ def _build_contents(
             tags=merged_tags,
             attachment_filenames=item.get("attachment_filenames") or {},
             observation_scopes=item.get("observation_scopes"),
+            context_before=item.get("context_before", ""),
+            context_after=item.get("context_after", ""),
         )
         contents.append(content)
     return contents
@@ -5286,14 +5313,16 @@ async def _frozen_append_chunks(
     it: a chunker change reaches new text and the one chunk the new text joins, and that chunk is
     marked changed, so its facts are replaced by design.
 
-    Postgres reads only the last two chunks (the re-cut one and its neighbour, shown to extraction as
-    context); the earlier ones are kept by their stored hashes. A store that owns its documents keeps
+    Postgres reads only the last two or three chunks (the re-cut one and what is shown to extraction as
+    its context); the earlier ones are kept by their stored hashes. A store that owns its documents keeps
     every chunk text on the one record and rewrites the whole list, so it reads them all.
     """
     count = len(existing_chunks)
     if [c.chunk_index for c in existing_chunks] != list(range(count)):
         return None
-    first = 0 if store.store_owned_for(bank_id) else max(count - 2, 0)
+    # One more with the neighbour guard on: it looks past a neighbour too short to fill the limit.
+    wanted = 3 if fact_extraction.neighbour_guard_applies(config) else 2
+    first = 0 if store.store_owned_for(bank_id) else max(count - wanted, 0)
     page = await store.list_document_chunks(
         backend=pool, fq_table=fq_table, bank_id=bank_id, document_id=document_id, limit=count - first, offset=first
     )
@@ -5389,6 +5418,7 @@ def _build_delta_contents(
     original_contents: list[RetainContent],
     new_chunks_with_contents: dict[int, str],
     chunks_to_process: list[int],
+    config: "HindsightConfig",
     event_dates: dict[int, datetime] | None = None,
     earlier_text: str = "",
 ) -> tuple[list[RetainContent], dict[int, int]]:
@@ -5410,6 +5440,10 @@ def _build_delta_contents(
         chunk_text = new_chunks_with_contents.get(original_chunk_idx)
         if not chunk_text:
             continue
+        # Unchanged neighbours too: an appended reply must see the turn it answers (#6645).
+        around = fact_extraction.surrounding_text(
+            config, lambda j: new_chunks_with_contents.get(j, ""), original_chunk_idx
+        )
         delta_content = RetainContent(
             content=chunk_text,
             context=template_content.context,
@@ -5419,9 +5453,8 @@ def _build_delta_contents(
             resolve_entities=template_content.resolve_entities,
             tags=template_content.tags,
             observation_scopes=template_content.observation_scopes,
-            # Unchanged neighbours too: an appended reply must see the turn it answers (#6645).
-            context_before=new_chunks_with_contents.get(original_chunk_idx - 1, ""),
-            context_after=new_chunks_with_contents.get(original_chunk_idx + 1, ""),
+            context_before=around.before,
+            context_after=around.after,
             earlier_text=earlier_text,
             document_chunk_index=original_chunk_idx,
             # The highest index, not the map's size: a frozen append reads only the document's last

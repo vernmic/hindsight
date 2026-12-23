@@ -973,6 +973,7 @@ ENV_RETAIN_MAX_COMPLETION_TOKENS = "HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS"
 ENV_RETAIN_CHUNK_SIZE = "HINDSIGHT_API_RETAIN_CHUNK_SIZE"
 ENV_RETAIN_STRUCTURED_CHUNK_SIZE = "HINDSIGHT_API_RETAIN_STRUCTURED_CHUNK_SIZE"
 ENV_RETAIN_CHUNK_CONTEXT_TOKENS = "HINDSIGHT_API_RETAIN_CHUNK_CONTEXT_TOKENS"
+ENV_RETAIN_CHUNK_CONTEXT_GUARD = "HINDSIGHT_API_RETAIN_CHUNK_CONTEXT_GUARD"
 ENV_RETAIN_EXTRACT_CAUSAL_LINKS = "HINDSIGHT_API_RETAIN_EXTRACT_CAUSAL_LINKS"
 ENV_RETAIN_OPTIONAL_FACT_DIMENSIONS = "HINDSIGHT_API_RETAIN_OPTIONAL_FACT_DIMENSIONS"
 ENV_RETAIN_EXTRACTION_MODE = "HINDSIGHT_API_RETAIN_EXTRACTION_MODE"
@@ -2158,7 +2159,11 @@ DEFAULT_BANK_STATS_CACHE_MAX_ENTRIES = 1024  # LRU bound across (schema, bank) k
 DEFAULT_RETAIN_MAX_COMPLETION_TOKENS = 64000  # Max tokens for fact extraction LLM call
 DEFAULT_RETAIN_CHUNK_SIZE = 3000  # Max chars per chunk for fact extraction
 # Tokens of each neighbouring chunk shown to extraction as read-only context (0 = off, #6645)
-DEFAULT_RETAIN_CHUNK_CONTEXT_TOKENS = 0
+DEFAULT_RETAIN_CHUNK_CONTEXT_TOKENS = 300
+# With neighbour context on: keep a chunk that has nothing worth storing empty, keep the status of what it
+# refers to, and give the pieces of a re-split chunk and the slices of an oversized document their real
+# neighbours. No effect when the context is off.
+DEFAULT_RETAIN_CHUNK_CONTEXT_GUARD = True
 DEFAULT_RETAIN_EXTRACT_CAUSAL_LINKS = True  # Extract causal links between facts
 # Let a fact leave when/where/who/why empty instead of filling them with "N/A" (#4457).
 # Off by default because it is not free: the four fields become `string | null` and the
@@ -4356,6 +4361,7 @@ class HindsightConfig:
     retain_chunk_size: int
     retain_structured_chunk_size: int | None
     retain_chunk_context_tokens: int
+    retain_chunk_context_guard: bool
     retain_extract_causal_links: bool
     retain_optional_fact_dimensions: bool
     retain_extraction_mode: str
@@ -4937,6 +4943,8 @@ class HindsightConfig:
         # Retention settings (behavioral)
         "retain_chunk_size",
         "retain_structured_chunk_size",
+        "retain_chunk_context_tokens",
+        "retain_chunk_context_guard",
         "retain_extraction_mode",
         "retain_chunking",
         "retain_mission",
@@ -6298,6 +6306,10 @@ class HindsightConfig:
             ),
             retain_chunk_context_tokens=int(
                 os.getenv(ENV_RETAIN_CHUNK_CONTEXT_TOKENS, str(DEFAULT_RETAIN_CHUNK_CONTEXT_TOKENS))
+            ),
+            retain_chunk_context_guard=_parse_boolean_env(
+                ENV_RETAIN_CHUNK_CONTEXT_GUARD,
+                DEFAULT_RETAIN_CHUNK_CONTEXT_GUARD,
             ),
             retain_extract_causal_links=os.getenv(
                 ENV_RETAIN_EXTRACT_CAUSAL_LINKS, str(DEFAULT_RETAIN_EXTRACT_CAUSAL_LINKS)

@@ -885,3 +885,26 @@ def enable_audit_default(memory, enabled: bool) -> None:
 
     resolver = memory._config_resolver
     resolver._global_config = replace(resolver._global_config, audit_log_enabled=enabled)
+
+
+@pytest.fixture(autouse=True)
+def _mock_facts_come_from_the_content(monkeypatch):
+    """The mock LLM makes a fact of every sentence in the prompt. A chunk's neighbours are in the prompt
+    too, as text no fact may come from, so drop them before it looks: a model that obeys the prompt does
+    the same, and tests can keep checking that a fact sits on the chunk it came from."""
+    import re
+
+    from hindsight_api.engine.providers.mock_llm import MockLLM
+
+    build = MockLLM._build_mock_facts
+    neighbour = re.compile(r"(?:BEFORE|AFTER) THIS CHUNK \([^\n]*\n<<<\n.*?\n>>>", re.DOTALL)
+
+    def _without_neighbours(messages):
+        return build(
+            [
+                {**m, "content": neighbour.sub("", m["content"])} if isinstance(m.get("content"), str) else m
+                for m in messages
+            ]
+        )
+
+    monkeypatch.setattr(MockLLM, "_build_mock_facts", staticmethod(_without_neighbours))

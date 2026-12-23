@@ -139,6 +139,9 @@ class RetainContentDict(TypedDict, total=False):
         append_operation_id: The queued operation an ``append`` item was submitted as
             (optional). Internal — set by the worker's task handler, so that the operation
             running again does not append the same text twice (#7444).
+        context_before / context_after: The chunk next to this slice of an oversized document,
+            shown to extraction as read-only context (optional). Internal — set by the
+            splitter (``iter_sub_batches``), already screened by Memory Defense.
     """
 
     content: str  # Required
@@ -155,6 +158,8 @@ class RetainContentDict(TypedDict, total=False):
     update_mode: Literal["replace", "append"]
     force_reextract: bool
     append_operation_id: str
+    context_before: str
+    context_after: str
 
 
 @dataclass

@@ -115,6 +115,12 @@ class BankTemplateConfig(BaseModel):
     retain_strategies: dict | None = Field(
         default=None, description="Map of retain strategy name to per-strategy config dict"
     )
+    retain_chunk_context_tokens: int | None = Field(
+        default=None, description="Tokens of each neighbouring chunk shown to extraction as read-only context (0 = off)"
+    )
+    retain_chunk_context_guard: bool | None = Field(
+        default=None, description="Keep facts to what the chunk itself says when neighbour context is shown"
+    )
     retain_chunk_batch_size: int | None = Field(
         default=None, description="Max chunks per streaming batch (0 disables batching)"
     )
