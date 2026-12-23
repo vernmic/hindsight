@@ -207,9 +207,11 @@ describe("recall hook: trigger and Jev query choice", () => {
     };
     const out = (await build([assistant({ type: "thinking", thinking: "check the health probe history" })])) as { prependContext: string };
     expect(out.prependContext).toContain("Alpha memory");
-    expect(recall).toHaveBeenCalledTimes(2);
+    // The chosen reasoning plus the message, searched in parallel.
+    expect(recall).toHaveBeenCalledTimes(3);
     expect(Object.values(queries[1].fwd.criteria)).toContain("Search for: check the health probe history");
     expect(recall.mock.calls[1][1]).toBe("check the health probe history");
+    expect(recall.mock.calls[2][1]).toBe(msg);
     const q = logged().filter((d) => d.kind === "query");
     expect(q.map((d) => d.trigger)).toEqual(["turn-start", "reasoning"]);
   });
@@ -233,8 +235,17 @@ describe("recall hook: trigger and Jev query choice", () => {
       const p = Object.fromEntries(keys.map((k) => [k, k === "q1" ? 0.9 : 0.05]));
       return choiceReply(p, p);
     };
-    await build([]);
+    recall.mockImplementation((async (_bank: string, query: string) =>
+      query === msg
+        ? { results: [{ id: "m-msg", text: "Message-only memory", type: "observation" }] }
+        : pool) as never);
+    const out = (await build([])) as { prependContext: string } | undefined;
     expect(recall.mock.calls[0][1]).toBe("gateway watchdog restart history");
+    // The message is searched as well, and its results join the judged pool.
+    expect(recall.mock.calls[1][1]).toBe(msg);
+    const select = logged().find((d: { kind: string }) => d.kind === "select");
+    expect(select.candidates.map((c: { id: string }) => c.id)).toContain("m-msg");
+    void out;
     expect(logged()[0].candidates.map((c: { source: string }) => c.source)).toEqual(["message", "topic", "skip"]);
   });
 

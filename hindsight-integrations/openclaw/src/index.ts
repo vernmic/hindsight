@@ -3559,9 +3559,48 @@ export default function (api: MoltbotPluginAPI) {
             });
         }
 
+        // Jev chose a query other than the message: search the message too, in parallel, and let the
+        // gate judge both pools together (a near-tie choice must not drop the message's own results).
+        const messagePromise: Promise<RecallResponse | null> | null =
+          jevGateOn && recallQuery !== prompt
+            ? client
+                .recall(
+                  {
+                    query: prompt,
+                    maxTokens: recallMaxTokens,
+                    budget: pluginConfig.recallBudget,
+                    types: pluginConfig.recallTypes,
+                    preferObservations: pluginConfig.preferObservations,
+                    minScores: pluginConfig.recallMinScores,
+                  },
+                  pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS,
+                  recallLifecycle.signal
+                )
+                .catch(() => null)
+            : null;
         const recallStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
-        const response = await recallPromise;
+        let response = await recallPromise;
         if (!isCurrentRecall()) return;
+        if (messagePromise) {
+          const messageResponse = await messagePromise;
+          if (!isCurrentRecall()) return;
+          if (messageResponse?.results?.length) {
+            // Interleave the two pools so the gate's candidate cap keeps the best of each.
+            const merged: typeof response.results = [];
+            const seen = new Set<string>();
+            const a = response.results ?? [];
+            const b = messageResponse.results;
+            for (let i = 0; i < Math.max(a.length, b.length); i++) {
+              for (const r of [a[i], b[i]]) {
+                if (r && !seen.has(r.id)) {
+                  seen.add(r.id);
+                  merged.push(r);
+                }
+              }
+            }
+            response = { ...response, results: merged };
+          }
+        }
         const recallElapsedMs = pluginConfig.debugPerfTiming ? Date.now() - recallStart : 0;
 
         if (!response.results || response.results.length === 0) {
