@@ -3453,9 +3453,14 @@ export default function (api: MoltbotPluginAPI) {
 
         // Jev chooses the query: the message, topic derivations, new reasoning, or skip.
         let recallQuery = prompt;
+        // With the gate on, the message searches as the user wrote it: the earlier turns
+        // composed into `prompt` dilute the search (OC2 12-22: the right memories never reached
+        // the pool), and Jev already sees them in its state.
+        const bareMessage = extracted.trim().slice(0, recallMaxQueryChars);
+        if (jevGateOn) recallQuery = bareMessage;
         if (jevGateOn && jevGate.chooseQuery) {
           const queryCandidates = buildQueryCandidates({
-            message: prompt,
+            message: bareMessage,
             derivations: await getTopicDerivations(sessionKeyForCache),
             reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
           });
@@ -3504,7 +3509,7 @@ export default function (api: MoltbotPluginAPI) {
             }
             recallQuery =
               picked.choice.source === "message"
-                ? prompt
+                ? bareMessage
                 : picked.choice.text.slice(0, recallMaxQueryChars);
             log.info(
               `jev recall query: ${picked.choice.source} of ${queryCandidates.length} (${recallFire.trigger}, ${picked.elapsedMs}ms, bank: ${bankId})`
@@ -3562,11 +3567,11 @@ export default function (api: MoltbotPluginAPI) {
         // Jev chose a query other than the message: search the message too, in parallel, and let the
         // gate judge both pools together (a near-tie choice must not drop the message's own results).
         const messagePromise: Promise<RecallResponse | null> | null =
-          jevGateOn && recallQuery !== prompt
+          jevGateOn && recallQuery !== bareMessage
             ? client
                 .recall(
                   {
-                    query: prompt,
+                    query: bareMessage,
                     maxTokens: recallMaxTokens,
                     budget: pluginConfig.recallBudget,
                     types: pluginConfig.recallTypes,
