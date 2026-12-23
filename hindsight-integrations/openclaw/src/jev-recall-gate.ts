@@ -785,7 +785,8 @@ export async function selectDistinct(
 export type JevLoggedCandidate = {
   id: string | null;
   noul: number | null;
-  selected: boolean;
+  /** Absent on shadow lines (the shadow never selects). */
+  selected?: boolean;
   source?: string;
   textHash?: string;
   ageDays?: number | null;

@@ -102,6 +102,48 @@ export class RecallTriggerTracker {
   }
 }
 
+/** How long a turn-start firing's result is reused for the same message in the same session. */
+export const RECALL_REUSE_MS = 60_000;
+
+/**
+ * Per-session memory of the last turn-start firing (12-22 C7: the same turn recalled twice, 8 s
+ * apart, same session and query hash). Keyed by the bare message's hash; holds the firing's
+ * promise, so a second firing for the same message within RECALL_REUSE_MS reuses its result,
+ * even while the first is still running. A rejected firing is forgotten.
+ */
+export class RecallFiringCache<T> {
+  private readonly sessions = new Map<string, { key: string; at: number; value: Promise<T> }>();
+  constructor(
+    private readonly ttlMs = RECALL_REUSE_MS,
+    private readonly now: () => number = () => Date.now()
+  ) {}
+
+  get(sessionKey: string, key: string): Promise<T> | null {
+    const hit = this.sessions.get(sessionKey);
+    return hit && hit.key === key && this.now() - hit.at <= this.ttlMs ? hit.value : null;
+  }
+
+  set(sessionKey: string, key: string, value: Promise<T>): void {
+    this.sessions.delete(sessionKey);
+    this.sessions.set(sessionKey, { key, at: this.now(), value });
+    while (this.sessions.size > MAX_TRACKED_SESSIONS) {
+      const oldest = this.sessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessions.delete(oldest);
+    }
+    value.catch(() => this.drop(sessionKey, value));
+  }
+
+  /** Forgets the session's entry if it still holds `value`. */
+  drop(sessionKey: string, value: Promise<T>): void {
+    if (this.sessions.get(sessionKey)?.value === value) this.sessions.delete(sessionKey);
+  }
+
+  clear(): void {
+    this.sessions.clear();
+  }
+}
+
 // --- Topic derivations: provided by the enrich sidecar's ledger reader after merge. ---
 
 export type TopicDerivationsProvider = (sessionKey: string) => Promise<string[]>;

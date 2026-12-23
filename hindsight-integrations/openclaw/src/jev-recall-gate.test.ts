@@ -651,6 +651,95 @@ describe("recall hook with the gate", () => {
     expect(select.unanswered).toBe(select.candidates.filter((c: { noul: number | null }) => c.noul === null).length);
   });
 
+  const restartWith = async (gateConfig: Record<string, unknown>) => {
+    await service.stop();
+    hooks = new Map();
+    plugin({
+      config: {
+        plugins: {
+          entries: {
+            "hindsight-openclaw": {
+              config: {
+                hindsightApiUrl: "http://localhost:8888",
+                bankId: "test-bank",
+                dynamicBankId: false,
+                autoRecall: true,
+                autoRetain: false,
+                recallTimeoutMs: 1000,
+                recallTopK: 2,
+                retainQueuePath: join(directory, "queue3.jsonl"),
+                logLevel: "error",
+                recallTrigger: "every-build",
+                jevRecallGate: { apiKey: KEY, logPath: logFile(), chooseQuery: false, ...gateConfig },
+              },
+            },
+          },
+        },
+      },
+      registerService: (registered) => {
+        service = registered;
+      },
+      on: (name, handler) => {
+        hooks.set(name, handler);
+      },
+      logger: { info: () => {}, warn: () => {}, error: () => {} },
+    } as MoltbotPluginAPI);
+    await service.start();
+  };
+
+  it("asks the shadow model in parallel, never waits for it, never lets it change the injection", async () => {
+    await restartWith({});
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    let release!: () => void;
+    const shadowGate = new Promise<void>((r) => (release = r));
+    jevAnswer = (body) => {
+      if ((body as unknown as { model: string }).model === "typesafe/jev-1.16-20261216") {
+        // Held until the test releases it: the turn must finish first.
+        return shadowGate.then(() =>
+          jevReply({ m0: 0.01, m1: 0.99, m2: 0.01, m3: 0.99 }, { model: "typesafe/jev-1.16-20261216" })
+        ) as unknown as Response;
+      }
+      return answerBy({ m0: 0.9, m2: 0.7 })(body);
+    };
+    const out = (await run()) as { prependContext: string };
+    expect(out.prependContext).toContain("Alpha memory");
+    expect(out.prependContext).toContain("Charlie memory");
+    expect(out.prependContext).not.toContain("Bravo memory");
+    expect(logged().map((d) => d.kind)).toEqual(["select", "repeat"]);
+    expect(jevBodies.filter((b) => b.model === "typesafe/jev-1.16-20261216")).toHaveLength(1);
+    const shadowBody = jevBodies.find((b) => b.model === "typesafe/jev-1.16-20261216")!;
+    const mainBody = jevBodies.find((b) => b.model === "typesafe/jev-1.13")!;
+    expect(shadowBody.state).toBe(mainBody.state);
+    expect(shadowBody.questions).toEqual(mainBody.questions);
+    release();
+    await vi.waitFor(() => expect(logged().map((d) => d.kind)).toContain("shadow"));
+    const [select, , shadow] = logged();
+    expect(shadow.turnId).toBe(select.turnId);
+    expect(shadow.outcome).toBe("answered");
+    expect(shadow.model).toBe("typesafe/jev-1.16-20261216");
+    expect(shadow.versions.model).toBe("typesafe/jev-1.16-20261216");
+    expect(shadow.candidates).toEqual([
+      { id: "m-a", noul: 0.01 },
+      { id: "m-b", noul: 0.99 },
+      { id: "m-c", noul: 0.01 },
+      { id: "m-d", noul: 0.99 },
+    ]);
+  });
+
+  it("logs a failed shadow without touching the turn", async () => {
+    await restartWith({ shadowModel: "typesafe/jev-shadow-test" });
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    jevAnswer = (body) =>
+      (body as unknown as { model: string }).model === "typesafe/jev-shadow-test"
+        ? new Response("no such model", { status: 404 })
+        : answerBy({ m0: 0.9, m2: 0.7 })(body);
+    const out = (await run()) as { prependContext: string };
+    expect(out.prependContext).toContain("Charlie memory");
+    await vi.waitFor(() => expect(logged().map((d) => d.kind)).toContain("shadow"));
+    const shadow = logged().find((d) => d.kind === "shadow");
+    expect([shadow.outcome, shadow.status, shadow.reason]).toEqual(["fallback", 404, "Jev HTTP 404"]);
+  });
+
   it("keeps the old path when the gate is disabled", async () => {
     await service.stop();
     hooks = new Map();

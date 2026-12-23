@@ -229,6 +229,8 @@ import {
 } from "./jev-recall-gate.js";
 import {
   QUERY_QUESTION_TEXTS,
+  RECALL_REUSE_MS,
+  RecallFiringCache,
   RecallTriggerTracker,
   buildQueryCandidates,
   chooseRecallQuery,
@@ -434,6 +436,14 @@ function retainMessageHash(message: unknown): string {
 const runStartBySession = new Map<string, string | null>();
 // What recall last fired for, per session (turn start / new reasoning); see jev-recall-query.ts.
 const recallTriggerTracker = new RecallTriggerTracker();
+// The hook's result: where the recalled memories go, or nothing.
+type RecallHookResult =
+  | { prependContext: string }
+  | { appendSystemContext: string }
+  | { prependSystemContext: string }
+  | undefined;
+// The last turn-start firing per session, reused for the same message within a minute (12-22 C7).
+const jevFiringCache = new RecallFiringCache<RecallHookResult>();
 // The run's request as before_prompt_build saw it. Codex drops an already-persisted
 // user message from agent_end's snapshot, and a run with no user message was
 // never saved. (#6073)
@@ -2751,6 +2761,7 @@ export default function (api: MoltbotPluginAPI) {
         lifecycle.preServiceController.abort();
         lifecycle.serviceController?.abort();
         inflightRecalls.clear();
+        jevFiringCache.clear();
         const serviceController = new AbortController();
         lifecycle.serviceController = serviceController;
         lifecycle.owner = serviceOwner;
@@ -3102,6 +3113,7 @@ export default function (api: MoltbotPluginAPI) {
           lifecycle.serviceController = null;
           lifecycle.owner = null;
           inflightRecalls.clear();
+          jevFiringCache.clear();
           debug("[Hindsight] Service stopping...");
 
           // R20.3: detach everything this stop disposes before its one await, so a newer owner that
@@ -3496,410 +3508,482 @@ export default function (api: MoltbotPluginAPI) {
           ? Math.max(pluginConfig.recallMaxTokens || 1024, jevGate.poolMaxTokens)
           : pluginConfig.recallMaxTokens || 1024;
 
-        // One firing: one turn id on every log line, one Jev budget across the query choice, the
-        // gate and the repeat check, and one state for all three (12-22 audit items 1, 5, 6).
-        const turnId = newTurnId();
-        const firingNow = new Date();
-        const jevBudget = new JevTurnBudget(jevGate.turnBudgetMs);
-        const jevDeps = { signal: recallLifecycle.signal, budget: jevBudget };
-        const jevState = buildJevRecallState({
-          task: extracted,
-          recent: recentConversation(
-            jevConversationEntries(
-              Array.isArray(event.messages) && event.messages.length ? event.messages : sessionMessages
-            ),
-            extracted
-          ),
-          reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
-          now: firingNow,
-        });
-        const stateInfo = { hash: jevState.hash, length: jevState.length, truncated: jevState.truncated };
-        const lineBase = () => ({
-          turnId,
-          at: new Date().toISOString(),
-          bank: bankId,
-          session: sessionKeyForCache,
-          trigger: recallFire.trigger,
-          threshold: jevGate.threshold,
-          state: stateInfo,
-        });
-
-        // Jev chooses the query: the message, topic derivations, new reasoning, or skip.
-        let recallQuery = prompt;
-        // With the gate on, the message searches as the user wrote it: the earlier turns
-        // composed into `prompt` dilute the search (OC2 12-22: the right memories never reached
-        // the pool), and Jev already sees them in its state.
-        const bareMessage = extracted.trim().slice(0, recallMaxQueryChars);
-        if (jevGateOn) recallQuery = bareMessage;
-        if (jevGateOn && jevGate.chooseQuery) {
-          const queryCandidates = buildQueryCandidates({
-            message: bareMessage,
-            derivations: await getTopicDerivations(sessionKeyForCache),
-            reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
-          });
-          const messageHash = sha16(prompt.trim().toLowerCase().replace(/\s+/g, " "));
-          const queryBase = () => ({
-            ...lineBase(),
-            kind: "query" as const,
-            queryHash: messageHash,
-            skipAbove: jevGate.skipAbove,
-            versions: jevVersions(jevGate, QUERY_QUESTION_TEXTS),
-          });
-          try {
-            const picked = await chooseRecallQuery(jevGate, jevState.text, queryCandidates, jevDeps);
-            if (!isCurrentRecall()) return;
-            logJevRecallDecision(
-              jevGate.logPath,
-              {
-                ...queryBase(),
-                outcome: picked.choice ? "chosen" : "skip",
-                model: picked.model,
-                elapsedMs: picked.elapsedMs,
-                requests: picked.requests,
-                inputTokens: picked.inputTokens,
-                unanswered: 0,
-                probabilities: { forward: picked.forward, reversed: picked.reversed, average: picked.probabilities },
-                candidates: [
-                  ...queryCandidates.map((c) => ({
-                    id: c.key,
-                    noul: picked.probabilities[c.key] ?? null,
-                    selected: picked.choice?.key === c.key,
-                    source: c.source,
-                  })),
-                  { id: "skip", noul: picked.probabilities.skip ?? null, selected: !picked.choice, source: "skip" },
-                ],
-              },
-              (m) => log.warn(m)
-            );
-            if (!picked.choice) {
-              log.info(
-                `jev recall query: skip at p=${picked.probabilities.skip.toFixed(2)} (${recallFire.trigger}, turn ${turnId}, bank: ${bankId})`
-              );
-              return;
-            }
-            recallQuery =
-              picked.choice.source === "message"
-                ? bareMessage
-                : picked.choice.text.slice(0, recallMaxQueryChars);
+        // Double recall (12-22 C7): a second turn-start firing for the same message in the same
+        // session within RECALL_REUSE_MS reuses the first one's result (even while it runs)
+        // instead of running the Jev pipeline again. Reasoning firings are never reused.
+        const firingKey =
+          jevGateOn && sessionKeyForCache && recallFire.trigger === "turn-start"
+            ? `${bankId}::${sha16(extracted.trim().slice(0, recallMaxQueryChars).toLowerCase().replace(/\s+/g, " "))}`
+            : null;
+        if (firingKey && sessionKeyForCache) {
+          const previous = jevFiringCache.get(sessionKeyForCache, firingKey);
+          if (previous) {
             log.info(
-              `jev recall query: ${picked.choice.source} of ${queryCandidates.length} (${recallFire.trigger}, ${picked.elapsedMs}ms, turn ${turnId}, bank: ${bankId})`
+              `jev recall: same message again within ${RECALL_REUSE_MS / 1000}s, reusing the previous result (session ${sessionKeyForCache}, bank: ${bankId})`
             );
-          } catch (err) {
-            if (!isCurrentRecall()) return;
-            const reason = err instanceof Error ? err.message : String(err);
-            logJevRecallDecision(
-              jevGate.logPath,
-              {
-                ...queryBase(),
-                outcome: "fallback",
-                reason,
-                ...jevErrorInfo(err),
-                candidates: queryCandidates.map((c) => ({ id: c.key, noul: null, selected: c.source === "message", source: c.source })),
-              },
-              (m) => log.warn(m)
-            );
-            log.warn(`jev recall query: ${reason}; searching for the message instead (turn ${turnId})`);
+            return await previous;
           }
         }
-        // Where the main pool came from: the Jev-chosen query, or the message itself.
-        const queryOrigin = jevGateOn && recallQuery !== bareMessage ? "query" : "message";
+        const firing = (async (): Promise<RecallHookResult> => {
+          // One firing: one turn id on every log line, one Jev budget across the query choice, the
+          // gate and the repeat check, and one state for all three (12-22 audit items 1, 5, 6).
+          const turnId = newTurnId();
+          const firingNow = new Date();
+          const jevBudget = new JevTurnBudget(jevGate.turnBudgetMs);
+          const jevDeps = { signal: recallLifecycle.signal, budget: jevBudget };
+          const jevState = buildJevRecallState({
+            task: extracted,
+            recent: recentConversation(
+              jevConversationEntries(
+                Array.isArray(event.messages) && event.messages.length ? event.messages : sessionMessages
+              ),
+              extracted
+            ),
+            reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
+            now: firingNow,
+          });
+          const stateInfo = { hash: jevState.hash, length: jevState.length, truncated: jevState.truncated };
+          const lineBase = () => ({
+            turnId,
+            at: new Date().toISOString(),
+            bank: bankId,
+            session: sessionKeyForCache,
+            trigger: recallFire.trigger,
+            threshold: jevGate.threshold,
+            state: stateInfo,
+          });
 
-        // Recall with deduplication: reuse in-flight request for same bank
-        const normalizedPrompt = recallQuery.trim().toLowerCase().replace(/\s+/g, " ");
-        const queryHash = createHash("sha256").update(normalizedPrompt).digest("hex").slice(0, 16);
-        const recallKey = `${bankId}::${queryHash}`;
-        const existing = inflightRecalls.get(recallKey);
-        let recallPromise: Promise<RecallResponse>;
-        if (existing) {
-          debug(`[Hindsight] Reusing in-flight recall for bank ${bankId}`);
-          recallPromise = existing;
-        } else {
-          const recallTimeoutMs = pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS;
-          recallPromise = client.recall(
-            {
-              query: recallQuery,
-              maxTokens: recallMaxTokens,
-              budget: pluginConfig.recallBudget,
-              types: pluginConfig.recallTypes,
-              preferObservations: pluginConfig.preferObservations,
-              minScores: pluginConfig.recallMinScores,
-            },
-            recallTimeoutMs,
-            recallLifecycle.signal
-          );
-          inflightRecalls.set(recallKey, recallPromise);
-          void recallPromise
-            .catch(() => {})
-            .finally(() => {
-              // An old generation can settle after start() installed a successor.
-              if (inflightRecalls.get(recallKey) === recallPromise)
-                inflightRecalls.delete(recallKey);
+          // Jev chooses the query: the message, topic derivations, new reasoning, or skip.
+          let recallQuery = prompt;
+          // With the gate on, the message searches as the user wrote it: the earlier turns
+          // composed into `prompt` dilute the search (OC2 12-22: the right memories never reached
+          // the pool), and Jev already sees them in its state.
+          const bareMessage = extracted.trim().slice(0, recallMaxQueryChars);
+          if (jevGateOn) recallQuery = bareMessage;
+          if (jevGateOn && jevGate.chooseQuery) {
+            const queryCandidates = buildQueryCandidates({
+              message: bareMessage,
+              derivations: await getTopicDerivations(sessionKeyForCache),
+              reasoning: recallFire.trigger === "reasoning" ? recallFire.reasoning : null,
             });
-        }
+            const messageHash = sha16(prompt.trim().toLowerCase().replace(/\s+/g, " "));
+            const queryBase = () => ({
+              ...lineBase(),
+              kind: "query" as const,
+              queryHash: messageHash,
+              skipAbove: jevGate.skipAbove,
+              versions: jevVersions(jevGate, QUERY_QUESTION_TEXTS),
+            });
+            try {
+              const picked = await chooseRecallQuery(jevGate, jevState.text, queryCandidates, jevDeps);
+              if (!isCurrentRecall()) return;
+              logJevRecallDecision(
+                jevGate.logPath,
+                {
+                  ...queryBase(),
+                  outcome: picked.choice ? "chosen" : "skip",
+                  model: picked.model,
+                  elapsedMs: picked.elapsedMs,
+                  requests: picked.requests,
+                  inputTokens: picked.inputTokens,
+                  unanswered: 0,
+                  probabilities: { forward: picked.forward, reversed: picked.reversed, average: picked.probabilities },
+                  candidates: [
+                    ...queryCandidates.map((c) => ({
+                      id: c.key,
+                      noul: picked.probabilities[c.key] ?? null,
+                      selected: picked.choice?.key === c.key,
+                      source: c.source,
+                    })),
+                    { id: "skip", noul: picked.probabilities.skip ?? null, selected: !picked.choice, source: "skip" },
+                  ],
+                },
+                (m) => log.warn(m)
+              );
+              if (!picked.choice) {
+                log.info(
+                  `jev recall query: skip at p=${picked.probabilities.skip.toFixed(2)} (${recallFire.trigger}, turn ${turnId}, bank: ${bankId})`
+                );
+                return;
+              }
+              recallQuery =
+                picked.choice.source === "message"
+                  ? bareMessage
+                  : picked.choice.text.slice(0, recallMaxQueryChars);
+              log.info(
+                `jev recall query: ${picked.choice.source} of ${queryCandidates.length} (${recallFire.trigger}, ${picked.elapsedMs}ms, turn ${turnId}, bank: ${bankId})`
+              );
+            } catch (err) {
+              if (!isCurrentRecall()) return;
+              const reason = err instanceof Error ? err.message : String(err);
+              logJevRecallDecision(
+                jevGate.logPath,
+                {
+                  ...queryBase(),
+                  outcome: "fallback",
+                  reason,
+                  ...jevErrorInfo(err),
+                  candidates: queryCandidates.map((c) => ({ id: c.key, noul: null, selected: c.source === "message", source: c.source })),
+                },
+                (m) => log.warn(m)
+              );
+              log.warn(`jev recall query: ${reason}; searching for the message instead (turn ${turnId})`);
+            }
+          }
+          // Where the main pool came from: the Jev-chosen query, or the message itself.
+          const queryOrigin = jevGateOn && recallQuery !== bareMessage ? "query" : "message";
 
-        // Jev chose a query other than the message: search the message too, in parallel, and let the
-        // gate judge both pools together (a near-tie choice must not drop the message's own results).
-        const messagePromise: Promise<RecallResponse | null> | null =
-          jevGateOn && recallQuery !== bareMessage
-            ? client
-                .recall(
-                  {
-                    query: bareMessage,
-                    maxTokens: recallMaxTokens,
-                    budget: pluginConfig.recallBudget,
-                    types: pluginConfig.recallTypes,
-                    preferObservations: pluginConfig.preferObservations,
-                    minScores: pluginConfig.recallMinScores,
-                  },
-                  pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS,
-                  recallLifecycle.signal
-                )
-                .catch(() => null)
-            : null;
-        const recallStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
-        let response = await recallPromise;
-        if (!isCurrentRecall()) return;
-        // Each pooled memory's origin and its position in that server pool (decision log).
-        const primaryResults = response.results ?? [];
-        const poolOrigin = new Map<string, { origin: string; rank: number }>();
-        primaryResults.forEach((r, i) => {
-          if (!poolOrigin.has(r.id)) poolOrigin.set(r.id, { origin: queryOrigin, rank: i });
-        });
-        if (messagePromise) {
-          const messageResponse = await messagePromise;
+          // Recall with deduplication: reuse in-flight request for same bank
+          const normalizedPrompt = recallQuery.trim().toLowerCase().replace(/\s+/g, " ");
+          const queryHash = createHash("sha256").update(normalizedPrompt).digest("hex").slice(0, 16);
+          const recallKey = `${bankId}::${queryHash}`;
+          const existing = inflightRecalls.get(recallKey);
+          let recallPromise: Promise<RecallResponse>;
+          if (existing) {
+            debug(`[Hindsight] Reusing in-flight recall for bank ${bankId}`);
+            recallPromise = existing;
+          } else {
+            const recallTimeoutMs = pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS;
+            recallPromise = client.recall(
+              {
+                query: recallQuery,
+                maxTokens: recallMaxTokens,
+                budget: pluginConfig.recallBudget,
+                types: pluginConfig.recallTypes,
+                preferObservations: pluginConfig.preferObservations,
+                minScores: pluginConfig.recallMinScores,
+              },
+              recallTimeoutMs,
+              recallLifecycle.signal
+            );
+            inflightRecalls.set(recallKey, recallPromise);
+            void recallPromise
+              .catch(() => {})
+              .finally(() => {
+                // An old generation can settle after start() installed a successor.
+                if (inflightRecalls.get(recallKey) === recallPromise)
+                  inflightRecalls.delete(recallKey);
+              });
+          }
+
+          // Jev chose a query other than the message: search the message too, in parallel, and let the
+          // gate judge both pools together (a near-tie choice must not drop the message's own results).
+          const messagePromise: Promise<RecallResponse | null> | null =
+            jevGateOn && recallQuery !== bareMessage
+              ? client
+                  .recall(
+                    {
+                      query: bareMessage,
+                      maxTokens: recallMaxTokens,
+                      budget: pluginConfig.recallBudget,
+                      types: pluginConfig.recallTypes,
+                      preferObservations: pluginConfig.preferObservations,
+                      minScores: pluginConfig.recallMinScores,
+                    },
+                    pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS,
+                    recallLifecycle.signal
+                  )
+                  .catch(() => null)
+              : null;
+          const recallStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
+          let response = await recallPromise;
           if (!isCurrentRecall()) return;
-          if (messageResponse?.results?.length) {
-            messageResponse.results.forEach((r, i) => {
-              if (!poolOrigin.has(r.id)) poolOrigin.set(r.id, { origin: "message", rank: i });
-            });
-            // Interleave the two pools so the gate's candidate cap keeps the best of each.
-            const merged: typeof response.results = [];
-            const seen = new Set<string>();
-            const a = response.results ?? [];
-            const b = messageResponse.results;
-            for (let i = 0; i < Math.max(a.length, b.length); i++) {
-              for (const r of [a[i], b[i]]) {
-                if (r && !seen.has(r.id)) {
-                  seen.add(r.id);
-                  merged.push(r);
+          // Each pooled memory's origin and its position in that server pool (decision log).
+          const primaryResults = response.results ?? [];
+          const poolOrigin = new Map<string, { origin: string; rank: number }>();
+          primaryResults.forEach((r, i) => {
+            if (!poolOrigin.has(r.id)) poolOrigin.set(r.id, { origin: queryOrigin, rank: i });
+          });
+          if (messagePromise) {
+            const messageResponse = await messagePromise;
+            if (!isCurrentRecall()) return;
+            if (messageResponse?.results?.length) {
+              messageResponse.results.forEach((r, i) => {
+                if (!poolOrigin.has(r.id)) poolOrigin.set(r.id, { origin: "message", rank: i });
+              });
+              // Interleave the two pools so the gate's candidate cap keeps the best of each.
+              const merged: typeof response.results = [];
+              const seen = new Set<string>();
+              const a = response.results ?? [];
+              const b = messageResponse.results;
+              for (let i = 0; i < Math.max(a.length, b.length); i++) {
+                for (const r of [a[i], b[i]]) {
+                  if (r && !seen.has(r.id)) {
+                    seen.add(r.id);
+                    merged.push(r);
+                  }
                 }
               }
+              response = { ...response, results: merged };
             }
-            response = { ...response, results: merged };
           }
-        }
-        const recallElapsedMs = pluginConfig.debugPerfTiming ? Date.now() - recallStart : 0;
+          const recallElapsedMs = pluginConfig.debugPerfTiming ? Date.now() - recallStart : 0;
 
-        if (!response.results || response.results.length === 0) {
+          if (!response.results || response.results.length === 0) {
+            if (pluginConfig.debugPerfTiming) {
+              log.info(
+                formatHookPerf("before_prompt_build", Date.now() - perfHookStart, {
+                  recall_main: `${recallElapsedMs}ms`,
+                  source: existing ? "reused" : "fresh",
+                  results: 0,
+                })
+              );
+            }
+            debug("[Hindsight] No memories found for auto-recall");
+            return;
+          }
+
+          debug(
+            `[Hindsight] Raw recall response (${response.results.length} results before topK):\n${response.results.map((r: any, i: number) => `  [${i}] score=${r.score?.toFixed(3) ?? "n/a"} type=${r.type ?? "n/a"}: ${JSON.stringify(r.content ?? r.text ?? r).substring(0, 200)}`).join("\n")}`
+          );
+
+          const serverOrder = pluginConfig.recallTopK
+            ? response.results.slice(0, pluginConfig.recallTopK)
+            : response.results;
+          let results = serverOrder;
+          if (jevGateOn) {
+            // Extra candidates (wisdom, thin-subject probes) join the server pool; the gate judges all.
+            const sourced = currentLifecycle().client
+              ? await gatherRecallSources({
+                  client: currentLifecycle().client as any,
+                  bank: bankId,
+                  query: prompt,
+                  sessionKey: resolvedCtxForRecall?.sessionKey,
+                  options: pluginConfig.recallSources,
+                  readThin: readThinTopicSubjects,
+                }).catch(() => [])
+              : [];
+            if (!isCurrentRecall()) return;
+            const sourcedRank = new Map<string, number>();
+            const perSource = new Map<string, number>();
+            for (const c of sourced) {
+              const n = perSource.get(c.source) ?? 0;
+              perSource.set(c.source, n + 1);
+              if (!sourcedRank.has(c.id)) sourcedRank.set(c.id, n);
+            }
+            const serverPool = response.results.slice(0, jevGate.maxCandidates);
+            const seenIds = new Set(serverPool.map((r: any) => r.id));
+            const extra = sourced.filter((c) => !seenIds.has(c.id) && (seenIds.add(c.id), true));
+            const pool = [...serverPool, ...extra.map((c) => c.result as any)];
+            const poolMeta: Array<{ origin: string; rank: number | null }> = [
+              ...serverPool.map((r: any, i: number) => poolOrigin.get(r.id) ?? { origin: queryOrigin, rank: i }),
+              ...extra.map((c) => ({ origin: c.source as string, rank: sourcedRank.get(c.id) ?? null })),
+            ];
+            const memories = pool.map((r: any, i: number) => {
+              const text = String(r.text ?? "");
+              const ageDays = memoryAgeDays(r, firingNow);
+              const at = storedAt(r);
+              return {
+                id: typeof r.id === "string" ? r.id : `#${i}`,
+                text,
+                shown: memoryForJev(text, ageDays),
+                day: at ? utcDay(at) : null,
+                type: typeof r.type === "string" ? r.type : null,
+                ageDays,
+              };
+            });
+            // What the server's top recallTopK would have injected without the gate.
+            const counterfactual = serverOrder.map((r: any) => String(r.id));
+            const candidateBase = (i: number) => ({
+              id: typeof pool[i]?.id === "string" ? pool[i].id : null,
+              textHash: sha16(memories[i].text),
+              ageDays: memories[i].ageDays,
+              serverRank: poolMeta[i]?.rank ?? null,
+              origin: poolMeta[i]?.origin,
+            });
+            const decisionBase = () => ({
+              ...lineBase(),
+              kind: "select" as const,
+              queryHash,
+              versions: jevVersions(jevGate, [JEV_RECALL_QUESTION]),
+              counterfactual,
+            });
+            // Shadow model (12-22 item 8): the same questions, in parallel, never awaited by the
+            // turn and bounded by its own timeout; its answers are only logged.
+            if (jevGate.shadowModel) {
+              const shadowModel = jevGate.shadowModel;
+              const shadowBase = () => ({
+                ...lineBase(),
+                kind: "shadow" as const,
+                queryHash,
+                versions: jevVersions(jevGate, [JEV_RECALL_QUESTION], shadowModel),
+              });
+              void judgeMemories(
+                { ...jevGate, model: shadowModel },
+                jevState.text,
+                memories.map((m) => m.shown),
+                { signal: recallLifecycle.signal }
+              )
+                .then((shadow) =>
+                  logJevRecallDecision(
+                    jevGate.logPath,
+                    {
+                      ...shadowBase(),
+                      outcome: "answered",
+                      model: shadow.model ?? shadowModel,
+                      elapsedMs: shadow.elapsedMs,
+                      requests: shadow.requests,
+                      inputTokens: shadow.inputTokens,
+                      retries: shadow.retries,
+                      failedGroups: shadow.failedGroups,
+                      unanswered: shadow.unanswered,
+                      candidates: pool.map((_r: any, i: number) => ({ id: candidateBase(i).id, noul: shadow.nouls[i] })),
+                    },
+                    (m) => log.warn(m)
+                  )
+                )
+                .catch((err) =>
+                  logJevRecallDecision(
+                    jevGate.logPath,
+                    {
+                      ...shadowBase(),
+                      outcome: "fallback",
+                      model: shadowModel,
+                      reason: err instanceof Error ? err.message : String(err),
+                      ...jevErrorInfo(err),
+                      candidates: [],
+                    },
+                    (m) => log.warn(m)
+                  )
+                );
+            }
+            try {
+              const judged = await judgeMemories(
+                jevGate,
+                jevState.text,
+                memories.map((m) => m.shown),
+                jevDeps
+              );
+              if (!isCurrentRecall()) return;
+              const distinct = await selectDistinct(jevGate, jevState.text, judged.nouls, memories, jevDeps);
+              if (!isCurrentRecall()) return;
+              const picked = distinct.picked;
+              const pickedSet = new Set(picked);
+              results = picked.map((i) => pool[i]);
+              logJevRecallDecision(
+                jevGate.logPath,
+                {
+                  ...decisionBase(),
+                  outcome: results.length ? "selected" : "none",
+                  model: judged.model,
+                  elapsedMs: judged.elapsedMs,
+                  requests: judged.requests,
+                  inputTokens: judged.inputTokens,
+                  retries: judged.retries,
+                  failedGroups: judged.failedGroups,
+                  unanswered: judged.unanswered,
+                  ...(judged.errors[0] ? { status: judged.errors[0].status, errorType: judged.errors[0].errorType } : {}),
+                  candidates: pool.map((_r: any, i: number) => ({
+                    ...candidateBase(i),
+                    noul: judged.nouls[i],
+                    selected: pickedSet.has(i),
+                    dropReason: distinct.drops[i],
+                  })),
+                },
+                (m) => log.warn(m)
+              );
+              logJevRecallDecision(
+                jevGate.logPath,
+                {
+                  ...lineBase(),
+                  kind: "repeat",
+                  queryHash,
+                  versions: jevVersions(jevGate, [REPEAT_INSTRUCTIONS]),
+                  outcome: distinct.fallbackReason ? "fallback" : distinct.asked ? "asked" : "not-asked",
+                  ...(distinct.fallbackReason
+                    ? { reason: distinct.fallbackReason, status: distinct.status, errorType: distinct.errorType }
+                    : {}),
+                  model: distinct.model,
+                  elapsedMs: distinct.elapsedMs,
+                  requests: distinct.requests,
+                  inputTokens: distinct.inputTokens,
+                  unanswered: distinct.unanswered,
+                  pairs: distinct.asked,
+                  guarded: distinct.guarded,
+                  duplicates: distinct.duplicates,
+                  repeats: distinct.repeats.map(({ index, of }) => ({
+                    id: candidateBase(index).id,
+                    of: candidateBase(of).id,
+                  })),
+                  candidates: [],
+                },
+                (m) => log.warn(m)
+              );
+              log.info(
+                `jev recall gate: ${results.length} of ${pool.length} memories kept (threshold ${jevGate.threshold}, ${judged.elapsedMs}ms, ${distinct.asked} repeat pairs asked, ${distinct.repeats.length} repeats${distinct.fallbackReason ? `, repeat check fell back: ${distinct.fallbackReason}` : ""}, turn ${turnId}, bank: ${bankId})`
+              );
+              if (results.length === 0) return;
+            } catch (err) {
+              if (!isCurrentRecall()) return;
+              const reason = err instanceof Error ? err.message : String(err);
+              results = serverOrder;
+              logJevRecallDecision(
+                jevGate.logPath,
+                {
+                  ...decisionBase(),
+                  outcome: "fallback",
+                  reason,
+                  ...jevErrorInfo(err),
+                  candidates: pool.map((r: any, i: number) => ({
+                    ...candidateBase(i),
+                    noul: null,
+                    selected: serverOrder.includes(r),
+                  })),
+                },
+                (m) => log.warn(m)
+              );
+              log.warn(`jev recall gate: ${reason}; injecting the server's top ${serverOrder.length} instead (turn ${turnId})`);
+            }
+          }
+
+          debug(
+            `[Hindsight] After topK (${pluginConfig.recallTopK ?? "unlimited"}): ${results.length} results injected`
+          );
+
+          // Format memories as a bullet list (text + type + date + occurred window +
+          // [doc:<document_id>], each part present only when the memory carries it)
+          const memoriesFormatted = formatMemories(results);
+
+          const contextMessage = `<hindsight_memories>
+  ${pluginConfig.recallPromptPreamble || DEFAULT_RECALL_PROMPT_PREAMBLE}
+  Current time - ${formatCurrentTimeForRecall()}
+
+  ${memoriesFormatted}
+  </hindsight_memories>`;
+
+          debug(`[Hindsight] Auto-recall: Injecting ${results.length} memories from bank ${bankId}`);
+          log.info(`injecting ${results.length} memories into context (bank: ${bankId})`);
+          log.trackRecall(bankId, results.length);
+
           if (pluginConfig.debugPerfTiming) {
             log.info(
               formatHookPerf("before_prompt_build", Date.now() - perfHookStart, {
                 recall_main: `${recallElapsedMs}ms`,
                 source: existing ? "reused" : "fresh",
-                results: 0,
+                results: results.length,
               })
             );
           }
-          debug("[Hindsight] No memories found for auto-recall");
-          return;
-        }
 
-        debug(
-          `[Hindsight] Raw recall response (${response.results.length} results before topK):\n${response.results.map((r: any, i: number) => `  [${i}] score=${r.score?.toFixed(3) ?? "n/a"} type=${r.type ?? "n/a"}: ${JSON.stringify(r.content ?? r.text ?? r).substring(0, 200)}`).join("\n")}`
-        );
-
-        const serverOrder = pluginConfig.recallTopK
-          ? response.results.slice(0, pluginConfig.recallTopK)
-          : response.results;
-        let results = serverOrder;
-        if (jevGateOn) {
-          // Extra candidates (wisdom, thin-subject probes) join the server pool; the gate judges all.
-          const sourced = currentLifecycle().client
-            ? await gatherRecallSources({
-                client: currentLifecycle().client as any,
-                bank: bankId,
-                query: prompt,
-                sessionKey: resolvedCtxForRecall?.sessionKey,
-                options: pluginConfig.recallSources,
-                readThin: readThinTopicSubjects,
-              }).catch(() => [])
-            : [];
-          if (!isCurrentRecall()) return;
-          const sourcedRank = new Map<string, number>();
-          const perSource = new Map<string, number>();
-          for (const c of sourced) {
-            const n = perSource.get(c.source) ?? 0;
-            perSource.set(c.source, n + 1);
-            if (!sourcedRank.has(c.id)) sourcedRank.set(c.id, n);
+          // Keep recalled memories outside the system prompt by default so the
+          // provider can reuse its stable prompt prefix across turns. Users who
+          // need system-level memory context can still opt into prepend or append.
+          const position = pluginConfig.recallInjectionPosition ?? "user";
+          switch (position) {
+            case "append":
+              return { appendSystemContext: contextMessage };
+            case "user":
+              return { prependContext: contextMessage };
+            case "prepend":
+            default:
+              return { prependSystemContext: contextMessage };
           }
-          const serverPool = response.results.slice(0, jevGate.maxCandidates);
-          const seenIds = new Set(serverPool.map((r: any) => r.id));
-          const extra = sourced.filter((c) => !seenIds.has(c.id) && (seenIds.add(c.id), true));
-          const pool = [...serverPool, ...extra.map((c) => c.result as any)];
-          const poolMeta: Array<{ origin: string; rank: number | null }> = [
-            ...serverPool.map((r: any, i: number) => poolOrigin.get(r.id) ?? { origin: queryOrigin, rank: i }),
-            ...extra.map((c) => ({ origin: c.source as string, rank: sourcedRank.get(c.id) ?? null })),
-          ];
-          const memories = pool.map((r: any, i: number) => {
-            const text = String(r.text ?? "");
-            const ageDays = memoryAgeDays(r, firingNow);
-            const at = storedAt(r);
-            return {
-              id: typeof r.id === "string" ? r.id : `#${i}`,
-              text,
-              shown: memoryForJev(text, ageDays),
-              day: at ? utcDay(at) : null,
-              type: typeof r.type === "string" ? r.type : null,
-              ageDays,
-            };
-          });
-          // What the server's top recallTopK would have injected without the gate.
-          const counterfactual = serverOrder.map((r: any) => String(r.id));
-          const candidateBase = (i: number) => ({
-            id: typeof pool[i]?.id === "string" ? pool[i].id : null,
-            textHash: sha16(memories[i].text),
-            ageDays: memories[i].ageDays,
-            serverRank: poolMeta[i]?.rank ?? null,
-            origin: poolMeta[i]?.origin,
-          });
-          const decisionBase = () => ({
-            ...lineBase(),
-            kind: "select" as const,
-            queryHash,
-            versions: jevVersions(jevGate, [JEV_RECALL_QUESTION]),
-            counterfactual,
-          });
-          try {
-            const judged = await judgeMemories(
-              jevGate,
-              jevState.text,
-              memories.map((m) => m.shown),
-              jevDeps
-            );
-            if (!isCurrentRecall()) return;
-            const distinct = await selectDistinct(jevGate, jevState.text, judged.nouls, memories, jevDeps);
-            if (!isCurrentRecall()) return;
-            const picked = distinct.picked;
-            const pickedSet = new Set(picked);
-            results = picked.map((i) => pool[i]);
-            logJevRecallDecision(
-              jevGate.logPath,
-              {
-                ...decisionBase(),
-                outcome: results.length ? "selected" : "none",
-                model: judged.model,
-                elapsedMs: judged.elapsedMs,
-                requests: judged.requests,
-                inputTokens: judged.inputTokens,
-                retries: judged.retries,
-                failedGroups: judged.failedGroups,
-                unanswered: judged.unanswered,
-                ...(judged.errors[0] ? { status: judged.errors[0].status, errorType: judged.errors[0].errorType } : {}),
-                candidates: pool.map((_r: any, i: number) => ({
-                  ...candidateBase(i),
-                  noul: judged.nouls[i],
-                  selected: pickedSet.has(i),
-                  dropReason: distinct.drops[i],
-                })),
-              },
-              (m) => log.warn(m)
-            );
-            logJevRecallDecision(
-              jevGate.logPath,
-              {
-                ...lineBase(),
-                kind: "repeat",
-                queryHash,
-                versions: jevVersions(jevGate, [REPEAT_INSTRUCTIONS]),
-                outcome: distinct.fallbackReason ? "fallback" : distinct.asked ? "asked" : "not-asked",
-                ...(distinct.fallbackReason
-                  ? { reason: distinct.fallbackReason, status: distinct.status, errorType: distinct.errorType }
-                  : {}),
-                model: distinct.model,
-                elapsedMs: distinct.elapsedMs,
-                requests: distinct.requests,
-                inputTokens: distinct.inputTokens,
-                unanswered: distinct.unanswered,
-                pairs: distinct.asked,
-                guarded: distinct.guarded,
-                duplicates: distinct.duplicates,
-                repeats: distinct.repeats.map(({ index, of }) => ({
-                  id: candidateBase(index).id,
-                  of: candidateBase(of).id,
-                })),
-                candidates: [],
-              },
-              (m) => log.warn(m)
-            );
-            log.info(
-              `jev recall gate: ${results.length} of ${pool.length} memories kept (threshold ${jevGate.threshold}, ${judged.elapsedMs}ms, ${distinct.asked} repeat pairs asked, ${distinct.repeats.length} repeats${distinct.fallbackReason ? `, repeat check fell back: ${distinct.fallbackReason}` : ""}, turn ${turnId}, bank: ${bankId})`
-            );
-            if (results.length === 0) return;
-          } catch (err) {
-            if (!isCurrentRecall()) return;
-            const reason = err instanceof Error ? err.message : String(err);
-            results = serverOrder;
-            logJevRecallDecision(
-              jevGate.logPath,
-              {
-                ...decisionBase(),
-                outcome: "fallback",
-                reason,
-                ...jevErrorInfo(err),
-                candidates: pool.map((r: any, i: number) => ({
-                  ...candidateBase(i),
-                  noul: null,
-                  selected: serverOrder.includes(r),
-                })),
-              },
-              (m) => log.warn(m)
-            );
-            log.warn(`jev recall gate: ${reason}; injecting the server's top ${serverOrder.length} instead (turn ${turnId})`);
-          }
-        }
-
-        debug(
-          `[Hindsight] After topK (${pluginConfig.recallTopK ?? "unlimited"}): ${results.length} results injected`
-        );
-
-        // Format memories as a bullet list (text + type + date + occurred window +
-        // [doc:<document_id>], each part present only when the memory carries it)
-        const memoriesFormatted = formatMemories(results);
-
-        const contextMessage = `<hindsight_memories>
-${pluginConfig.recallPromptPreamble || DEFAULT_RECALL_PROMPT_PREAMBLE}
-Current time - ${formatCurrentTimeForRecall()}
-
-${memoriesFormatted}
-</hindsight_memories>`;
-
-        debug(`[Hindsight] Auto-recall: Injecting ${results.length} memories from bank ${bankId}`);
-        log.info(`injecting ${results.length} memories into context (bank: ${bankId})`);
-        log.trackRecall(bankId, results.length);
-
-        if (pluginConfig.debugPerfTiming) {
-          log.info(
-            formatHookPerf("before_prompt_build", Date.now() - perfHookStart, {
-              recall_main: `${recallElapsedMs}ms`,
-              source: existing ? "reused" : "fresh",
-              results: results.length,
-            })
-          );
-        }
-
-        // Keep recalled memories outside the system prompt by default so the
-        // provider can reuse its stable prompt prefix across turns. Users who
-        // need system-level memory context can still opt into prepend or append.
-        const position = pluginConfig.recallInjectionPosition ?? "user";
-        switch (position) {
-          case "append":
-            return { appendSystemContext: contextMessage };
-          case "user":
-            return { prependContext: contextMessage };
-          case "prepend":
-          default:
-            return { prependSystemContext: contextMessage };
-        }
+        })();
+        if (firingKey && sessionKeyForCache) jevFiringCache.set(sessionKeyForCache, firingKey, firing);
+        const firingResult = await firing;
+        // A firing cut short by a stop or restart is not a result to reuse.
+        if (firingKey && sessionKeyForCache && !isCurrentRecall()) jevFiringCache.drop(sessionKeyForCache, firing);
+        return firingResult;
       } catch (error) {
         if (error instanceof DOMException && error.name === "TimeoutError") {
           log.warn(

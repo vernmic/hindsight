@@ -6,6 +6,7 @@ import { join } from "node:path";
 import plugin from "./index.js";
 import { resolveJevRecallGate } from "./jev-recall-gate.js";
 import {
+  RecallFiringCache,
   RecallTriggerTracker,
   buildQueryCandidates,
   buildQueryChoiceQuestions,
@@ -63,6 +64,31 @@ describe("RecallTriggerTracker", () => {
     const t = new RecallTriggerTracker();
     expect(t.decide("every-build", "s", { firstBuildOfRun: false, userText: "x", messages: [] })).toEqual({ fire: true, trigger: "every-build" });
     expect(t.decide("turn-and-reasoning", undefined, { firstBuildOfRun: false, userText: "x", messages: [] }).fire).toBe(true);
+  });
+});
+
+describe("RecallFiringCache", () => {
+  it("reuses a session's firing for the same key within the TTL, and forgets rejected or dropped ones", async () => {
+    let now = 1_000;
+    const cache = new RecallFiringCache<string>(60_000, () => now);
+    const first = Promise.resolve("injected");
+    cache.set("s", "k", first);
+    expect(cache.get("s", "k")).toBe(first);
+    expect(cache.get("s", "other")).toBeNull();
+    expect(cache.get("t", "k")).toBeNull();
+    now += 60_001;
+    expect(cache.get("s", "k")).toBeNull();
+    const failed = Promise.reject(new Error("x"));
+    cache.set("s", "k", failed);
+    await failed.catch(() => {});
+    await Promise.resolve();
+    expect(cache.get("s", "k")).toBeNull();
+    const kept = Promise.resolve("y");
+    cache.set("s", "k", kept);
+    cache.drop("s", Promise.resolve("not it"));
+    expect(cache.get("s", "k")).toBe(kept);
+    cache.drop("s", kept);
+    expect(cache.get("s", "k")).toBeNull();
   });
 });
 
@@ -266,6 +292,23 @@ describe("recall hook: trigger and Jev query choice", () => {
     expect(out.prependContext).toContain("Alpha memory");
     expect(recall.mock.calls[0][1]).toBe(msg);
     expect(logged()[0].outcome).toBe("chosen");
+  });
+
+  it("reuses the first firing's result when the same message starts a turn again within a minute", async () => {
+    const recall = vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(pool as never);
+    const first = (await build([])) as { prependContext: string };
+    const jevCalls = () => (fetch as unknown as { mock: { calls: Array<[string]> } }).mock.calls.filter(([u]) => String(u).endsWith("/v1/systemone")).length;
+    const jevBefore = jevCalls();
+    // The run ends without a retain; the same message starts the next run (C7's double recall).
+    await hooks.get("agent_end")!({ messages: [] }, ctx);
+    const second = (await build([])) as { prependContext: string };
+    expect(second).toEqual(first);
+    expect(recall).toHaveBeenCalledTimes(1);
+    expect(jevCalls()).toBe(jevBefore);
+    expect(logged().filter((d) => d.kind === "query")).toHaveLength(1);
+    // A reasoning rebuild is a new firing, never reused.
+    await build([assistant({ type: "thinking", thinking: "look at the probe" })]);
+    expect(logged().filter((d) => d.kind === "query")).toHaveLength(2);
   });
 
   it("injects nothing when Jev chooses skip", async () => {
