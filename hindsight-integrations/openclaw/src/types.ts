@@ -185,6 +185,12 @@ export interface PluginConfig {
   startupMandate?: import("./startup-mandate.js").StartupMandateOptions;
   // Extra Jev-recall candidate sources: wisdom (derived principles) and thin-subject probes. Default on.
   recallSources?: import("./recall-sources.js").RecallSourcesOptions;
+  // Durable retains tagged with their ranges' ledger topics, each on its own document.
+  // Default on (feature register L12).
+  retainTopicTags?: import("./retain-topic-tags.js").RetainTopicTagsOptions;
+  // "Remember ..." from the user is saved to Hindsight at once, outside the retain pipeline.
+  // Default on.
+  remember?: import("./remember-trigger.js").RememberOptions;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
   embedPackagePath?: string; // Local path to hindsight package (e.g. '/path/to/hindsight')
