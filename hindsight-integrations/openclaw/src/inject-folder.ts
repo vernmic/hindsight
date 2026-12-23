@@ -12,7 +12,7 @@
  * Other directories are skipped. Failures never break the prompt.
  *
  * `writeInjectError` is the error mailbox: failures worth knowing on the next turn are written
- * here and delivered by the same drain. Default off.
+ * here and delivered by the same drain. Default on (`enabled: false` turns it off).
  */
 import { mkdirSync } from "node:fs";
 import { readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
@@ -123,8 +123,8 @@ export function registerInjectFolder(params: {
   log: Logger;
 }): void {
   params.on("before_prompt_build", async (event: any, ctx?: any) => {
-    const options = params.getOptions();
-    if (options?.enabled !== true) return undefined;
+    const options = params.getOptions() ?? {};
+    if (options?.enabled === false) return undefined;
     const sessionKey: string | undefined =
       ctx?.sessionKey || (typeof event?.sessionKey === "string" ? event.sessionKey : undefined);
     const parts: string[] = [];

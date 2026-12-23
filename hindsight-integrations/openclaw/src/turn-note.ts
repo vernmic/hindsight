@@ -12,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { existsSync } from "fs";
 
 export interface TurnNoteOptions {
-  /** Offer the turn_note tool. Default false. */
+  /** Offer the turn_note tool. Default true (`enabled: false` turns it off). */
   enabled?: boolean;
 }
 

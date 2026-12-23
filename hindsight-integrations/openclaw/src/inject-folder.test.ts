@@ -122,13 +122,17 @@ describe("inject folder wired through the plugin entry", () => {
     expect(await build({ sessionKey: DESK, workspaceDir: ws })).not.toContain("Heartbeat checklist");
   });
 
-  it("is off by default and when disabled", async () => {
-    for (const config of [undefined, { enabled: false }]) {
+  it("is on by default (no block, or a block without enabled) and off only when disabled", async () => {
+    for (const [config, delivered] of [
+      [undefined, true],
+      [{}, true],
+      [{ enabled: false }, false],
+    ] as const) {
       const ws = workspace();
       writeFileSync(join(ws, "inject", "note.md"), "x");
       const build = await loadPlugin(config);
-      expect(await build({ sessionKey: DESK, workspaceDir: ws })).not.toContain("injected file");
-      expect(existsSync(join(ws, "inject", "note.md"))).toBe(true);
+      expect((await build({ sessionKey: DESK, workspaceDir: ws })).includes("injected file")).toBe(delivered);
+      expect(existsSync(join(ws, "inject", "note.md"))).toBe(!delivered);
       await service?.stop();
       service = undefined;
     }

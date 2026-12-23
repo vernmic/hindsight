@@ -49,6 +49,8 @@ async function load(config: Record<string, unknown>) {
       hooks.set(name, handler);
     },
     registerTool: (f, opts) => {
+      // turn_note registers by default too (its own suite covers it); these tests drive the bank tools.
+      if (opts?.names?.includes("turn_note")) return;
       factory = f;
       names = opts?.names;
     },

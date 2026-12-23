@@ -607,10 +607,10 @@
       },
       "injectFolder": {
         "type": "object",
-        "description": "Inject folder mailbox: each plain file in <dir> is delivered once as <injected file=...> in the next prompt and deleted; <dir>/astinus/<session>.md goes only to its own session (files older than keyedMaxAgeHours are deleted unread); heartbeat sessions also get heartbeatFile, which is kept. Plugin errors worth seeing next turn are written here. Default off.",
+        "description": "Inject folder mailbox: each plain file in <dir> is delivered once as <injected file=...> in the next prompt and deleted; <dir>/astinus/<session>.md goes only to its own session (files older than keyedMaxAgeHours are deleted unread); heartbeat sessions also get heartbeatFile, which is kept. Plugin errors worth seeing next turn are written here. Default on; enabled: false turns it off.",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": false },
+          "enabled": { "type": "boolean", "default": true },
           "dir": { "type": "string", "description": "Mailbox directory; relative paths resolve against the agent workspace. Default 'inject'." },
           "heartbeatFile": { "type": "string", "description": "File given to heartbeat sessions, relative to the workspace. Default 'heartbeat-full.md'; empty turns it off." },
           "keyedMaxAgeHours": { "type": "number", "description": "Keyed per-session files older than this are deleted unread. Default 6." }
@@ -618,10 +618,49 @@
       },
       "turnNote": {
         "type": "object",
-        "description": "turn_note tool: the model keeps one note per turn (repeat calls replace it, 2 KB cap, clipped with a notice); turn_middle redaction prints the newest note of a redacted span in its tombstone, and a copy is kept in an existing session ledger. Default off.",
+        "description": "turn_note tool: the model keeps one note per turn (repeat calls replace it, 2 KB cap, clipped with a notice); turn_middle redaction prints the newest note of a redacted span in its tombstone, and a copy is kept in an existing session ledger. Default on; enabled: false turns it off.",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": false }
+          "enabled": { "type": "boolean", "default": true }
+        }
+      },
+      "startupMandate": {
+        "type": "object",
+        "description": "Startup mandate: a <startup_mandate> grounding block in the prepended context of the first prompt the plugin sees for each session in this gateway process (so long-running sessions get it again after a restart). text replaces the default body. Default on; enabled: false turns it off.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": true },
+          "text": { "type": "string", "description": "Block body, without the tags. Default: read todos.md, NEXT_SESSION.md and gateway.md; verify everything." }
+        }
+      },
+      "recallSources": {
+        "type": "object",
+        "description": "Extra candidate sources for the Jev recall gate; they never inject by themselves. wisdom: derived principles (tag type:derived_principles) recalled with the turn's query, cached per query. thinSubjects: subjects of this session's thin live topics (few classified turns) probed in the bank, at most 2 hits. Each default on; enabled: false turns it off.",
+        "additionalProperties": false,
+        "properties": {
+          "wisdom": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": { "type": "boolean", "default": true },
+              "bank": { "type": "string", "description": "Bank holding derived principles. Default: the bank the turn recalls from." },
+              "tag": { "type": "string", "description": "Tag marking a derived principle. Default 'type:derived_principles'." },
+              "timeoutMs": { "type": "number", "description": "Deadline for the wisdom recall. Default 1500." },
+              "maxResults": { "type": "number", "description": "Most candidates. Default 5." },
+              "cacheTtlMs": { "type": "number", "description": "Cache lifetime per query. Default 1800000." }
+            }
+          },
+          "thinSubjects": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": { "type": "boolean", "default": true },
+              "thinTurnMax": { "type": "number", "description": "A live topic is thin below this many classified turns. Default 3." },
+              "maxRows": { "type": "number", "description": "Subject rows read from the session ledger. Default 6." },
+              "timeoutMs": { "type": "number", "description": "Deadline for the whole probe lane. Default 3000." },
+              "maxHits": { "type": "number", "description": "Most hits kept. Default 2." }
+            }
+          }
         }
       },
       "jevRecallGate": {
@@ -650,10 +689,10 @@
       },
       "suitRouter": {
         "type": "object",
-        "description": "Suit router: one agent serving several desks. <dir>/registry.json maps session keys (exact, then most specific '*' pattern, then '*') to suit directories; a routed session gets the suit's AGENTS.md and SOUL.md appended to its system prompt, its tools.json allowlist, and its MODEL.md 'primary: provider/model'. Subagent sessions are never routed. Default off.",
+        "description": "Suit router: one agent serving several desks. <dir>/registry.json maps session keys (exact, then most specific '*' pattern, then '*') to suit directories; a routed session gets the suit's AGENTS.md and SOUL.md appended to its system prompt, its tools.json allowlist, and its MODEL.md 'primary: provider/model'. Subagent sessions are never routed. Default on; enabled: false turns it off.",
         "additionalProperties": false,
         "properties": {
-          "enabled": { "type": "boolean", "default": false },
+          "enabled": { "type": "boolean", "default": true },
           "dir": { "type": "string", "description": "Suits directory; relative paths resolve against the agent workspace. Default 'suits'." },
           "agents": { "type": "array", "items": { "type": "string" }, "description": "Agent ids whose sessions are routed. Default ['main']." }
         }
@@ -944,11 +983,19 @@
     },
     "injectFolder": {
       "label": "Inject Folder",
-      "placeholder": "{ enabled: false }"
+      "placeholder": "{ enabled: true }"
     },
     "turnNote": {
       "label": "Turn Note Tool",
-      "placeholder": "{ enabled: false }"
+      "placeholder": "{ enabled: true }"
+    },
+    "startupMandate": {
+      "label": "Startup Mandate",
+      "placeholder": "{ enabled: true }"
+    },
+    "recallSources": {
+      "label": "Recall Candidate Sources",
+      "placeholder": "{ wisdom: { enabled: true }, thinSubjects: { enabled: true } }"
     },
     "jevRecallGate": {
       "label": "Jev Recall Gate",
@@ -960,7 +1007,7 @@
     },
     "suitRouter": {
       "label": "Suit Router",
-      "placeholder": "{ enabled: false }"
+      "placeholder": "{ enabled: true }"
     },
     "deriveHeartbeatFromSessionKey": {
       "label": "Derive Heartbeat From Session Key",
