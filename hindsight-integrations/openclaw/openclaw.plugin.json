@@ -805,7 +805,7 @@
           "timeoutMs": {
             "type": "integer",
             "minimum": 100,
-            "description": "Jev request timeout. Default 4000."
+            "description": "Longest any one Jev phase may wait (the turn budget may leave less). The shadow model's own timeout. Default 4000."
           },
           "logPath": {
             "type": "string",
@@ -815,6 +815,24 @@
             "type": "boolean",
             "default": true,
             "description": "Jev also chooses the recall query: the message, the stored derivations of the 2 newest ledger topics, new reasoning on a reasoning rebuild, or skip (inject nothing). One Choice asked in both option orders, averaged. Any failure searches for the message. Default true."
+          },
+          "skipAbove": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.7,
+            "description": "The query choice skips recall only when the averaged probability of skip is at or above this; otherwise the best search option wins. Default 0.7."
+          },
+          "turnBudgetMs": {
+            "type": "integer",
+            "minimum": 100,
+            "default": 4000,
+            "description": "One Jev time budget per recall firing, shared by the query choice, the gate and the repeat check; each phase gets what is left (at most timeoutMs). A retryable reply (408, 429, 5xx, or a transient error_type) is retried once, honouring Retry-After, only when at least 1 s would be left. Default 4000."
+          },
+          "shadowModel": {
+            "type": "string",
+            "default": "typesafe/jev-1.16-20261216",
+            "description": "Model asked the select step's questions in parallel, never awaited and never changing what is injected; its answers are logged as kind \"shadow\" lines for a refit. Empty string disables. Default typesafe/jev-1.16-20261216."
           }
         }
       },
@@ -1191,7 +1209,7 @@
     },
     "jevRecallGate": {
       "label": "Jev Recall Gate",
-      "placeholder": "{ enabled: true }"
+      "placeholder": "{ enabled: true, skipAbove: 0.7, turnBudgetMs: 4000, shadowModel: \"typesafe/jev-1.16-20261216\" }"
     },
     "recallTrigger": {
       "label": "Recall Trigger",

@@ -42,6 +42,14 @@ export type JevRecallGateOptions = {
   logPath?: string;
   /** Jev also chooses the recall query (message, topic derivations, reasoning, or skip). Default true. */
   chooseQuery?: boolean;
+  /** The query choice skips only when the averaged p(skip) is at or above this. Default 0.7. */
+  skipAbove?: number;
+  /** One Jev time budget per recall firing, shared by the query choice, the gate and the repeat
+      check; each phase gets what is left (and at most timeoutMs). Default 4000 ms. */
+  turnBudgetMs?: number;
+  /** Model asked the select step's questions in parallel, never awaited, logged only (kind
+      "shadow"). Empty string disables. Default typesafe/jev-1.16-20261216. */
+  shadowModel?: string;
 };
 
 export type ResolvedJevRecallGate = Required<Omit<JevRecallGateOptions, "apiKey" | "logPath">> & {
@@ -60,6 +68,9 @@ export const JEV_RECALL_DEFAULTS = {
   maxCandidates: 30,
   poolMaxTokens: 4096,
   timeoutMs: 4000,
+  skipAbove: 0.7,
+  turnBudgetMs: 4000,
+  shadowModel: "typesafe/jev-1.16-20261216",
 } as const;
 
 /** Most bytes of one request's JSON body before it is split (gateway long-context switch ~32,000). */
@@ -92,6 +103,9 @@ export function resolveJevRecallGate(
     timeoutMs: Math.floor(num(o.timeoutMs, (n) => n >= 100, JEV_RECALL_DEFAULTS.timeoutMs)),
     logPath: typeof o.logPath === "string" && o.logPath.trim() ? o.logPath.trim() : defaultLogPath,
     chooseQuery: o.chooseQuery !== false,
+    skipAbove: num(o.skipAbove, (n) => n >= 0 && n <= 1, JEV_RECALL_DEFAULTS.skipAbove),
+    turnBudgetMs: Math.floor(num(o.turnBudgetMs, (n) => n >= 100, JEV_RECALL_DEFAULTS.turnBudgetMs)),
+    shadowModel: typeof o.shadowModel === "string" ? o.shadowModel.trim() : JEV_RECALL_DEFAULTS.shadowModel,
   };
 }
 
@@ -153,17 +167,164 @@ export type SystemOneAnswer = { type?: string; noul?: unknown; choice?: unknown;
 export type SystemOneReply = {
   answers: Record<string, SystemOneAnswer>;
   model: string | null;
+  /** Requests sent, retries included. */
   requests: number;
   inputTokens: number;
   elapsedMs: number;
+  /** Split groups that failed after any retry; their questions are absent from `answers`. */
+  failedGroups: number;
+  retries: number;
+  /** Status and error_type of each failed group (no bodies, no headers). */
+  errors: Array<{ status: number | null; errorType: string | null }>;
 };
 
-export type JevDeps = { fetch?: typeof fetch; signal?: AbortSignal };
+/**
+ * A Jev failure with what routing needs (P01 C-42/C-48): the HTTP status and the gateway's
+ * error_type. Never carries the body, headers or key.
+ */
+export class JevError extends Error {
+  readonly status: number | null;
+  readonly errorType: string | null;
+  readonly retryAfterMs: number | null;
+  retried = false;
+  constructor(message: string, info: { status?: number | null; errorType?: string | null; retryAfterMs?: number | null } = {}) {
+    super(message);
+    this.name = "JevError";
+    this.status = info.status ?? null;
+    this.errorType = info.errorType ?? null;
+    this.retryAfterMs = info.retryAfterMs ?? null;
+  }
+}
+
+/** Status and error_type of any error, for decision-log lines. */
+export function jevErrorInfo(err: unknown): { status: number | null; errorType: string | null } {
+  return err instanceof JevError ? { status: err.status, errorType: err.errorType } : { status: null, errorType: null };
+}
+
+/**
+ * One Jev time budget per recall firing (12-22 B5: three phases used to wait 4 s each). Only time
+ * spent waiting on Jev is charged; each phase may use what is left.
+ */
+export class JevTurnBudget {
+  private spent = 0;
+  constructor(readonly totalMs: number) {}
+  remainingMs(): number {
+    return Math.max(0, this.totalMs - this.spent);
+  }
+  spend(ms: number): void {
+    this.spent += Math.max(0, ms);
+  }
+}
+
+export type JevDeps = {
+  fetch?: typeof fetch;
+  signal?: AbortSignal;
+  /** The firing's shared budget; absent = each call gets `timeoutMs` (the shadow model). */
+  budget?: JevTurnBudget;
+  /** Test seam for the retry wait. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+};
+
+/** A phase shorter than this is not started. */
+const MIN_PHASE_MS = 100;
+/** A retry is sent only if at least this much of the phase is left after the wait. */
+export const MIN_RETRY_LEFT_MS = 1000;
+/** Wait before the retry when the reply names none. */
+export const DEFAULT_RETRY_WAIT_MS = 250;
+
+/** error_type values that mean "try again" (P01 C-42 rows 429/500-503/529, C-48). */
+const TRANSIENT_ERROR_TYPES = new Set([
+  "rate_limit_exceeded",
+  "provider_overloaded",
+  "provider_unavailable",
+  "overloaded",
+  "overloaded_error",
+  "timeout",
+  "request_timeout",
+  "server_error",
+]);
+
+/** One retry only on 408, 429 and 5xx (524 and 529 included), or a transient error_type on a
+    non-4xx reply; never on any other 4xx (P01 C-42: fix the request, it will stay wrong). */
+export function isRetryableJevError(err: unknown): boolean {
+  if (!(err instanceof JevError)) return false;
+  const s = err.status;
+  if (s === 408 || s === 429 || (s !== null && s >= 500 && s <= 599)) return true;
+  if (s !== null && s >= 400 && s <= 499) return false;
+  return err.errorType !== null && TRANSIENT_ERROR_TYPES.has(err.errorType);
+}
+
+function tryJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    const a = text.indexOf("{");
+    const b = text.lastIndexOf("}");
+    if (a < 0 || b <= a) return null;
+    try {
+      return JSON.parse(text.slice(a, b + 1));
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * The gateway's error_type from an error body. OpenRouter nests the provider's error inside
+ * `error.message` as a JSON string, so that is parsed too. Only a plain identifier is returned.
+ */
+export function parseJevErrorType(body: unknown): string | null {
+  const visit = (o: unknown, depth: number): string | null => {
+    if (depth > 4 || o === null || o === undefined) return null;
+    if (typeof o === "string") return visit(tryJson(o), depth + 1);
+    if (typeof o !== "object") return null;
+    const r = o as Record<string, unknown>;
+    for (const k of ["error_type", "errorType"]) if (typeof r[k] === "string") return r[k] as string;
+    for (const k of ["error", "metadata", "message", "raw"]) {
+      const got = visit(r[k], depth + 1);
+      if (got) return got;
+    }
+    return null;
+  };
+  const t = visit(body, 0);
+  return t && /^[A-Za-z0-9_.:-]{1,64}$/.test(t) ? t : null;
+}
+
+/** Retry-After (seconds or an HTTP date) or retry-after-ms, in ms; null when absent. */
+export function parseRetryAfter(headers: Headers | undefined, now = Date.now()): number | null {
+  if (!headers) return null;
+  const ms = headers.get("retry-after-ms");
+  if (ms && Number.isFinite(Number(ms))) return Math.max(0, Number(ms));
+  const v = headers.get("retry-after");
+  if (!v) return null;
+  if (/^\s*\d+(\.\d+)?\s*$/.test(v)) return Math.max(0, Number(v) * 1000);
+  const at = Date.parse(v);
+  return Number.isFinite(at) ? Math.max(0, at - now) : null;
+}
+
+const abortableSleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason);
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+type GroupReply = { answers: Record<string, SystemOneAnswer>; model?: string; usage?: { input_tokens?: number } };
 
 /**
  * The one Jev client: asks `questions` over one `state` on `<baseUrl>/v1/systemone`, split into
- * requests under MAX_REQUEST_BYTES and sent in parallel, all under the gate's timeout. Throws on
- * any transport, status or envelope failure, so every caller can fall back.
+ * requests under MAX_REQUEST_BYTES and sent in parallel. The phase is bounded by what is left of
+ * the firing's budget (and `timeoutMs`). A group whose reply is retryable is sent once more,
+ * honouring Retry-After, when at least MIN_RETRY_LEFT_MS would be left. Groups that succeed are
+ * kept when others fail (their questions are unanswered); throws only when every group failed,
+ * with the status and error_type of the first failure.
  */
 export async function askSystemOne(
   gate: ResolvedJevRecallGate,
@@ -171,46 +332,111 @@ export async function askSystemOne(
   questions: Record<string, SystemOneQuestion>,
   deps: JevDeps = {}
 ): Promise<SystemOneReply> {
-  if (!gate.apiKey) throw new Error("no Jev credential");
+  if (!gate.apiKey) throw new JevError("no Jev credential");
+  const allowed = Math.min(gate.timeoutMs, deps.budget ? deps.budget.remainingMs() : gate.timeoutMs);
+  if (allowed < MIN_PHASE_MS) throw new JevError("Jev turn budget spent");
   const doFetch = deps.fetch ?? fetch;
+  const sleep = deps.sleep ?? abortableSleep;
   const groups = splitJevRequests(gate.model, state, questions);
   const started = Date.now();
-  const timeout = AbortSignal.timeout(gate.timeoutMs);
+  const endsAt = started + allowed;
+  const timeout = AbortSignal.timeout(allowed);
   const signal = deps.signal ? AbortSignal.any([deps.signal, timeout]) : timeout;
-  const replies = await Promise.all(
-    groups.map(async (group) => {
-      const resp = await doFetch(`${gate.baseUrl}/v1/systemone`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${gate.apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ model: gate.model, state, questions: group }),
-        signal,
+  let sent = 0;
+  let retries = 0;
+
+  const postOnce = async (group: Record<string, SystemOneQuestion>): Promise<GroupReply> => {
+    sent++;
+    const resp = await doFetch(`${gate.baseUrl}/v1/systemone`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${gate.apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: gate.model, state, questions: group }),
+      signal,
+    });
+    const text = await resp.text();
+    const retryAfterMs = parseRetryAfter(resp.headers);
+    if (!resp.ok) {
+      const errorType = parseJevErrorType(text);
+      throw new JevError(`Jev HTTP ${resp.status}${errorType ? ` (${errorType})` : ""}`, {
+        status: resp.status,
+        errorType,
+        retryAfterMs,
       });
-      if (!resp.ok) throw new Error(`Jev HTTP ${resp.status}`);
-      const payload = JSON.parse(await resp.text());
-      // A gateway can return 200 with an error object in the body.
-      if (!payload || typeof payload !== "object" || payload.error || !payload.answers) {
-        throw new Error("Jev reply has no answers");
+    }
+    const payload = tryJson(text) as Record<string, unknown> | null;
+    // A gateway can return 200 with an error object in the body (P01 C-48).
+    if (!payload || typeof payload !== "object" || payload.error || !payload.answers) {
+      const errorType = payload && typeof payload === "object" && payload.error ? parseJevErrorType(payload) : null;
+      throw new JevError(`Jev reply has no answers${errorType ? ` (${errorType})` : ""}`, {
+        status: resp.status,
+        errorType,
+        retryAfterMs,
+      });
+    }
+    return payload as GroupReply;
+  };
+
+  const askGroup = async (group: Record<string, SystemOneQuestion>): Promise<GroupReply> => {
+    try {
+      return await postOnce(group);
+    } catch (err) {
+      if (!isRetryableJevError(err)) throw err;
+      const wait = (err as JevError).retryAfterMs ?? DEFAULT_RETRY_WAIT_MS;
+      if (endsAt - Date.now() - wait < MIN_RETRY_LEFT_MS) throw err;
+      await sleep(wait, signal);
+      retries++;
+      try {
+        return await postOnce(group);
+      } catch (again) {
+        if (again instanceof JevError) again.retried = true;
+        throw again;
       }
-      return payload as { answers: Record<string, SystemOneAnswer>; model?: string; usage?: { input_tokens?: number } };
-    })
-  );
-  const answers: Record<string, SystemOneAnswer> = {};
-  let inputTokens = 0;
-  let model: string | null = null;
-  for (const reply of replies) {
-    inputTokens += Number(reply.usage?.input_tokens) || 0;
-    model = model ?? (typeof reply.model === "string" ? reply.model : null);
-    Object.assign(answers, reply.answers);
+    }
+  };
+
+  try {
+    const settled = await Promise.allSettled(groups.map(askGroup));
+    const replies: GroupReply[] = [];
+    const failures: unknown[] = [];
+    for (const s of settled) {
+      if (s.status === "fulfilled") replies.push(s.value);
+      else failures.push(s.reason);
+    }
+    if (replies.length === 0) throw failures[0];
+    const answers: Record<string, SystemOneAnswer> = {};
+    let inputTokens = 0;
+    let model: string | null = null;
+    for (const reply of replies) {
+      inputTokens += Number(reply.usage?.input_tokens) || 0;
+      model = model ?? (typeof reply.model === "string" ? reply.model : null);
+      if (reply.answers && typeof reply.answers === "object") Object.assign(answers, reply.answers);
+    }
+    return {
+      answers,
+      model,
+      requests: sent,
+      inputTokens,
+      elapsedMs: Date.now() - started,
+      failedGroups: failures.length,
+      retries,
+      errors: failures.map(jevErrorInfo),
+    };
+  } finally {
+    deps.budget?.spend(Date.now() - started);
   }
-  return { answers, model, requests: groups.length, inputTokens, elapsedMs: Date.now() - started };
 }
 
-/** Each key's Noul in [0, 1], or null when unanswered or malformed. */
+/** Each key's Noul in [0, 1], or null when unanswered, malformed or out of range (never clamped). */
 export function readNouls(answers: Record<string, SystemOneAnswer>, keys: string[]): Array<number | null> {
   return keys.map((key) => {
     const v = answers[key]?.noul;
-    return typeof v === "number" && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : null;
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1 ? v : null;
   });
+}
+
+/** How many answers are null. */
+export function countUnanswered(values: Array<number | null>): number {
+  return values.filter((v) => v === null).length;
 }
 
 export type JevJudgement = {
@@ -219,6 +445,10 @@ export type JevJudgement = {
   requests: number;
   inputTokens: number;
   elapsedMs: number;
+  unanswered: number;
+  failedGroups: number;
+  retries: number;
+  errors: Array<{ status: number | null; errorType: string | null }>;
 };
 
 /** One Noul per memory over the task state; throws on failure (caller falls back). */
@@ -232,8 +462,18 @@ export async function judgeMemories(
   const questions = buildJevRecallQuestions(memories);
   const reply = await askSystemOne(gate, buildJevRecallState(task, context), questions, deps);
   const nouls = readNouls(reply.answers, Object.keys(questions));
-  if (nouls.every((n) => n === null)) throw new Error("Jev answered none of the memories");
-  return { nouls, model: reply.model, requests: reply.requests, inputTokens: reply.inputTokens, elapsedMs: reply.elapsedMs };
+  if (nouls.every((n) => n === null)) throw new JevError("Jev answered none of the memories");
+  return {
+    nouls,
+    model: reply.model,
+    requests: reply.requests,
+    inputTokens: reply.inputTokens,
+    elapsedMs: reply.elapsedMs,
+    unanswered: countUnanswered(nouls),
+    failedGroups: reply.failedGroups,
+    retries: reply.retries,
+    errors: reply.errors,
+  };
 }
 
 /** Pool indices at or above the threshold, best first (ties keep pool order), at most `max`. */

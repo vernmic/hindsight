@@ -186,7 +186,9 @@ export interface PluginConfig {
   injectFolder?: import("./inject-folder.js").InjectFolderOptions;
   turnNote?: import("./turn-note.js").TurnNoteOptions;
   // Jev recall gate: judge a wider recall pool per memory and inject only the useful ones
-  // (maybe none). Default on; inert without an OpenRouter credential.
+  // (maybe none). Default on; inert without an OpenRouter credential. Keys include skipAbove
+  // (query skip at averaged p(skip) >= 0.7), turnBudgetMs (one 4000 ms Jev budget per firing)
+  // and shadowModel (typesafe/jev-1.16-20261216 judged in parallel, logged only; "" disables).
   jevRecallGate?: import("./jev-recall-gate.js").JevRecallGateOptions;
   // When auto-recall fires: "turn-and-reasoning" (default: a turn start, or new reasoning on a
   // rebuild) or "every-build" (every prompt build, the old behaviour).

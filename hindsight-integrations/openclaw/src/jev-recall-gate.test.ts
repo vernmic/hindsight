@@ -6,9 +6,17 @@ import { join } from "node:path";
 import plugin from "./index.js";
 import {
   JEV_RECALL_QUESTION,
+  JevError,
+  JevTurnBudget,
+  askSystemOne,
   buildJevRecallQuestions,
+  countUnanswered,
+  isRetryableJevError,
   judgeMemories,
   jevRecallGateActive,
+  parseJevErrorType,
+  parseRetryAfter,
+  readNouls,
   resolveJevRecallGate,
   selectByNoul,
   selectDistinct,
@@ -45,6 +53,132 @@ describe("resolveJevRecallGate", () => {
     expect(gate.maxMemories).toBe(5);
     expect(gate.timeoutMs).toBe(4000);
     expect(gate.baseUrl).toBe("https://x.test/api");
+  });
+});
+
+describe("new gate keys", () => {
+  it("defaults skipAbove 0.7, turnBudgetMs 4000 and the 1.16 shadow; an empty shadowModel disables it", () => {
+    const gate = resolveJevRecallGate({ apiKey: KEY }, {});
+    expect([gate.skipAbove, gate.turnBudgetMs, gate.shadowModel]).toEqual([0.7, 4000, "typesafe/jev-1.16-20261216"]);
+    expect(resolveJevRecallGate({ shadowModel: "" }, {}).shadowModel).toBe("");
+    const bad = resolveJevRecallGate({ skipAbove: 1.5, turnBudgetMs: 10 }, {});
+    expect([bad.skipAbove, bad.turnBudgetMs]).toEqual([0.7, 4000]);
+  });
+});
+
+describe("readNouls (C9)", () => {
+  it("turns out-of-range and non-finite answers into null, never clamps, and counts them", () => {
+    const nouls = readNouls(
+      { a: { noul: 0.4 }, b: { noul: 1.2 }, c: { noul: -0.1 }, d: { noul: Number.NaN }, e: { noul: "0.5" }, f: { noul: 1 } },
+      ["a", "b", "c", "d", "e", "f", "g"]
+    );
+    expect(nouls).toEqual([0.4, null, null, null, null, 1, null]);
+    expect(countUnanswered(nouls)).toBe(5);
+  });
+});
+
+describe("Jev errors, retry and the turn budget", () => {
+  const gate = resolveJevRecallGate({ apiKey: KEY }, {});
+  const q = { m0: { type: "noul", instructions: { task: "t", memory: "x" } } };
+  const err = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+    new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers });
+
+  it("reads error_type nested in error.message JSON, at the top level, or not at all", () => {
+    expect(parseJevErrorType(JSON.stringify({ error: { code: 503, message: JSON.stringify({ error_type: "provider_overloaded" }) } }))).toBe(
+      "provider_overloaded"
+    );
+    expect(parseJevErrorType({ error: { message: 'Provider returned error: {"error":{"error_type":"rate_limit_exceeded"}}' } })).toBe(
+      "rate_limit_exceeded"
+    );
+    expect(parseJevErrorType({ error_type: "max_tokens_exceeded" })).toBe("max_tokens_exceeded");
+    expect(parseJevErrorType("<html>bad gateway</html>")).toBeNull();
+    expect(parseJevErrorType({ error: { error_type: "sk-or-v1 key here" } })).toBeNull();
+  });
+  it("parses Retry-After seconds, dates and retry-after-ms", () => {
+    expect(parseRetryAfter(new Headers({ "retry-after": "2" }))).toBe(2000);
+    expect(parseRetryAfter(new Headers({ "retry-after-ms": "150" }))).toBe(150);
+    expect(parseRetryAfter(new Headers({ "retry-after": new Date(10_000).toUTCString() }), 7_000)).toBe(3000);
+    expect(parseRetryAfter(new Headers())).toBeNull();
+  });
+  it("classifies retryable replies: 408/429/5xx and transient error_type, never another 4xx", () => {
+    for (const s of [408, 429, 500, 502, 503, 520, 524, 529]) expect(isRetryableJevError(new JevError("x", { status: s }))).toBe(true);
+    for (const s of [400, 401, 402, 403, 404, 413, 422]) expect(isRetryableJevError(new JevError("x", { status: s }))).toBe(false);
+    expect(isRetryableJevError(new JevError("x", { status: 200, errorType: "provider_overloaded" }))).toBe(true);
+    expect(isRetryableJevError(new JevError("x", { status: 400, errorType: "rate_limit_exceeded" }))).toBe(false);
+    expect(isRetryableJevError(new TypeError("fetch failed"))).toBe(false);
+  });
+  it("retries a 429 once, honouring Retry-After, and returns the second answer", async () => {
+    const replies = [err(429, { error: { code: 429 } }, { "retry-after": "1" }), jevReply({ m0: 0.6 })];
+    const fetchMock = vi.fn(async () => replies.shift()!);
+    const waits: number[] = [];
+    const out = await askSystemOne(gate, "s", q, { fetch: fetchMock as typeof fetch, sleep: async (ms) => void waits.push(ms) });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(waits).toEqual([1000]);
+    expect([out.requests, out.retries, out.failedGroups]).toEqual([2, 1, 0]);
+    expect(readNouls(out.answers, ["m0"])).toEqual([0.6]);
+  });
+  it("never retries a 400, and the error carries status and error_type", async () => {
+    const fetchMock = vi.fn(async () => err(400, { error: { code: 400, message: JSON.stringify({ error_type: "invalid_request" }) } }));
+    const thrown = await askSystemOne(gate, "s", q, { fetch: fetchMock as typeof fetch, sleep: async () => {} }).catch((e) => e);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(thrown).toBeInstanceOf(JevError);
+    expect([thrown.status, thrown.errorType, thrown.message]).toEqual([400, "invalid_request", "Jev HTTP 400 (invalid_request)"]);
+  });
+  it("retries a 200 carrying a transient error_type", async () => {
+    const replies = [new Response(JSON.stringify({ error: { message: JSON.stringify({ error_type: "provider_overloaded" }) } })), jevReply({ m0: 0.3 })];
+    const fetchMock = vi.fn(async () => replies.shift()!);
+    const out = await askSystemOne(gate, "s", q, { fetch: fetchMock as typeof fetch, sleep: async () => {} });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(out.retries).toBe(1);
+  });
+  it("does not retry when the wait would leave under 1 s of the budget", async () => {
+    const fetchMock = vi.fn(async () => err(503, "down", { "retry-after": "3.5" }));
+    const thrown = await askSystemOne(gate, "s", q, { fetch: fetchMock as typeof fetch, sleep: async () => {} }).catch((e) => e);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(thrown.status).toBe(503);
+  });
+  it("marks a failed retry as retried and throws it", async () => {
+    const fetchMock = vi.fn(async () => err(502, "x"));
+    const thrown = await askSystemOne(gate, "s", q, { fetch: fetchMock as typeof fetch, sleep: async () => {} }).catch((e) => e);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect([thrown.status, thrown.retried]).toEqual([502, true]);
+  });
+  it("keeps the split groups that answered and leaves the failed group's questions unanswered", async () => {
+    const memories = Array.from({ length: 10 }, (_, i) => `memory ${i} ` + "x".repeat(3900));
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const keys = Object.keys(JSON.parse(String(init.body)).questions);
+      return keys.includes("m0") ? err(400, "bad") : jevReply(Object.fromEntries(keys.map((k) => [k, 0.8])));
+    });
+    const judged = await judgeMemories(gate, "t", null, memories, { fetch: fetchMock as typeof fetch });
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
+    expect(judged.nouls[0]).toBeNull();
+    expect(judged.nouls.at(-1)).toBe(0.8);
+    expect(judged.failedGroups).toBe(1);
+    expect(judged.unanswered).toBe(judged.nouls.filter((n) => n === null).length);
+    expect(judged.errors).toEqual([{ status: 400, errorType: null }]);
+  });
+  it("charges every phase to one turn budget and refuses a phase when it is spent", async () => {
+    const budget = new JevTurnBudget(4000);
+    const slow = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 60));
+      return jevReply({ m0: 0.5 });
+    });
+    await askSystemOne(gate, "s", q, { fetch: slow as typeof fetch, budget });
+    expect(budget.remainingMs()).toBeLessThanOrEqual(3945);
+    budget.spend(10_000);
+    await expect(askSystemOne(gate, "s", q, { fetch: slow as typeof fetch, budget })).rejects.toThrow("budget spent");
+    expect(slow).toHaveBeenCalledTimes(1);
+  });
+  it("bounds a phase by what is left of the budget", async () => {
+    const budget = new JevTurnBudget(300);
+    const hang = vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)))
+    );
+    const t0 = Date.now();
+    await expect(askSystemOne(gate, "s", q, { fetch: hang as unknown as typeof fetch, budget })).rejects.toThrow();
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(budget.remainingMs()).toBeLessThan(100);
   });
 });
 
