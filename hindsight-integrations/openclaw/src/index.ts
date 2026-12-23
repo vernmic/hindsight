@@ -222,6 +222,7 @@ import {
   recentConversation,
   resolveJevRecallGate,
   selectDistinct,
+  REPEAT_STATE,
   sha16,
   storedAt,
   utcDay,
@@ -3855,7 +3856,7 @@ export default function (api: MoltbotPluginAPI) {
                 jevDeps
               );
               if (!isCurrentRecall()) return;
-              const distinct = await selectDistinct(jevGate, jevState.text, judged.nouls, memories, jevDeps);
+              const distinct = await selectDistinct(jevGate, REPEAT_STATE, judged.nouls, memories, jevDeps);
               if (!isCurrentRecall()) return;
               const picked = distinct.picked;
               const pickedSet = new Set(picked);

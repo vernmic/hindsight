@@ -637,7 +637,11 @@ export function selectByNoul(
 
 /** The repeat question (12-22 C5: 36/36 on the synthetic set; catches subsets and caveat-less
     copies that "Memory B is a repeat of Memory A." missed). */
-export const REPEAT_INSTRUCTIONS = "Memory B adds nothing that Memory A does not already say.";
+// Measured 12-22 (6 pairs x 3 wordings x 3 states, 2 runs, jev-1.13): over the task state, "adds nothing"
+// scored unrelated pairs 0.40-0.69 and dropped distinct memories; over this task-free state the chosen wording
+// scores unrelated 0.09-0.21, paraphrases 0.95, subsets 0.57-0.64. The repeat check never sees the task.
+export const REPEAT_STATE = "Two memories from the assistant's long-term memory, compared for repetition.";
+export const REPEAT_INSTRUCTIONS = "Memory B adds no information that Memory A does not already say.";
 export const REPEAT_ABOVE = 0.5;
 
 /** A pool memory as the repeat check sees it. */

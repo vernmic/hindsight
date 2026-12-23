@@ -8,6 +8,7 @@ import {
   JEV_RECALL_QUESTION,
   JevError,
   REPEAT_INSTRUCTIONS,
+  REPEAT_STATE,
   buildJevRecallState,
   memoryAgeDays,
   memoryAgePrefix,
@@ -235,7 +236,7 @@ describe("selectDistinct", () => {
     expect(out.drops).toEqual([null, "repeat:a", null, "cap"]);
     expect(out.asked).toBe(6);
     const q = bodies[0].questions.r0_1.instructions;
-    expect(q.task).toBe("Memory B adds nothing that Memory A does not already say.");
+    expect(q.task).toBe("Memory B adds no information that Memory A does not already say.");
     expect(REPEAT_INSTRUCTIONS).toBe(q.task);
     expect(q.memory_a).toBe("Stored 2 days ago: watchdog A");
   });
@@ -522,8 +523,9 @@ describe("recall hook with the gate", () => {
     expect(state).not.toContain("second answer");
     expect(state.split(MSG)).toHaveLength(2);
     expect(state.length).toBeLessThan(3_300);
-    // The repeat check gets the same state.
-    expect(new Set(jevBodies.map((b) => b.state)).size).toBe(1);
+    // Query choice and gate share it; the repeat check gets the task-free REPEAT_STATE.
+    expect(new Set(jevBodies.filter((b) => b.state !== REPEAT_STATE).map((b) => b.state)).size).toBe(1);
+    for (const b of jevBodies) if (JSON.stringify(b.questions).includes("memory_a")) expect(b.state).toBe(REPEAT_STATE);
     const [select] = logged();
     expect(select.state).toEqual({ hash: expect.stringMatching(/^[0-9a-f]{16}$/), length: state.length, truncated: true });
   });
@@ -606,7 +608,7 @@ describe("recall hook with the gate", () => {
     const [select, repeat] = logged();
     expect(select.candidates[2].dropReason).toBe("repeat:m-a");
     expect(repeat.repeats).toEqual([{ id: "m-c", of: "m-a" }]);
-    expect(jevBodies[1].questions.r0_2.instructions.task).toBe("Memory B adds nothing that Memory A does not already say.");
+    expect(jevBodies[1].questions.r0_2.instructions.task).toBe("Memory B adds no information that Memory A does not already say.");
   });
 
   it("retries a 429 once and injects the answer; never retries a 400", async () => {
