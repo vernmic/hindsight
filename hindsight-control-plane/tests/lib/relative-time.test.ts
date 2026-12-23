@@ -1,6 +1,33 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { formatWatermark } from "@/lib/relative-time";
+import {
+  formatDurationMs,
+  formatLocalDate,
+  formatWatermark,
+  operationDurationMs,
+} from "@/lib/relative-time";
+
+describe("formatDurationMs", () => {
+  it("picks a unit that fits", () => {
+    expect(formatDurationMs(850)).toBe("850ms");
+    expect(formatDurationMs(12_400)).toBe("12.4s");
+    expect(formatDurationMs(185_000)).toBe("3m 05s");
+    expect(formatDurationMs(7_620_000)).toBe("2h 07m");
+  });
+});
+
+describe("operationDurationMs", () => {
+  const start = "2026-01-15T10:31:00Z";
+  it("is null until a worker starts the operation", () => {
+    expect(operationDurationMs(null, null, Date.parse(start))).toBeNull();
+  });
+  it("measures start to end once it ended", () => {
+    expect(operationDurationMs(start, "2026-01-15T10:33:00Z", 0)).toBe(120_000);
+  });
+  it("counts up to now while it runs", () => {
+    expect(operationDurationMs(start, null, Date.parse(start) + 5000)).toBe(5000);
+  });
+});
 
 afterEach(() => {
   vi.useRealTimers();
@@ -44,5 +71,27 @@ describe("formatWatermark", () => {
     expect(formatWatermark("2026-08-19T11:19:00Z")).not.toBe(
       formatWatermark("2026-08-19T09:18:00Z")
     );
+  });
+});
+
+describe("formatLocalDate", () => {
+  // Pinned east of UTC: CI runs in UTC, where the local and UTC day always agree.
+  const original = process.env.TZ;
+  beforeAll(() => {
+    process.env.TZ = "Asia/Singapore";
+  });
+  afterAll(() => {
+    // Assigning undefined would set the string "undefined", so unset it instead.
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  });
+
+  it("names the viewer's calendar day, not the UTC one", () => {
+    // 16:30Z on Nov 30 is 00:30 on Dec 1 in Singapore, as Timeline shows it.
+    expect(formatLocalDate(Date.parse("2026-11-30T16:30:00Z"))).toBe("2026-12-01");
+  });
+
+  it("keeps the same day when local and UTC agree", () => {
+    expect(formatLocalDate(new Date("2026-12-02T04:00:00Z"))).toBe("2026-12-02");
   });
 });

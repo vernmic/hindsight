@@ -37,7 +37,7 @@ docker run --rm -it --pull always -p 8888:8888 -p 9999:9999 \
   -e HINDSIGHT_API_LLM_API_KEY=$OPENAI_API_KEY \
   -e HINDSIGHT_API_LLM_MODEL=o3-mini \
   -v $HOME/.hindsight-docker:/home/hindsight/.pg0 \
-  ghcr.io/vectorize-io/hindsight:latest
+  images.hindsight.ai/hindsight:latest
 ```
 
 ## Installation
@@ -191,7 +191,7 @@ def make_routing_request(user_request: str, use_hindsight: bool, bank_id: Option
 
     if use_hindsight and bank_id:
         response = hindsight_litellm.completion(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             messages=messages,
             tools=TOOLS,
             tool_choice="required",
@@ -199,7 +199,7 @@ def make_routing_request(user_request: str, use_hindsight: bool, bank_id: Option
         )
     else:
         response = litellm.completion(
-            model="gpt-4o-mini",
+            model="gpt-6-luna",
             messages=messages,
             tools=TOOLS,
             tool_choice="required",

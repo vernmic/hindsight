@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useTranslations } from "next-intl";
 import Link from "next/link";
 import { useBank } from "@/lib/bank-context";
@@ -10,21 +10,17 @@ import { useFeatures } from "@/lib/features-context";
 import { client, MentalModel } from "@/lib/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
-  Database,
-  Link2,
-  FolderOpen,
-  Activity,
   Clock,
-  Brain,
-  BookOpen,
   ArrowRight,
   CheckCircle2,
   AlertCircle,
   XCircle,
   RefreshCw,
   ExternalLink,
+  type LucideIcon,
 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
+import { Switch } from "@/components/ui/switch";
 import {
   Dialog,
   DialogContent,
@@ -52,6 +48,7 @@ import {
   CartesianGrid,
 } from "recharts";
 import type { TooltipContentProps } from "recharts";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 export interface BankStats {
   bank_id: string;
@@ -124,6 +121,17 @@ interface TimeseriesBucket {
 }
 
 type FactKey = "world" | "experience" | "observation";
+
+/** Each memory type summed over the buckets so far, for the "Running total" view. */
+export function runningTotals<B extends Pick<TimeseriesBucket, FactKey>>(buckets: B[]): B[] {
+  const sum = { world: 0, experience: 0, observation: 0 };
+  return buckets.map((b) => {
+    sum.world += b.world || 0;
+    sum.experience += b.experience || 0;
+    sum.observation += b.observation || 0;
+    return { ...b, ...sum };
+  });
+}
 
 // Palette. Memory-type hues deliberately avoid the link-type hues (teal/blue/amber)
 // so the two distributions read as different dimensions.
@@ -403,7 +411,7 @@ export function InlineStat({
   display,
   note,
 }: {
-  icon: typeof Database;
+  icon: LucideIcon;
   label: string;
   value: number;
   /** Shown instead of the compact number (e.g. a byte size). */
@@ -484,7 +492,6 @@ function OperationsCard({ byStatus }: { byStatus: Record<string, number> }) {
     <Card>
       <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
         <CardTitle className="text-sm font-semibold flex items-center gap-2">
-          <Activity className="w-3.5 h-3.5 text-muted-foreground" />
           {t("operations")}
         </CardTitle>
         <span className="text-xs text-muted-foreground tabular-nums">
@@ -536,16 +543,24 @@ function OperationsCard({ byStatus }: { byStatus: Record<string, number> }) {
   );
 }
 
+/** The operations status card on its own, for the Operations tab. Reloads like the stats view. */
+export function BankOperationsSummary({ bankId }: { bankId: string }) {
+  const [byStatus, setByStatus] = useState<Record<string, number> | null>(null);
+  useEffect(() => {
+    const load = () =>
+      client
+        .getBankStats(bankId)
+        .then((s) => setByStatus((s as BankStats).operations_by_status || {}))
+        .catch((e) => console.error("Error loading bank stats:", e));
+    load();
+    const interval = setInterval(load, 5000);
+    return () => clearInterval(interval);
+  }, [bankId]);
+  return byStatus && <OperationsCard byStatus={byStatus} />;
+}
+
 /** Card title with a "View all" link to the page that lists what the card counts. */
-function StatCardHeader({
-  title,
-  href,
-  Icon,
-}: {
-  title: string;
-  href: string;
-  Icon?: typeof Brain;
-}) {
+function StatCardHeader({ title, href, Icon }: { title: string; href: string; Icon?: LucideIcon }) {
   const tHome = useTranslations("home");
   return (
     <CardHeader className="pb-2">
@@ -805,7 +820,7 @@ function MentalModelsCard({
   models: MentalModelSummary[];
   title: string;
   emptyLabel: string;
-  Icon: typeof Brain;
+  Icon: LucideIcon;
   href: string;
   /** What each number means, worded for this card's items. */
   hints: { inSync: string; stale: string; failed: string; last: string };
@@ -937,9 +952,17 @@ export function MemoryStoreCard({
       <CardContent className="p-0">
         {/* Stat strip */}
         <div className="grid grid-cols-1 md:grid-cols-3 md:divide-x divide-y md:divide-y-0 divide-border/60">
-          <InlineStat icon={Database} label={t("memories")} value={stats.total_nodes} />
-          <InlineStat icon={FolderOpen} label={t("documents")} value={stats.total_documents} />
-          <InlineStat icon={Link2} label={t("links")} value={stats.total_links} />
+          <InlineStat
+            icon={FEATURE_ICONS.memories}
+            label={t("memories")}
+            value={stats.total_nodes}
+          />
+          <InlineStat
+            icon={FEATURE_ICONS.documents}
+            label={t("documents")}
+            value={stats.total_documents}
+          />
+          <InlineStat icon={FEATURE_ICONS.links} label={t("links")} value={stats.total_links} />
         </div>
 
         {/* Composition + Link types side by side */}
@@ -1018,8 +1041,11 @@ export function MemoriesActivityChart({
   observationsEnabled: boolean;
 }) {
   const t = useTranslations("bankStats");
+  // The "Running total" label is the LLM Requests chart's, so both switches read the same.
+  const tLlm = useTranslations("llmRequestsView");
   const timeFieldLabels = getTimeFieldLabels(t as TimeFieldTranslator);
   const [period, setPeriod] = useState<Period>("7d");
+  const [cumulative, setCumulative] = useState(false);
   const [timeField, setTimeField] = useState<TimeField>("created_at");
   const [timeseries, setTimeseries] = useState<{ trunc: string; buckets: TimeseriesBucket[] }>({
     trunc: "day",
@@ -1036,7 +1062,10 @@ export function MemoriesActivityChart({
     const load = async () => {
       try {
         const data = await client.getMemoriesTimeseries(bankId, period, timeField);
-        setTimeseries({ trunc: data.trunc, buckets: data.buckets || [] });
+        const next = { trunc: data.trunc, buckets: data.buckets || [] };
+        // A poll that brings nothing new keeps the same object, so the chart
+        // only animates on a real change.
+        setTimeseries((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
       } catch (error) {
         console.error("Error loading memories timeseries:", error);
       }
@@ -1049,12 +1078,16 @@ export function MemoriesActivityChart({
   const factSeries: FactKey[] = observationsEnabled
     ? ["world", "experience", "observation"]
     : ["world", "experience"];
-  const chartData = timeseries.buckets.map((b) => ({
-    ...b,
-    label: formatBucketLabel(b.time, timeseries.trunc),
-    tooltipLabel: formatBucketTooltip(b.time, timeseries.trunc),
-  }));
-  const ingestedTotal = chartData.reduce(
+  const chartData = useMemo(() => {
+    const rows = timeseries.buckets.map((b) => ({
+      ...b,
+      label: formatBucketLabel(b.time, timeseries.trunc),
+      tooltipLabel: formatBucketTooltip(b.time, timeseries.trunc),
+    }));
+    return cumulative ? runningTotals(rows) : rows;
+  }, [timeseries, cumulative]);
+  // The period's total, whichever view is on.
+  const ingestedTotal = timeseries.buckets.reduce(
     (sum, b) => sum + factSeries.reduce((s, k) => s + (enabledSeries[k] ? b[k] || 0 : 0), 0),
     0
   );
@@ -1106,8 +1139,8 @@ export function MemoriesActivityChart({
             </button>
           ))}
         </div>
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {factSeries.map((k) => {
               const meta = FACT_META[k];
               const on = enabledSeries[k];
@@ -1130,9 +1163,15 @@ export function MemoriesActivityChart({
               );
             })}
           </div>
-          <span className="text-xs text-muted-foreground tabular-nums">
-            <CompactNumber value={ingestedTotal} /> {t("totalSuffix")}
-          </span>
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-2 cursor-pointer text-[11px]">
+              <Switch checked={cumulative} onCheckedChange={setCumulative} />
+              <span className="text-muted-foreground">{tLlm("runningTotal")}</span>
+            </label>
+            <span className="text-xs text-muted-foreground tabular-nums">
+              <CompactNumber value={ingestedTotal} /> {t("totalSuffix")}
+            </span>
+          </div>
         </div>
       </CardHeader>
       <CardContent>
@@ -1190,7 +1229,6 @@ export function MemoriesActivityChart({
                       stroke={FACT_META[k].color}
                       strokeWidth={2}
                       fill={`url(#grad-${k})`}
-                      isAnimationActive={false}
                     />
                   ) : null
                 )}
@@ -1283,7 +1321,7 @@ export function BankStatsView() {
             models={mentalModels.filter((m) => !m.is_page)}
             title={t("mentalModels")}
             emptyLabel={t("noMentalModels")}
-            Icon={Brain}
+            Icon={FEATURE_ICONS.mentalModels}
             href={bankRoute(currentBank, "?view=pages&pagesTab=models")}
             hints={{
               inSync: t("hintModelsInSync"),
@@ -1296,7 +1334,7 @@ export function BankStatsView() {
             models={mentalModels.filter((m) => m.is_page)}
             title={t("pages")}
             emptyLabel={t("noPages")}
-            Icon={BookOpen}
+            Icon={FEATURE_ICONS.pages}
             href={bankRoute(currentBank, "?view=pages&pagesTab=pages")}
             hints={{
               inSync: t("hintPagesInSync"),

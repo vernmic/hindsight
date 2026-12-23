@@ -151,6 +151,11 @@ class KnowledgePassageResponse(BaseModel):
     passage_url: str | None = Field(
         default=None, description="API path that streams this passage's page image or audio/video clip."
     )
+    view_of: str | None = Field(
+        default=None,
+        description="The thing this picture or clip is one view of, as the ingest extension named it: pictures and "
+        "clips of one document with the same view_of show one thing, and search returns it once. Never set on text.",
+    )
 
 
 class KnowledgeDocumentResponse(BaseModel):
@@ -166,6 +171,11 @@ class KnowledgeDocumentResponse(BaseModel):
     created_at: datetime | None
     updated_at: datetime | None
     document_url: str = Field(description="API path that streams the original file.")
+    has_original: bool = Field(
+        default=True,
+        description="Whether the original file is stored (``document_url`` serves it). False for a document "
+        "whose ingest extension kept only its passages, and for one that failed for good.",
+    )
     source_document_id: str | None = Field(
         default=None, description="The document a pre-processing strategy split this one out of."
     )
@@ -272,11 +282,14 @@ class KnowledgeSearchTraceHit(BaseModel):
 
     rank: int = Field(description="Its place among all scored candidates, from 1")
     outcome: Literal["returned", "merged", "over_budget", "below_depth"] = Field(
-        description="returned: a result of its own; merged: inside a better hit's text (merged_into_rank); "
+        description="returned: a result of its own; merged: inside a better hit's text, or another view of what a "
+        "better hit shows, left out (merged_into_rank); "
         "over_budget: nothing of it fit in max_tokens; below_depth: ranked past what the budget level keeps"
     )
     result_rank: int | None = Field(default=None, description="Its place in `results`, from 1, when returned")
-    merged_into_rank: int | None = Field(default=None, description="The rank of the hit whose text holds it")
+    merged_into_rank: int | None = Field(
+        default=None, description="The rank of the hit whose text holds it, or that shows what this view shows"
+    )
     document_id: str
     filename: str | None
     index: int
@@ -317,7 +330,8 @@ class KnowledgeTraceBudgetStep(BaseModel):
 
     action: Literal["window", "alone", "media", "merged", "widened", "skipped"] = Field(
         description="window: a text hit with its free neighbours; alone: no room for its neighbours; media: an "
-        "image, page or clip; merged: already inside a better hit's result; widened: leftover budget added a "
+        "image, page or clip; merged: already inside a better hit's result, or another view of what it shows (left "
+        "out); widened: leftover budget added a "
         "passage to a result (5 at most); skipped: nothing of it fit"
     )
     rank: int = Field(description="The candidate's rank")
@@ -392,6 +406,7 @@ def document_response(bank_id: str, d: KnowledgeDocument) -> KnowledgeDocumentRe
         created_at=d.created_at,
         updated_at=d.updated_at,
         document_url=f"{_doc_url(bank_id, d.document_id)}/file",
+        has_original=d.storage_key is not None,
         source_document_id=d.source_document_id,
     )
 
@@ -405,6 +420,7 @@ def passage_response(bank_id: str, d: KnowledgeDocument, p: KnowledgePassage) ->
         start_ms=p.start_ms,
         end_ms=p.end_ms,
         passage_url=f"{_doc_url(bank_id, d.document_id)}/passages/{p.index}/media" if p.media_key else None,
+        view_of=p.view_of,
     )
 
 
@@ -842,8 +858,45 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
             documents=[document_response(bank_id, d) for d in page.documents], total=page.total
         )
 
+    # Document ids may contain "/" (#6910), so they use the :path converter like the memory-bank
+    # document routes (#92). The suffixed routes go first: the bare GET would otherwise swallow
+    # ".../file" and ".../passages/{index}/media" into the id.
     @router.get(
-        "/{bank_id}/documents/{document_id}",
+        "/{bank_id}/documents/{document_id:path}/file",
+        summary="Download a document's original file",
+        operation_id="get_knowledge_document_file",
+        response_class=StreamingResponse,
+    )
+    async def get_file(
+        bank_id: str, document_id: str, request: Request, rc: RequestContext = Depends(get_request_context)
+    ) -> StreamingResponse:
+        try:
+            opened = await service(request).open_file(bank_id, document_id, rc)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+        return StreamingResponse(
+            opened.stream, media_type=opened.content_type, headers=_content_disposition(opened.filename)
+        )
+
+    @router.get(
+        "/{bank_id}/documents/{document_id:path}/passages/{index}/media",
+        summary="Stream a passage's media (page image, image, audio or video window)",
+        operation_id="get_knowledge_passage_media",
+        response_class=StreamingResponse,
+    )
+    async def get_passage_media(
+        bank_id: str, document_id: str, index: int, request: Request, rc: RequestContext = Depends(get_request_context)
+    ) -> StreamingResponse:
+        try:
+            opened = await service(request).open_passage_media(bank_id, document_id, index, rc)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+        return StreamingResponse(
+            opened.stream, media_type=opened.content_type, headers={"Cache-Control": "private, max-age=3600"}
+        )
+
+    @router.get(
+        "/{bank_id}/documents/{document_id:path}",
         response_model=KnowledgeDocumentDetailResponse,
         summary="Get a document and its passages",
         operation_id="get_knowledge_document",
@@ -861,7 +914,7 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
         )
 
     @router.delete(
-        "/{bank_id}/documents/{document_id}",
+        "/{bank_id}/documents/{document_id:path}",
         response_model=KnowledgeDeletedResponse,
         summary="Delete a document",
         operation_id="delete_knowledge_document",
@@ -1029,40 +1082,6 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
             total=page.total,
             limit=limit,
             offset=offset,
-        )
-
-    @router.get(
-        "/{bank_id}/documents/{document_id}/file",
-        summary="Download a document's original file",
-        operation_id="get_knowledge_document_file",
-        response_class=StreamingResponse,
-    )
-    async def get_file(
-        bank_id: str, document_id: str, request: Request, rc: RequestContext = Depends(get_request_context)
-    ) -> StreamingResponse:
-        try:
-            opened = await service(request).open_file(bank_id, document_id, rc)
-        except Exception as exc:
-            raise _http_error(exc) from exc
-        return StreamingResponse(
-            opened.stream, media_type=opened.content_type, headers=_content_disposition(opened.filename)
-        )
-
-    @router.get(
-        "/{bank_id}/documents/{document_id}/passages/{index}/media",
-        summary="Stream a passage's media (page image, image, audio or video window)",
-        operation_id="get_knowledge_passage_media",
-        response_class=StreamingResponse,
-    )
-    async def get_passage_media(
-        bank_id: str, document_id: str, index: int, request: Request, rc: RequestContext = Depends(get_request_context)
-    ) -> StreamingResponse:
-        try:
-            opened = await service(request).open_passage_media(bank_id, document_id, index, rc)
-        except Exception as exc:
-            raise _http_error(exc) from exc
-        return StreamingResponse(
-            opened.stream, media_type=opened.content_type, headers={"Cache-Control": "private, max-age=3600"}
         )
 
     @router.post(

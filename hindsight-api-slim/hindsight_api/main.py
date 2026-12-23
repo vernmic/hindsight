@@ -11,7 +11,6 @@ Stop with Ctrl+C.
 """
 
 import argparse
-import asyncio
 import atexit
 import dataclasses
 import errno
@@ -96,9 +95,8 @@ def _cleanup():
     global _memory
     if _memory is not None and _memory._pg0 is not None:
         try:
-            loop = asyncio.new_event_loop()
-            loop.run_until_complete(_memory._pg0.stop())
-            loop.close()
+            # Sync on purpose: by atexit time the thread pool refuses new work (#7031).
+            _memory._pg0.stop_sync()
             print("\npg0 stopped.")
         except Exception as e:
             print(f"\nError stopping pg0: {e}")
@@ -422,11 +420,14 @@ def main():
     loop_impl = "asyncio"
     if sys.platform == "win32":
         try:
-            import winloop
+            import winloop  # noqa: F401
 
-            winloop.install()  # Patches asyncio globally — uvicorn uses "asyncio" but gets winloop
-            loop_impl = "asyncio"  # Tell uvicorn "asyncio" — it's now winloop underneath
-            print("winloop installed as asyncio event loop policy (Windows uvloop port)")
+            # Name the factory: uvicorn's "asyncio" builds a ProactorEventLoop on Windows
+            # directly, ignoring winloop.install()'s policy. Proactor closes the listening
+            # socket on any accept error (WinError 64), so the server stops taking
+            # connections while the process lives on (#7294).
+            loop_impl = "winloop:new_event_loop"
+            print("winloop available, will use for event loop")
         except ImportError:
             print("winloop not installed, using default asyncio event loop")
     else:

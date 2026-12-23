@@ -91,6 +91,218 @@ export interface StatsSummary {
   first_memory: { text: string; time: string } | null;
 }
 
+/** One live conversation a client streams into a bank (see components/sessions-view.tsx). */
+/** A session's flags and how its saves are retained (`settings` on its summary). */
+export interface SessionSettings {
+  /** The conversation is saved into its document (memories are extracted from it). */
+  document: boolean;
+  /** Hindsight follows the session live and may send thoughts back to the agent. */
+  thoughts: boolean;
+  /** Turns are deleted once saved into the document. */
+  drop_saved_turns: boolean;
+  /** Tool outputs are searchable. */
+  index_tool_output: boolean;
+  tags?: string[] | null;
+  context?: string | null;
+  strategy?: string | null;
+}
+
+export type SessionVerdict = "used" | "known" | "all_clear" | "outdated";
+
+export interface SessionSummary {
+  session_id: string;
+  document_id: string;
+  settings: SessionSettings;
+  /** Turns the session has stored: the last turn's `seq`. */
+  turn_count: number;
+  message_count: number;
+  /** Moments checked against memory. */
+  checked_count: number;
+  /** Thoughts sent to the agent. */
+  thought_count: number;
+  /** The agent's answer about each thought, counted once per thought, by verdict. */
+  verdicts: Partial<Record<SessionVerdict, number>>;
+  /** Turns saved into its document so far. */
+  saved_turn_count: number;
+  /** Turns waiting for the next save. */
+  unsaved_turn_count: number;
+  /** The `seq` of the last thought the client delivered to the agent. */
+  acked_thought: number;
+  /** A live-session check is queued or running right now. */
+  checking: boolean;
+  created_at: string;
+  last_event_at: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface SessionThoughtLog {
+  seq: number;
+  /** Bank-wide number, shown as "#N" and searchable from the list. */
+  number: number;
+  text: string;
+  trigger: string;
+  /** The moment the check judged, in short. */
+  moment?: string;
+  /** The `seq` of the turn that made the moment. */
+  turn_seq?: number | null;
+  /** The `seq` of the moment's first turn: a batch of work spans `from_seq`..`turn_seq`. */
+  from_seq?: number | null;
+  memory_ids: string[];
+  source: { document_id: string; quote: string; mentioned_at: string | null } | null;
+  created_at: string;
+  /** When the agent received it; null until then. */
+  delivered_at: string | null;
+  feedback: { verdict: SessionVerdict; reason: string } | null;
+  /** How the server made the thought, step by step. */
+  trace?: SessionThoughtTrace | null;
+}
+
+interface SessionThoughtTrace {
+  /** The question reflect was asked. */
+  question: string;
+  /** Exactly what reflect was told about the work. */
+  context: string;
+  /** Reflect's searches and model calls, in order. */
+  steps: Array<{ kind: string; ms: number; detail: string }>;
+  memories: Array<{ id: string; text: string }>;
+  /** What reflect wrote, before the thought went out. */
+  answer: string;
+  quote_score?: number | null;
+  reflect_ms: number;
+}
+
+/** One moment the watcher saw, checked or not. */
+export interface SessionMomentRecord {
+  /** When it ended: the check's answer, or when the moment was set aside. */
+  at: string;
+  /** When the watcher saw the moment. */
+  seen_at?: string | null;
+  /** When its check began; null when it was never checked. */
+  started_at?: string | null;
+  /** request or work. */
+  trigger: string;
+  moment: string;
+  /** thought, silent, repeat, error, "skipped: <why>" or "not checked: <why>". */
+  outcome: string;
+  ms?: number | null;
+  thought_number?: number | null;
+  /** The `seq` of the turn that made the moment. */
+  turn_seq?: number | null;
+  /** The `seq` of the moment's first turn: a batch of work spans `from_seq`..`turn_seq`. */
+  from_seq?: number | null;
+  /** Why a `repeat` was not sent. */
+  repeat_reason?: "same_words" | "same_memories" | "own_session" | "set_aside" | "recent" | null;
+  /** The number of the thought a `repeat` repeated. */
+  repeat_of?: number | null;
+  /** What a `repeat` would have said (it is not among the thoughts). */
+  thought?: string | null;
+  /** How many steps the moment holds: 1 for a request. */
+  steps?: number | null;
+}
+
+/** One turn of a session, typed by its role. */
+interface SessionTurnBase {
+  seq: number;
+  /** The client's id for the message. */
+  id: string;
+  at: string;
+  content: string;
+}
+
+export type SessionTurn =
+  | (SessionTurnBase & { role: "user" })
+  | (SessionTurnBase & {
+      role: "assistant";
+      tool_calls?: Array<{
+        id: string;
+        type: "function";
+        function: { name: string; arguments: string | Record<string, unknown> };
+      }>;
+      /** The model call that wrote it, when the client sent it: one call can be several turns. */
+      model_call?: SessionModelCall | null;
+    })
+  | (SessionTurnBase & { role: "tool"; tool_call_id?: string; is_error?: boolean });
+
+export interface SessionModelCall {
+  id?: string | null;
+  model?: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+/** A page of a session's turns, in `seq` order. */
+export interface SessionTurnsPage {
+  items: SessionTurn[];
+  /** More turns follow in the range: read on from the last `seq` + 1. */
+  more: boolean;
+}
+
+export interface SessionSearchHit {
+  session_id: string;
+  seq: number;
+  role: "user" | "assistant" | "tool";
+  at: string;
+  snippet: string;
+  score: number;
+}
+
+export interface SessionSearchResponse {
+  hits: SessionSearchHit[];
+  more: boolean;
+}
+
+/** The flags a session can change (PATCH); the ones left out stay. */
+export interface SessionFlags {
+  document?: boolean;
+  thoughts?: boolean;
+  drop_saved_turns?: boolean;
+  index_tool_output?: boolean;
+}
+
+export interface SessionDetail extends SessionSummary {
+  /** The user's latest request. */
+  request: string;
+  /** The agent is mid-turn (messages after the last turn end). */
+  turn_open?: boolean;
+  files: Array<{ path: string; added: number; removed: number }>;
+  /** Moment outcome -> count (thought, silent, repeat, error, "skipped: host busy", ...). */
+  outcomes: Record<string, number>;
+  /** Oldest first. */
+  thoughts: SessionThoughtLog[];
+  /** The latest moments, oldest first. */
+  recent_moments: SessionMomentRecord[];
+  /** Turns ended since the last save. */
+  turns_since_save?: number;
+  /** A save comes once this many turns have ended (with `document` on). */
+  save_every_turns?: number;
+}
+
+/** When each turn was said and each thought written: what the days chart draws. */
+export interface SessionActivity {
+  /** Each bucket's length; a bucket's `at` is its start. Only buckets with something in them. */
+  bucket_minutes: number;
+  /** Turns per bucket: the prompts, or every turn with `role: "any"`. Oldest first. */
+  turns: Array<{ at: string; count: number }>;
+  /** Thoughts per bucket and verdict. Oldest first. */
+  thoughts: Array<{ at: string; verdict: SessionVerdict | null; count: number }>;
+}
+
+/** What every session a list matches adds up to, not only the page. */
+export interface SessionTotals {
+  thought_count: number;
+  verdicts: Partial<Record<"used" | "known" | "all_clear" | "outdated", number>>;
+}
+
+interface SessionListResponse {
+  items: SessionSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+  totals: SessionTotals;
+}
+
 export interface WebhookHttpConfig {
   method: string;
   timeout_seconds: number;
@@ -233,6 +445,8 @@ export interface LLMRequestEntry {
   thoughts_tokens: number | null;
   cached_tokens: number | null;
   total_tokens: number | null;
+  // From listLLMRequests these are only a preview ({_truncated, _original_bytes, preview}
+  // when long); getLLMRequest returns them in full.
   input: unknown | null;
   output: unknown | null;
   error: string | null;
@@ -266,13 +480,25 @@ export interface LLMRequestTokenSums {
 /** Column the stats can be split by, one chart line per value. */
 export type LLMStatsSplit = "model" | "operation";
 
+/** One model's or operation's sums within a stats bucket. */
+export interface LLMRequestSeriesSums {
+  calls: number;
+  tokens: number;
+  /** Failed calls. Absent from servers that predate it. */
+  errors?: number | null;
+  /** Summed call durations. Absent from servers that predate it. */
+  duration_ms?: number | null;
+}
+
 export interface LLMRequestStatsBucket {
   time: string;
   statuses: Record<string, number>;
   total: number;
   tokens: LLMRequestTokenSums;
-  /** Only with split_by: calls and tokens per model or operation. */
-  series?: Record<string, { calls: number; tokens: number }> | null;
+  /** Summed call durations; calls overlap, so it can exceed the bucket's length. */
+  duration_ms?: number | null;
+  /** Only with split_by: sums per model or operation. */
+  series?: Record<string, LLMRequestSeriesSums> | null;
 }
 
 export interface LLMRequestStatsResponse {
@@ -789,6 +1015,7 @@ export class ControlPlaneClient {
     response_schema?: Record<string, unknown>;
     reflect_search_observations_max_tokens?: number;
     reflect_search_observations_include_entities?: boolean;
+    abstain?: boolean;
     reflect_search_mental_models_max_tokens?: number;
   }) {
     return this.fetchApi("/api/reflect", {
@@ -933,6 +1160,10 @@ export class ControlPlaneClient {
         mental_model_id?: string | null;
         created_at: string;
         updated_at?: string | null;
+        /** When a worker picked it up (last attempt); null while queued and on parent batches. */
+        started_at?: string | null;
+        /** When it completed, failed or was cancelled; null while it runs. */
+        completed_at?: string | null;
         status: string;
         error_message: string | null;
         /** How many times the worker retried this operation after a failure. */
@@ -1013,10 +1244,10 @@ export class ControlPlaneClient {
   }
 
   /** The bank's observations as a tree of topic folders (experimental, no LLM). */
-  async getObservationTree(bankId: string, filter?: TagFilter) {
+  async getObservationTree(bankId: string, filter?: TagFilter, signal?: AbortSignal) {
     const params = new URLSearchParams({ bank_id: bankId });
     if (filter) appendTagFilter(params, filter);
-    return this.fetchApi<ObservationTreeFolder>(`/api/observations/tree?${params}`);
+    return this.fetchApi<ObservationTreeFolder>(`/api/observations/tree?${params}`, { signal });
   }
 
   /**
@@ -1066,21 +1297,36 @@ export class ControlPlaneClient {
   }
 
   /**
-   * Hybrid search (BM25 + vector) across a bank's pages.
+   * Hybrid search (BM25 + vector) across a bank's pages. `minScores` sets score floors: `semantic`
+   * (vector similarity, 0-1) and `keyword` (BM25), each pruning only its own search arm.
    */
-  async searchPages(bankId: string, q: string, limit = 10, filter?: PageTagFilter) {
+  async searchPages(
+    bankId: string,
+    q: string,
+    limit = 10,
+    filter?: PageTagFilter,
+    minScores?: { semantic?: number | null; keyword?: number | null }
+  ) {
     return this.fetchApi<{
       results: Array<{
         id: string;
         name: string;
         mental_model_id: string | null;
         snippet: string;
-        score: number;
+        /** Named like recall's scores, minus `reranker` (page search runs none). `final` is the
+         *  rank-fusion score hits are ordered by; `semantic` (vector similarity) and `keyword` (raw
+         *  BM25) are null when that arm did not find the page. */
+        scores: {
+          final: number;
+          semantic: number | null;
+          keyword: number | null;
+        };
         updated_at: string | null;
       }>;
       total: number;
     }>(
-      `/api/pages/search?bank_id=${encodeURIComponent(bankId)}&q=${encodeURIComponent(q)}&limit=${limit}${pageTagQuery(filter)}`
+      `/api/pages/search?bank_id=${encodeURIComponent(bankId)}&q=${encodeURIComponent(q)}&limit=${limit}${pageTagQuery(filter)}` +
+        (minScores ? `&min_scores=${encodeURIComponent(JSON.stringify(minScores))}` : "")
     );
   }
 
@@ -1215,6 +1461,8 @@ export class ControlPlaneClient {
     end_date?: string;
     limit?: number;
     offset?: number;
+    /** The previous page's `next_cursor`: resumes right after it (same filters, no `offset`). */
+    cursor?: string;
   }) {
     const queryParams = new URLSearchParams();
     queryParams.append("bank_id", params.bank_id);
@@ -1228,6 +1476,7 @@ export class ControlPlaneClient {
     if (params.end_date) queryParams.append("end_date", params.end_date);
     if (params.limit) queryParams.append("limit", params.limit.toString());
     if (params.offset) queryParams.append("offset", params.offset.toString());
+    if (params.cursor) queryParams.append("cursor", params.cursor);
     return this.fetchApi(`/api/documents?${queryParams}`);
   }
 
@@ -1296,6 +1545,114 @@ export class ControlPlaneClient {
     );
   }
 
+  /** A bank's sessions, most recently active first; `q` matches the id. */
+  async listSessions(
+    bankId: string,
+    options: {
+      q?: string;
+      limit?: number;
+      offset?: number;
+      /** Keep the sessions last active in this window (ISO-8601). */
+      start_date?: string;
+      end_date?: string;
+    } = {}
+  ) {
+    const params = new URLSearchParams();
+    if (options.q) params.append("q", options.q);
+    if (options.start_date) params.append("start_date", options.start_date);
+    if (options.end_date) params.append("end_date", options.end_date);
+    if (options.limit) params.append("limit", options.limit.toString());
+    if (options.offset) params.append("offset", options.offset.toString());
+    const query = params.toString();
+    return this.fetchApi<SessionListResponse>(
+      bankApi(bankId, `/sessions${query ? `?${query}` : ""}`),
+      undefined,
+      // Polled every few seconds: a blip must not stack up toasts.
+      { suppressErrorToast: true }
+    );
+  }
+
+  /** Every prompt and thought of the bank's sessions (or one session), by time. */
+  async getSessionActivity(
+    bankId: string,
+    options: {
+      sessionId?: string;
+      role?: "user" | "any";
+      bucketMinutes?: number;
+      start_date?: string;
+      end_date?: string;
+    } = {}
+  ) {
+    const params = new URLSearchParams();
+    if (options.sessionId) params.set("session_id", options.sessionId);
+    if (options.role) params.set("role", options.role);
+    if (options.bucketMinutes) params.set("bucket_minutes", String(options.bucketMinutes));
+    if (options.start_date) params.set("start_date", options.start_date);
+    if (options.end_date) params.set("end_date", options.end_date);
+    return this.fetchApi<SessionActivity>(
+      bankApi(bankId, `/sessions/activity?${params}`),
+      undefined,
+      { suppressErrorToast: true }
+    );
+  }
+
+  /** A session's turns in `seq` order. */
+  async getSessionTurns(
+    bankId: string,
+    sessionId: string,
+    options: { fromSeq?: number; toSeq?: number; limit?: number } = {}
+  ) {
+    const params = new URLSearchParams();
+    if (options.fromSeq) params.set("from_seq", String(options.fromSeq));
+    if (options.toSeq) params.set("to_seq", String(options.toSeq));
+    if (options.limit) params.set("limit", String(options.limit));
+    return this.fetchApi<SessionTurnsPage>(
+      bankApi(bankId, `/sessions/${encodeURIComponent(sessionId)}/turns?${params}`),
+      undefined,
+      { suppressErrorToast: true }
+    );
+  }
+
+  /** Search what was said in the bank's sessions, best first. */
+  async searchSessions(
+    bankId: string,
+    q: string,
+    options: {
+      sessionIds?: string[];
+      start_date?: string;
+      end_date?: string;
+      role?: "user" | "assistant";
+      limit?: number;
+    } = {}
+  ) {
+    const params = new URLSearchParams({ q });
+    for (const id of options.sessionIds ?? []) params.append("session_ids", id);
+    if (options.start_date) params.set("start_date", options.start_date);
+    if (options.end_date) params.set("end_date", options.end_date);
+    if (options.role) params.set("role", options.role);
+    if (options.limit) params.set("limit", String(options.limit));
+    return this.fetchApi<SessionSearchResponse>(bankApi(bankId, `/sessions/search?${params}`));
+  }
+
+  /** Change a session's flags. */
+  async updateSession(bankId: string, sessionId: string, flags: SessionFlags) {
+    return this.fetchApi<SessionSummary>(
+      bankApi(bankId, `/sessions/${encodeURIComponent(sessionId)}`),
+      {
+        method: "PATCH",
+        body: JSON.stringify(flags),
+      }
+    );
+  }
+
+  async getSession(bankId: string, sessionId: string) {
+    return this.fetchApi<SessionDetail>(
+      bankApi(bankId, `/sessions/${encodeURIComponent(sessionId)}`),
+      undefined,
+      { suppressErrorToast: true }
+    );
+  }
+
   /**
    * Reprocess a document (re-run retain with existing content)
    */
@@ -1320,6 +1677,35 @@ export class ControlPlaneClient {
       memory_units_deleted: number;
     }>(documentApi(documentId, bankId), {
       method: "DELETE",
+    });
+  }
+
+  /**
+   * Delete every document matching a filter, or with `dry_run` only count what would go
+   */
+  async deleteDocuments(
+    bankId: string,
+    body: {
+      document_ids?: string[];
+      id_prefix?: string;
+      tags?: string[];
+      tags_match?: "any" | "all" | "any_strict" | "all_strict" | "exact";
+      metadata?: Record<string, string>;
+      dry_run?: boolean;
+    }
+  ) {
+    return this.fetchApi<{
+      dry_run: boolean;
+      counts: {
+        documents: number;
+        memory_units: number;
+        observations: number;
+        sources_requeued: number;
+      } | null;
+      operation_id: string | null;
+    }>(`/api/documents/delete?bank_id=${encodeURIComponent(bankId)}`, {
+      method: "POST",
+      body: JSON.stringify(body),
     });
   }
 
@@ -1775,6 +2161,8 @@ export class ControlPlaneClient {
       operation_type: string | null;
       created_at: string | null;
       updated_at: string | null;
+      /** When a worker picked it up (last attempt); a parent batch takes its first sub-batch's. */
+      started_at?: string | null;
       completed_at: string | null;
       error_message: string | null;
       next_retry_at?: string | null;
@@ -2865,6 +3253,8 @@ export class ControlPlaneClient {
       trace_id?: string;
       document_id?: string;
       memory_id?: string;
+      operation_id?: string;
+      otel_trace_id?: string;
       group?: boolean;
       start_date?: string;
       end_date?: string;
@@ -2881,6 +3271,8 @@ export class ControlPlaneClient {
     if (options?.trace_id) params.append("trace_id", options.trace_id);
     if (options?.document_id) params.append("document_id", options.document_id);
     if (options?.memory_id) params.append("memory_id", options.memory_id);
+    if (options?.operation_id) params.append("operation_id", options.operation_id);
+    if (options?.otel_trace_id) params.append("otel_trace_id", options.otel_trace_id);
     if (options?.group) params.append("group", "true");
     if (options?.start_date) params.append("start_date", options.start_date);
     if (options?.end_date) params.append("end_date", options.end_date);
@@ -2889,6 +3281,13 @@ export class ControlPlaneClient {
     const query = params.toString();
     return this.fetchApi<LLMRequestsResponse>(
       bankApi(bankId, `/llm-requests${query ? `?${query}` : ""}`)
+    );
+  }
+
+  /** One traced LLM request with its full input and output (the list returns only previews). */
+  async getLLMRequest(bankId: string, requestId: string): Promise<LLMRequestEntry> {
+    return this.fetchApi<LLMRequestEntry>(
+      bankApi(bankId, `/llm-requests/${encodeURIComponent(requestId)}`)
     );
   }
 

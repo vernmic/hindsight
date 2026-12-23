@@ -55,7 +55,7 @@ HINDSIGHT_API_LLM_REQUEST_UNMATCHED=deny
 # The server's own LLM — here a gateway that the key-only routes reuse.
 HINDSIGHT_API_LLM_PROVIDER=openai
 HINDSIGHT_API_LLM_BASE_URL=https://gateway.internal/v1
-HINDSIGHT_API_LLM_MODEL=gpt-4o-mini
+HINDSIGHT_API_LLM_MODEL=gpt-6-luna
 HINDSIGHT_API_LLM_API_KEY=sk-server-key
 ```
 
@@ -103,7 +103,7 @@ have its calls billed to Acme's key:
 ### Limits
 
 These come from the extension slot, not from this extension — see
-[LLMRequestExtension](https://hindsight.vectorize.io/developer/extensions#llmrequestextension):
+[LLMRequestExtension](https://hindsight.ai/oss/developer/extensions#llmrequestextension):
 
 - A key or headers on the server's own LLM work with OpenAI-compatible endpoints,
   `anthropic` and `litellm`; for other providers, route to a whole `llm` instead.

@@ -152,12 +152,13 @@ Run `hindsight-embed configure` for a guided setup that saves to `~/.hindsight/e
 | `HINDSIGHT_EMBED_PROFILE` | Profile name to use (overrides active profile) | None (uses default profile) |
 | `HINDSIGHT_API_LLM_API_KEY` | LLM API key (or use `OPENAI_API_KEY`); required only when the selected provider uses an API key | Provider-dependent |
 | `HINDSIGHT_API_LLM_PROVIDER` | LLM provider (`openai`, `groq`, `gemini`, `ollama`, `github-copilot`) | `openai` |
-| `HINDSIGHT_API_LLM_MODEL` | LLM model | `gpt-4o-mini` |
+| `HINDSIGHT_API_LLM_MODEL` | LLM model | `gpt-6-luna` |
 | `HINDSIGHT_EMBED_API_URL` | Use external API server instead of starting local daemon | None (starts local daemon) |
 | `HINDSIGHT_EMBED_API_TOKEN` | Authentication token for external API (sent as Bearer token) | None |
 | `HINDSIGHT_EMBED_API_DATABASE_URL` | Database URL for daemon (`HINDSIGHT_API_DATABASE_URL` is used when this is unset) | `pg0://hindsight-embed` |
 | `HINDSIGHT_EMBED_DAEMON_LOG_MAX_BYTES` | Rotate the daemon log at startup at this size; `0` disables rotation | `10485760` (10 MiB) |
 | `HINDSIGHT_EMBED_DAEMON_LOG_BACKUP_COUNT` | Retained backups; `0` truncates a full log at startup | `3` |
+| `HINDSIGHT_EMBED_UI_STARTUP_TIMEOUT` | Longest `ui start` waits for the UI to answer, in seconds. It fails sooner if the UI process exits. The first start downloads the UI package (~80 MB) | `600` |
 
 The size is checked only when a daemon starts, so a single uninterrupted run is never truncated and can
 grow past `MAX_BYTES` — and at the next start that whole file is kept as the first backup. Retained size
@@ -201,7 +202,7 @@ When you run `hindsight-embed configure` without specifying a profile, it config
 hindsight-embed configure --profile my-app \
   --env HINDSIGHT_API_LLM_PROVIDER=openai \
   --env HINDSIGHT_API_LLM_API_KEY=sk-xxx \
-  --env HINDSIGHT_API_LLM_MODEL=gpt-4o-mini
+  --env HINDSIGHT_API_LLM_MODEL=gpt-6-luna
 
 # Create a profile interactively
 hindsight-embed configure --profile staging
@@ -268,7 +269,7 @@ hindsight-embed profile delete my-app
 This CLI is designed to work with AI coding assistants like Claude Code, Cursor, and Windsurf. Install the Hindsight skill:
 
 ```bash
-curl -fsSL https://hindsight.vectorize.io/get-skill | bash
+curl -fsSL https://hindsight.ai/oss/get-skill | bash
 ```
 
 This will configure the LLM provider and install the skill to your assistant's skills directory.

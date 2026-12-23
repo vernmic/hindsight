@@ -22,12 +22,14 @@ import logging
 import random
 import sys
 import tempfile
+import threading
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
 from typing import IO, TYPE_CHECKING, Any, Literal, NoReturn, ParamSpec, TypeVar, cast
 
@@ -35,6 +37,13 @@ import asyncpg
 import numpy as np
 from pydantic import TypeAdapter, ValidationError
 
+from .._pg_extensions import (
+    MANAGED_EXTENSIONS,
+    STRANDED_EXTENSION_SCHEMAS_SQL,
+    VCHORD_SEARCH_SCHEMAS,
+    vchord_search_path,
+)
+from .._text_search import text_search_index_name
 from .._vector_index import (
     ann_search_tuning_settings,
     configured_vector_extension,
@@ -52,7 +61,7 @@ from ..config import (
     DEFAULT_STORE_DOCUMENT_TEXT,
     ENV_MODEL_INIT_TIMEOUT,
     LLM_STRATEGY_METADATA,
-    SYSTEM_ONE_DECISION_MODEL_PROVIDERS,
+    REFLECT_DECISION_MODEL_PROVIDERS,
     ConfigLike,
     HindsightConfig,
     LLMMemberConfig,
@@ -105,7 +114,7 @@ from ..metrics import get_metrics_collector
 from ..schema_context import _current_bank_id, _current_schema, get_current_schema
 from ..tracing import create_operation_span, extract_task_trace_context, inject_task_trace_context
 from ..utils import mask_network_location
-from ..worker.backpressure import RATE_LIMIT_DEFERRED_TASKS, is_store_backpressure, is_upstream_rate_limit
+from ..worker.backpressure import is_store_backpressure
 from ..worker.exceptions import DeferOperation, RetryTaskAt, format_task_error
 from ..worker.stage import set_stage
 from .audit import AuditLogger, audit_context
@@ -538,6 +547,18 @@ class _LlmProbeOutcome:
 
 
 @dataclass(frozen=True)
+class MemoryUnitsLookup:
+    """Memory units fetched by id (#6863): each found one keyed by its id, plus the ids not returned.
+
+    ``missing`` mixes ids that do not exist with ids outside the caller's tag scope, the
+    same way the single-memory read answers 404 for both.
+    """
+
+    items: dict[str, dict[str, Any]]
+    missing: list[str]
+
+
+@dataclass(frozen=True)
 class MentalModelPage:
     """One page of mental models plus the number of models the filter matches.
 
@@ -700,7 +721,7 @@ from .embeddings import (
 )
 from .interface import BankConfigState, BankTemplateImportWrite, MemoryEngineInterface
 from .memories import sql_memories
-from .memories.base import StatsSummaryAggregates
+from .memories.base import DocumentSelector, DocumentsSourceUnits, StatsSummaryAggregates
 from .memories.base import watermark_may_postdate as _may_need_refresh
 from .page_markdown import EMPTY_PAGE_NOTICE
 from .schema import _is_oracle, fq_table
@@ -763,7 +784,6 @@ from .reflect import (
     ReflectToolTokenLimits,
     run_reflect_agent,
 )
-from .reflect.models import StructuredOutputResult
 from .reflect.retractions import (
     RetractedGrounding,
     based_on_fact_ids,
@@ -786,15 +806,20 @@ from .remote_retry import is_transient_remote_error, status_code_of
 from .response_models import (
     DIRECTIVE_PRIORITY_MAX,
     DIRECTIVE_PRIORITY_MIN,
+    MAX_MEMORY_IDS_PER_INVALIDATE,
     VALID_RECALL_FACT_TYPES,
     Budget,
     ConsolidationStrategiesPreview,
+    DocumentDeleteCounts,
     DryRunExtractionResult,
     EntityState,
     KnowledgeDocumentHit,
     LLMCallTrace,
     MemoryFact,
+    MemoryInvalidateResult,
+    MemoryInvalidateStatus,
     MinScores,
+    PageSearchScores,
     RecallScores,
     ReflectResult,
     TemporalWindow,
@@ -817,6 +842,7 @@ from .retain.embedding_processing import format_readable_date
 from .retain.embedding_utils import EmbeddingsUnavailableError
 from .retain.fact_storage import _normalize_scopes
 from .retain.fold import FoldMemberRef
+from .retain.scan import reads_whole_document
 from .retain.types import RetainBatchResult, RetainContentDict, merge_processed_content_tokens
 from .search.reranking import CrossEncoderReranker, apply_combined_scoring
 from .search.tag_resolution import MAX_VOCABULARY, TagResolutionError, needs_resolution, resolve_tag_groups
@@ -1375,17 +1401,28 @@ class ScreenedDocumentBody:
     content_hash: str
 
 
-def _screen_document_body(body: str, config: HindsightConfig) -> ScreenedDocumentBody:
+def _screen_document_body(
+    body: str, config: HindsightConfig, *, append_base: str | None = None
+) -> ScreenedDocumentBody:
     """Memory Defense screen one document body and hash what screening produced.
 
     The hash is of the REDACTED text, because that is what gets written — a hash taken
     before redaction would describe a document that was never stored, and every ownership
-    check against it would miss. Callers cache by body; this does no caching of its own.
+    check against it would miss. Callers cache by (base, body); this does no caching of its own.
+
+    For an append, ``body`` is only the new tail and ``append_base`` the stored document it
+    extends. Only the tail is redacted, then joined onto the base. Redacting the joined body
+    also rewrote the stored part whenever it held something the policy matches (stored before
+    the policy was on, say), so the result no longer extended the stored document, the append
+    guard refused it, and the new content was lost (#7269). The stored part is left alone, as
+    an unsplit append leaves it.
     """
     from .retain.fact_extraction import _sanitize_text
-    from .retain.orchestrator import redact_document_body
+    from .retain.orchestrator import append_document_body, redact_document_body
 
     redacted = redact_document_body(body, config)
+    if append_base:
+        redacted = append_document_body(append_base, redacted)
     sanitized = _sanitize_text(redacted) or ""
     return ScreenedDocumentBody(text=redacted, content_hash=_sha256_windowed(sanitized))
 
@@ -1421,11 +1458,14 @@ class _RawSubBatch:
 
     contents: list[RetainContentDict]
     origins: list[int]
-    # The COMPLETE document this slice belongs to — not the slice, and for an append not the
-    # incoming tail either, but the body the retain will produce (stored base + tail). It is
-    # what lands in `documents.original_text`; anything smaller truncates it (#3989).
-    full_document_body: str | None
+    # The whole item this slice was cut from — not the slice. For an append it is only the
+    # incoming tail; the body that lands in `documents.original_text` is `append_base` with
+    # that tail on it, joined after screening (see `_screen_document_body`). Reporting the
+    # tail alone as the document truncated it (#3989).
+    item_body: str | None
     chunk_count: int
+    # The stored document an append extends, or None when the item is the whole document.
+    append_base: str | None = None
 
 
 def _iter_raw_sub_batches(
@@ -1452,7 +1492,6 @@ def _iter_raw_sub_batches(
     already passed.
     """
     from .retain import fact_extraction
-    from .retain.orchestrator import append_document_body
 
     def _chunks_of(text: str) -> Iterator[str]:
         return fact_extraction.iter_chunks(
@@ -1474,7 +1513,7 @@ def _iter_raw_sub_batches(
         flushed = _RawSubBatch(
             contents=current_batch,
             origins=current_batch_origins,
-            full_document_body=None,
+            item_body=None,
             chunk_count=current_batch_chunks,
         )
         current_batch = []
@@ -1511,19 +1550,17 @@ def _iter_raw_sub_batches(
             # cannot advance), so retrying costs a full scan per run. One miss settles it; the
             # rejoin is what handles those shapes anyway.
             span_locatable = True
-            # What every slice of this item reports as the document's body — it is what lands in
+            # Every slice of this item reports the document's body, and that body lands in
             # `documents.original_text`. For a replace the item IS the document. For an APPEND it
             # is only the new tail, and the body the retain actually produces is the stored
             # document with that tail on it (orchestrator.retain_batch prepends it). Reporting the
             # tail alone truncated the document to it: every earlier turn vanished from
             # `original_text`, and the NEXT append then diffed against the truncated body and
-            # tombstoned the facts of the content it no longer contained (#3989).
+            # tombstoned the facts of the content it no longer contained (#3989). The base rides
+            # along separately so screening can redact the tail alone before joining (#7269).
             _append_base = (append_base_text or {}).get(str(item.get("document_id") or ""))
-            full_document_body = (
-                append_document_body(_append_base, content_str)
-                if _append_base and item.get("update_mode") == "append"
-                else content_str
-            )
+            if item.get("update_mode") != "append":
+                _append_base = None
             for run in _pack_native_chunks(_chunks_of(content_str), tokens_per_batch):
                 # Prefer the ORIGINAL span over a guessed rejoin: it carries whatever separators
                 # the document actually used, so it reconstructs runs the guessing cannot. Verified
@@ -1552,8 +1589,9 @@ def _iter_raw_sub_batches(
                     yield _RawSubBatch(
                         contents=[chunk_item],
                         origins=[original_idx],
-                        full_document_body=full_document_body,
+                        item_body=content_str,
                         chunk_count=slice_chunk_count,
+                        append_base=_append_base,
                     )
             continue
 
@@ -1587,14 +1625,15 @@ def iter_sub_batches(
     document body (cached, so an oversized item's identical body is screened once however
     many slices it produced — issue #3282), and ``is_last``, from a one-item lookahead.
     """
-    screened: dict[str, ScreenedDocumentBody] = {}
+    screened: dict[tuple[str | None, str], ScreenedDocumentBody] = {}
 
-    def _screen(body: str | None) -> ScreenedDocumentBody | None:
-        if body is None:
+    def _screen(raw: _RawSubBatch) -> ScreenedDocumentBody | None:
+        if raw.item_body is None:
             return None
-        if body not in screened:
-            screened[body] = _screen_document_body(body, config)
-        return screened[body]
+        key = (raw.append_base, raw.item_body)
+        if key not in screened:
+            screened[key] = _screen_document_body(raw.item_body, config, append_base=raw.append_base)
+        return screened[key]
 
     index = 0
     held: _RawSubBatch | None = None
@@ -1611,7 +1650,7 @@ def iter_sub_batches(
             yield _SubBatch(
                 contents=held.contents,
                 origins=held.origins,
-                document_body=_screen(held.full_document_body),
+                document_body=_screen(held),
                 chunk_count=held.chunk_count,
                 index=index,
                 is_last=False,
@@ -1622,7 +1661,7 @@ def iter_sub_batches(
         yield _SubBatch(
             contents=held.contents,
             origins=held.origins,
-            document_body=_screen(held.full_document_body),
+            document_body=_screen(held),
             chunk_count=held.chunk_count,
             index=index,
             is_last=True,
@@ -1731,6 +1770,47 @@ def _entity_map_from_results(
     return out
 
 
+def _slot_supports_vision(
+    override: bool | None, llm: "LLMConfig | MultiLLMProvider | ConfiguredLLMProvider"
+) -> bool | None:
+    """Whether images may go to the LLM of one slot: its own setting (HINDSIGHT_API_VLM_VISION,
+    HINDSIGHT_API_REFLECT_LLM_VISION) if set, else the LLM's answer, which applies the global
+    HINDSIGHT_API_LLM_VISION. Per slot, because the global one turned images on for a vision
+    model behind a gateway and so also sent them to a text-only reflect model (#7069)."""
+    return override if override is not None else llm.supports_vision()
+
+
+# Observations whose entities the observation tree resolves per query.
+_OBSERVATION_TREE_ENTITY_PAGE = 5000
+
+
+def _build_observation_tree_from_units(
+    units: "list[StoredMemory]",
+    entity_map: dict[str, list[dict[str, str]]],
+    bank_id: str,
+    tz: tzinfo,
+    stop: threading.Event,
+) -> "TreeFolder":
+    """The observation tree of ``units``. CPU only, so callers run it off the event loop."""
+    from .observation_tree import TreeObservation, build_observation_tree
+
+    observations = [
+        TreeObservation(
+            id=u.unit_id,
+            text=u.text,
+            proof_count=u.proof_count or 1,
+            entities=[e["canonical_name"] for e in entity_map.get(u.unit_id, [])],
+            occurred_start=u.occurred_start,
+            occurred_end=u.occurred_end,
+            mentioned_at=u.mentioned_at,
+            updated_at=u.updated_at,
+            tags=list(u.tags or []),
+        )
+        for u in units
+    ]
+    return build_observation_tree(observations, bank_id, tz, stop)
+
+
 def _is_foreign_key_violation(e: Exception) -> bool:
     """Return True for a foreign-key violation on either dialect.
 
@@ -1758,8 +1838,56 @@ _TASKS_BOUND_TO_BANK = frozenset(
         "consolidation",
         "graph_maintenance",
         "refresh_mental_model",
+        "delete_documents",
     }
 )
+
+#: Documents per transaction in a bulk document delete. Large enough that the per-transaction
+#: cost (bank lock, sweep, links delete) is shared by many documents, small enough that one
+#: transaction holds its locks for about a second on a bank whose documents carry thousands of
+#: links each (#6979 measured ~1.7k links per document), so retains into the bank keep moving.
+BULK_DOCUMENT_DELETE_BATCH = 100
+
+
+@dataclass
+class _DocumentDeleteTally:
+    """A bulk document delete's counts across every batch. Distinct ids, not per-batch sums:
+    an observation fed by two selected documents counts once however the batches split them,
+    and a fact that a removed observation leaves behind counts as requeued only if it is not
+    itself being deleted — even when an earlier batch reset it before a later one deleted it."""
+
+    documents: int = 0
+    memory_units: int = 0
+    observation_ids: set[str] = field(default_factory=set)
+    deleted_sources: set[str] = field(default_factory=set)
+    co_sources: set[str] = field(default_factory=set)
+
+    def add(self, *, documents: int, units: DocumentsSourceUnits, observations: "list[StoredMemory]") -> None:
+        self.documents += documents
+        self.memory_units += units.units_count
+        self.deleted_sources.update(units.unit_ids)
+        for obs in observations:
+            self.observation_ids.add(obs.unit_id)
+            self.co_sources.update(str(s) for s in obs.source_memory_ids)
+
+    def counts(self) -> DocumentDeleteCounts:
+        return DocumentDeleteCounts(
+            documents=self.documents,
+            memory_units=self.memory_units,
+            observations=len(self.observation_ids),
+            sources_requeued=len(self.co_sources - self.deleted_sources),
+        )
+
+
+@dataclass
+class _DeletedDocumentBatch:
+    """What one batch of a bulk document delete removed, read inside its transaction."""
+
+    deleted_ids: list[str]
+    units: DocumentsSourceUnits
+    observations: "list[StoredMemory]"
+    invalidated_observations: int
+    orphaned_files: list[str]
 
 
 def _is_non_retryable_task_error(e: Exception) -> bool:
@@ -1773,6 +1901,10 @@ def _is_non_retryable_task_error(e: Exception) -> bool:
     # retry_count=0 and dropped the content silently (issue #4453).
     if _is_foreign_key_violation(e):
         return False
+    # Imported here, not at module level: the transfer package is loaded lazily throughout
+    # this module, and this only runs once a task has already failed.
+    from .transfer.importer import BankRestoreRefusedError
+
     return (
         isinstance(e, InvalidRetainRequestError)
         or isinstance(e, asyncpg.exceptions.IntegrityConstraintViolationError)
@@ -1790,6 +1922,9 @@ def _is_non_retryable_task_error(e: Exception) -> bool:
         # An operation validator rejected the refresh's document and did not ask
         # for another run (#5970).
         or (isinstance(e, MentalModelRefreshError) and not e.retryable)
+        # A whole-bank restore refused its target: it exists, another restore created it
+        # first, or the archive has no bank row. A rerun finds the same and refuses again.
+        or isinstance(e, BankRestoreRefusedError)
     )
 
 
@@ -1896,7 +2031,7 @@ def _check_directive_priority(priority: int) -> None:
 #: timestamp — the two must not compare equal or a reconcile would skip a genuinely missing entry.
 _MISSING_FROM_INDEX = object()
 
-from .db_utils import acquire_with_retry, retry_with_backoff, use_or_acquire
+from .db_utils import acquire_with_retry, escape_like, retry_with_backoff, use_or_acquire
 from .storage import bank_storage_prefix
 
 
@@ -2106,6 +2241,23 @@ class _DeltaGate:
     @property
     def memories_kept(self) -> int:
         return sum(len(v) for k, v in self.kept.items() if k != "directives")
+
+
+def _cap_below_open_writes(newest_seen: datetime, open_writes_floor: datetime | None) -> datetime:
+    """The watermark to save: the newest memory seen, kept strictly below ``open_writes_floor``.
+
+    Saving the newest row seen (#2878) still drops a write that started before it but
+    committed after the refresh read: its ``updated_at`` is older than the saved
+    watermark, and the next delta only reads rows newer than that (#7477). Keeping the
+    watermark below the start of the oldest still-open write means it is always read
+    next time. A fixed margin off the clock was rejected in #2878 because it keeps
+    re-reading the newest facts on every tick; this one only holds back while a write
+    is actually open. One microsecond is Postgres' timestamp resolution, so the write
+    stamped at the floor stays strictly newer than the watermark.
+    """
+    if open_writes_floor is None or open_writes_floor > newest_seen:
+        return newest_seen
+    return open_writes_floor - timedelta(microseconds=1)
 
 
 @dataclass(frozen=True)
@@ -2802,20 +2954,13 @@ def _assemble_graph_data(
         for source_id in unit["source_memory_ids"] or ():
             source_to_observations.setdefault(source_id, []).append(unit["id"])
 
-    # Build entity mapping
+    # Build entity mapping. An observation's rows are already its inherited ones: the store
+    # resolves them (`graph_entity_rows`), keeping only sources inside the observation's scope.
+    # This used to copy every source's entities here, which named a private source's entities
+    # on a company observation (#7380); the source rows alone can't tell which are in scope.
     entity_map: dict[Any, list[str]] = {}
     for row in unit_entities:
         entity_map.setdefault(row["unit_id"], []).append(row["canonical_name"])
-
-    # For observations, inherit entities from source memories
-    for unit in units:
-        if unit["source_memory_ids"] and unit["id"] not in entity_map:
-            source_entities = [
-                name for source_id in unit["source_memory_ids"] for name in entity_map.get(source_id, ())
-            ]
-            if source_entities:
-                # Deduplicate while preserving order
-                entity_map[unit["id"]] = list(dict.fromkeys(source_entities))
 
     def direct_links() -> Iterator[dict[str, Any]]:
         for link in links:
@@ -3104,6 +3249,8 @@ class MemoryEngine(MemoryEngineInterface):
         memory_llm_base_url = memory_llm_base_url or config.get_llm_base_url() or None
         # Track pg0 instance (if used)
         self._pg0: EmbeddedPostgres | None = None
+        # The in-flight pg0 start during initialize(), so a failed startup can wait for it.
+        self._pg0_starting: asyncio.Future[None] | None = None
         # The knowledge-bank service, created on first use (knowledge/service.py get_knowledge_service).
         self._knowledge_service: KnowledgeService | None = None
 
@@ -3116,6 +3263,7 @@ class MemoryEngine(MemoryEngineInterface):
         self._pg0_port = _parsed_pg0.port
         self._pg0_username = _parsed_pg0.username
         self._pg0_password = _parsed_pg0.password
+        self._pg0_data_dir = _parsed_pg0.data_dir
         self._pg0_config = _parsed_pg0.config
         if self._use_pg0:
             self.db_url = None
@@ -3144,6 +3292,12 @@ class MemoryEngine(MemoryEngineInterface):
             config.read_database_url if self._database_backend_type == "postgresql" else None
         )
         self._initialized = False
+        # One observation-tree build per bank at a time (see get_observation_tree), keyed by the
+        # running loop too: an asyncio.Lock binds to the loop that first waits on it, and this engine
+        # can be driven from more than one. Weak values: a lock goes away with its last build.
+        self._observation_tree_locks: weakref.WeakValueDictionary[
+            tuple[asyncio.AbstractEventLoop, str], asyncio.Lock
+        ] = weakref.WeakValueDictionary()
         self._pool_min_size = pool_min_size if pool_min_size is not None else config.db_pool_min_size
         self._pool_max_size = pool_max_size if pool_max_size is not None else config.db_pool_max_size
         self._read_pool_min_size = config.read_db_pool_min_size
@@ -3378,30 +3532,33 @@ class MemoryEngine(MemoryEngineInterface):
             else:
                 reflect_base_url = ""
 
-        _reflect_base_llm = LLMConfig(
-            provider=reflect_provider,
-            api_key=reflect_api_key,
-            base_url=reflect_base_url,
-            model=reflect_model,
-            reasoning_effort=config.reflect_llm_reasoning_effort or config.llm_reasoning_effort,
-            extra_body=config.reflect_llm_extra_body or config.llm_extra_body,
-            default_headers=config.llm_default_headers,
-            cache_affinity=config.reflect_llm_cache_affinity or config.llm_cache_affinity,
-            ollama_num_ctx=config.llm_ollama_num_ctx,
-            litellmrouter_config=config.reflect_llm_litellmrouter_config or config.llm_litellmrouter_config,
-            bedrock_service_tier=config.llm_bedrock_service_tier,
-            structured_output_in_prompt=config.llm_structured_output_in_prompt,
-            gemini_service_tier=config.llm_gemini_service_tier,
-            groq_service_tier=config.llm_groq_service_tier,
-            openai_service_tier=config.llm_openai_service_tier,
-            gemini_safety_settings=_llm_gemini_safety_settings,
-            prompt_cache_enabled=config.llm_prompt_cache_enabled,
-            codex_home=config.llm_codex_home,
-            vertexai_project_id=config.llm_vertexai_project_id,
-            vertexai_region=config.llm_vertexai_region,
-            vertexai_service_account_key=config.llm_vertexai_service_account_key,
-            **reflect_call_defaults.as_kwargs(),
-        )
+        def _reflect_llm(model: str, extra_body: dict[str, Any] | None) -> LLMConfig:
+            return LLMConfig(
+                provider=reflect_provider,
+                api_key=reflect_api_key,
+                base_url=reflect_base_url,
+                model=model,
+                reasoning_effort=config.reflect_llm_reasoning_effort or config.llm_reasoning_effort,
+                extra_body=extra_body,
+                default_headers=config.llm_default_headers,
+                cache_affinity=config.reflect_llm_cache_affinity or config.llm_cache_affinity,
+                ollama_num_ctx=config.llm_ollama_num_ctx,
+                litellmrouter_config=config.reflect_llm_litellmrouter_config or config.llm_litellmrouter_config,
+                bedrock_service_tier=config.llm_bedrock_service_tier,
+                structured_output_in_prompt=config.llm_structured_output_in_prompt,
+                gemini_service_tier=config.llm_gemini_service_tier,
+                groq_service_tier=config.llm_groq_service_tier,
+                openai_service_tier=config.llm_openai_service_tier,
+                gemini_safety_settings=_llm_gemini_safety_settings,
+                prompt_cache_enabled=config.llm_prompt_cache_enabled,
+                codex_home=config.llm_codex_home,
+                vertexai_project_id=config.llm_vertexai_project_id,
+                vertexai_region=config.llm_vertexai_region,
+                vertexai_service_account_key=config.llm_vertexai_service_account_key,
+                **reflect_call_defaults.as_kwargs(),
+            )
+
+        _reflect_base_llm = _reflect_llm(reflect_model, config.reflect_llm_extra_body or config.llm_extra_body)
         self._reflect_llm_config = _build_llm(_reflect_base_llm, config, "reflect_", reflect_call_defaults)
         self._reflect_llm_config_at_init = self._reflect_llm_config
 
@@ -3553,6 +3710,12 @@ class MemoryEngine(MemoryEngineInterface):
                 schema_getter=get_current_schema,
             )
 
+        # Live conversations a client streams in, and the memory watcher that follows them. Imported
+        # here: at module level it closes an import cycle through hindsight_api.extensions.
+        from .sessions import SessionService
+
+        self.sessions = SessionService(self)
+
         # Audit logger for feature usage tracking
         config = get_config()
         from ..config import _get_raw_config
@@ -3568,7 +3731,7 @@ class MemoryEngine(MemoryEngineInterface):
             bank_enabled_resolver=self._resolve_bank_audit_enabled,
         )
 
-        # Per-bank LLM request tracer (disabled by default). Registered as a
+        # Per-bank LLM request tracer (on by default). Registered as a
         # GenAI span recorder so it captures the same record_llm_call(...) events
         # providers already emit, alongside the OpenTelemetry exporter.
         self._llm_recorder = LLMTraceRecorder(
@@ -3578,6 +3741,7 @@ class MemoryEngine(MemoryEngineInterface):
             allowed_scopes=config.llm_trace_scopes,
             excluded_scopes=config.llm_trace_exclude_scopes,
             max_chars=config.llm_trace_max_chars,
+            metadata_only=config.llm_trace_detail == "metadata",
         )
         from ..tracing import register_span_recorder
 
@@ -4565,6 +4729,32 @@ class MemoryEngine(MemoryEngineInterface):
                 purged += 1
         return purged
 
+    async def _submitted_operation_ids(self, operation_ids: list[str]) -> list[str]:
+        """The ids the callers of these queued retains were given, in the same order.
+
+        An async retain answers with its parent operation while its children do the work, so a
+        child is known to the caller by its parent's id. A retain without a parent (a converted
+        file) keeps its own. The parent is read from the child's ``result_metadata``, so retains
+        queued before this fix resolve too.
+        """
+        if not operation_ids:
+            return []
+        backend = await self._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            # `= ANY($1)` is portable: the Oracle connection rewrites it into an IN list of RAW binds.
+            rows = await conn.fetch(
+                f"SELECT operation_id, result_metadata FROM {fq_table('async_operations')} WHERE operation_id = ANY($1)",
+                list({uuid.UUID(operation_id) for operation_id in operation_ids}),
+            )
+            # Keyed by UUID, not string: Postgres and Oracle hand the column back in different shapes.
+            parents = {
+                uuid.UUID(str(row["operation_id"])): (conn.parse_json(row["result_metadata"]) or {}).get(
+                    "parent_operation_id"
+                )
+                for row in rows
+            }
+        return [parents.get(uuid.UUID(operation_id)) or operation_id for operation_id in operation_ids]
+
     async def _handle_batch_retain(self, task_dict: dict[str, Any]):
         """
         Handler for batch retain tasks.
@@ -4606,12 +4796,13 @@ class MemoryEngine(MemoryEngineInterface):
             newer = await self._supersede_by_newer_retain_of_same_document(operation_id)
             if newer:
                 # A replace carries the whole document, so one SENT later and already finished holds
-                # a newer version. This one can only reach here after it by being retried: the claim
-                # predicate runs a document's retains in submission order, but a peer waiting out
-                # its retry delay does not hold the line. Running it would roll the document back
-                # and re-extract the older body (#6763). The orchestrator's own stale check cannot
-                # see this: it compares against when this run STARTED, which is after the newer
-                # version committed. Checked before `retain_batch_async` on purpose: nothing runs,
+                # a newer version. The claim predicate runs a document's queued retains in
+                # submission order, and since #7449 a peer waiting out its retry delay holds the
+                # line too (before that, the retried older version reached here after the newer one,
+                # #6763). A synchronous replace still skips the queue, so a newer one can land while
+                # this one waits. Running it would roll the document back and re-extract the older
+                # body. The orchestrator's own stale check cannot see this: it compares against when
+                # this run STARTED, which is after the newer version committed. Checked before `retain_batch_async` on purpose: nothing runs,
                 # so the retain's validator hooks and its retain.completed event (written only with
                 # stored memories, like the orchestrator's stale skip) have nothing to report.
                 logger.info(
@@ -4619,6 +4810,27 @@ class MemoryEngine(MemoryEngineInterface):
                     f"retain {newer}, sent after it, already replaced the document"
                 )
                 return
+        # Present when the claim folded other queued retains for this document into this task;
+        # drives one post-retain hook and one retain.completed event per member.
+        fold_members = FoldMemberRef.list_from_payload(task_dict.get("_fold_members"))
+        # The queued operation behind each item: a fold's items come from several, in member order.
+        item_operation_ids = (
+            [member.operation_id for member in fold_members for _ in range(member.items_count)]
+            if fold_members
+            else [operation_id] * len(contents)
+            if operation_id
+            else []
+        )
+        if item_operation_ids:
+            # An append knows which operation queued it, so that running the operation again does
+            # not append the same text twice (#7444).
+            contents = [
+                {**item, "append_operation_id": item_operation_id} if item.get("update_mode") == "append" else item
+                for item, item_operation_id in zip(contents, item_operation_ids, strict=True)
+            ]
+        # The caller of an async retain was given its parent operation's id, not the id of the child
+        # that runs here, so retain.completed must carry the parent's (#7447).
+        submitted_ids = await self._submitted_operation_ids(item_operation_ids)
         await self.retain_batch_async(
             bank_id=bank_id,
             contents=contents,
@@ -4626,13 +4838,13 @@ class MemoryEngine(MemoryEngineInterface):
             request_context=context,
             operation_id=operation_id,
             strategy=strategy,
-            # Present when the claim folded other queued retains for this
-            # document into this task; drives one post-retain hook per member.
-            fold_members=FoldMemberRef.list_from_payload(task_dict.get("_fold_members")),
+            fold_members=fold_members,
             outbox_callback_factory=self._build_retain_outbox_callback_factory(
                 bank_id=bank_id,
-                operation_id=operation_id,
+                operation_id=submitted_ids[0] if submitted_ids else operation_id,
                 schema=_current_schema.get(),
+                # A fold holds a single document, so its factory call gets every item, in this order.
+                item_operation_ids=submitted_ids if fold_members else None,
             ),
         )
 
@@ -4908,15 +5120,18 @@ class MemoryEngine(MemoryEngineInterface):
             retry_count=task_dict.get("_retry_count", 0),
             operation_id=task_dict.get("_operation_id"),
         )
-        result = await run_consolidation_job(
-            memory_engine=self,
-            bank_id=bank_id,
-            request_context=internal_context,
-            operation_id=task_dict.get("operation_id"),
-            observation_scopes=task_dict.get("observation_scopes"),
-            pending_refresh_tags=task_dict.get("pending_refresh_tags"),
-            caller_requested=task_dict.get("caller_requested", False),
-        )
+        # Same span as the direct run_consolidation path, so a queued
+        # consolidation exports a trace and its model calls carry its id.
+        with create_operation_span("consolidation", bank_id):
+            result = await run_consolidation_job(
+                memory_engine=self,
+                bank_id=bank_id,
+                request_context=internal_context,
+                operation_id=task_dict.get("operation_id"),
+                observation_scopes=task_dict.get("observation_scopes"),
+                pending_refresh_tags=task_dict.get("pending_refresh_tags"),
+                caller_requested=task_dict.get("caller_requested", False),
+            )
 
         logger.info(f"[CONSOLIDATION] bank={bank_id} completed: {result.get('memories_processed', 0)} processed")
 
@@ -5127,9 +5342,10 @@ class MemoryEngine(MemoryEngineInterface):
             # row except the prose error_message (#3274).
             await self._write_refresh_failure_metadata(task_dict.get("operation_id"), e)
             raise
-        except (OperationCancelledError, ProviderRateLimitResetError):
-            # Not a failed refresh: the caller went away, or the provider said when its
-            # quota reopens and the worker parks the operation until then. Neither
+        except (OperationCancelledError, ProviderRateLimitResetError, DeferOperation):
+            # Not a failed refresh: the caller went away, the provider said when its
+            # quota reopens and the worker parks the operation until then, or the page
+            # changed under the refresh and it reruns on the new content (#7454). Neither
             # records an outcome or history, exactly like the deferral above — and
             # neither may pause automatic refresh (#5394).
             raise
@@ -5156,9 +5372,6 @@ class MemoryEngine(MemoryEngineInterface):
                 outcome="refresh_failed_error",
                 failure_reason="unexpected_error",
                 error_message=f"{type(e).__name__}: {e}",
-                # A provider that is down or rate-limited will answer later; only a
-                # failure that would repeat on the same prompt pauses (#5394).
-                pause_automatic=not is_transient_remote_error(e),
             )
             raise
         if refreshed is None:
@@ -5263,14 +5476,27 @@ class MemoryEngine(MemoryEngineInterface):
                         f"SELECT status FROM {fq_table('async_operations')} WHERE operation_id = $1",
                         uuid.UUID(operation_id),
                     )
-                    if not result or result["status"] == "cancelled":
-                        # Operation was cancelled, skip processing
-                        logger.info(f"Skipping cancelled operation: {operation_id}")
-                        return
+                cancelled = not result or result["status"] == "cancelled"
             except Exception as e:
                 logger.error(f"Failed to check operation status {operation_id}: {e}")
-                # Continue with processing if we can't check status
+                cancelled = False  # Continue with processing if we can't check status
+            if cancelled:
+                logger.info(f"Skipping cancelled operation: {operation_id}")
+                if len(task_dict.get("_fold_members") or []) > 1:
+                    # The folded peers are live and nothing ran: requeue them rather than let
+                    # this skip get them marked completed with their turns never stored (#7449).
+                    raise DeferOperation(exec_date=datetime.now(UTC), reason="a folded retain was cancelled")
+                return
 
+        from .llm_trace import background_operation
+
+        with background_operation(operation_id):
+            await self._run_task(task_dict, task_type, operation_id, schema)
+
+    async def _run_task(
+        self, task_dict: dict[str, Any], task_type: str | None, operation_id: str | None, schema: str | None
+    ) -> None:
+        """Dispatch a task, inside its bank life when it is bound to one. See :meth:`execute_task`."""
         bank_id = task_dict.get("bank_id")
         if not bank_id or task_type not in _TASKS_BOUND_TO_BANK:
             await self._dispatch_task(task_dict, task_type, operation_id, schema)
@@ -5312,6 +5538,8 @@ class MemoryEngine(MemoryEngineInterface):
                     await self._handle_import_bank(task_dict)
                 elif task_type == "clone_bank":
                     await self._handle_clone_bank(task_dict)
+                elif task_type == "delete_documents":
+                    await self._handle_delete_documents(task_dict)
                 elif task_type == "consolidation":
                     consolidation_result = await self._handle_consolidation(task_dict)
                 elif task_type == "graph_maintenance":
@@ -5328,6 +5556,8 @@ class MemoryEngine(MemoryEngineInterface):
                     await run_ingest_task(self, task_dict)
                 elif task_type == "webhook_delivery":
                     await self._handle_webhook_delivery(task_dict)
+                elif task_type == "session_sync":
+                    await self.sessions.run_sync(task_dict)
                 else:
                     logger.error(f"Unknown task type: {task_type}")
                     # Don't retry unknown task types
@@ -5394,11 +5624,6 @@ class MemoryEngine(MemoryEngineInterface):
                     # failure of the task, and it clears once a server on the new model runs it.
                     logger.warning(f"Task deferred: {task_type} needs a server on the new embedding model ({e})")
                     raise DeferOperation(exec_date=datetime.now(UTC) + timedelta(seconds=60), reason=str(e)) from e
-                if task_type in RATE_LIMIT_DEFERRED_TASKS and is_upstream_rate_limit(e):
-                    # The embedder still rate-limiting after its own retries: not a failure, and not a
-                    # retry to count. Passed up as is for the poller to defer, with its own backoff and
-                    # count (worker/poller.py, worker/backpressure.RATE_LIMIT_DEFERRED_TASKS).
-                    raise
                 if is_store_backpressure(e):
                     # A store shedding the write is "not now", whatever the task. Re-raised as is so
                     # the poller defers it with its own backoff and cap; turned into a RetryTaskAt
@@ -5429,8 +5654,10 @@ class MemoryEngine(MemoryEngineInterface):
                     # invalid embedding dimensions, etc.) will not succeed by rerunning
                     # the same payload. Retrying just burns worker capacity.
                     logger.error(f"Not retrying task {task_type} (deterministic failure): {type(e).__name__}")
-                    if task_type == "refresh_mental_model" and operation_id:
-                        await self._fire_mental_model_refresh_failed_webhook(task_dict, e, error_message, schema)
+                    if task_type == "refresh_mental_model":
+                        await self._pause_automatic_refresh_after_final_failure(task_dict, e)
+                        if operation_id:
+                            await self._fire_mental_model_refresh_failed_webhook(task_dict, e, error_message, schema)
                     if task_type == "consolidation" and operation_id:
                         await self._fire_consolidation_webhook(
                             bank_id=task_dict.get("bank_id", ""),
@@ -5506,10 +5733,12 @@ class MemoryEngine(MemoryEngineInterface):
                             message=error_message,
                         )
                     # The last attempt: the poller fails the operation on this raise, so
-                    # a refresh reports its failure now. Earlier attempts report nothing,
-                    # since the refresh may still succeed.
-                    if task_type == "refresh_mental_model" and operation_id:
-                        await self._fire_mental_model_refresh_failed_webhook(task_dict, e, error_message, schema)
+                    # a refresh reports its failure, and pauses, now. Earlier attempts do
+                    # neither, since the refresh may still succeed (#7456).
+                    if task_type == "refresh_mental_model":
+                        await self._pause_automatic_refresh_after_final_failure(task_dict, e)
+                        if operation_id:
+                            await self._fire_mental_model_refresh_failed_webhook(task_dict, e, error_message, schema)
                     raise
 
     async def on_task_wall_timeout(
@@ -5538,13 +5767,16 @@ class MemoryEngine(MemoryEngineInterface):
         if task_dict.get("type") == "refresh_mental_model":
             token = _current_schema.set(schema)
             try:
+                if not stage.endswith((".backoff", ".queued")):
+                    await self._pause_automatic_refresh(
+                        task_dict.get("bank_id", ""), task_dict.get("mental_model_id", "")
+                    )
                 await self._record_mental_model_refresh_failure(
                     task_dict.get("bank_id", ""),
                     task_dict.get("mental_model_id", ""),
                     outcome="refresh_failed_error",
                     failure_reason="unexpected_error",
                     error_message=error_message,
-                    pause_automatic=not stage.endswith((".backoff", ".queued")),
                 )
             finally:
                 _current_schema.reset(token)
@@ -5650,12 +5882,17 @@ class MemoryEngine(MemoryEngineInterface):
         contents: list[RetainContentDict],
         operation_id: str | None,
         schema: str | None = None,
+        item_operation_ids: list[str] | None = None,
     ) -> RetainOutboxCallback | None:
         """Build a transactional outbox callback for retain.completed webhook events.
 
         Returns a coroutine function that queues one webhook delivery row per content
         item using the provided connection (inside the retain transaction). Returns None
         if no webhook manager is configured.
+
+        ``item_operation_ids`` names the operation of each content item when they were
+        submitted separately (a folded execution); otherwise every event carries
+        ``operation_id``.
         """
         webhook_manager = getattr(self, "_webhook_manager", None)
         if not webhook_manager:
@@ -5666,7 +5903,11 @@ class MemoryEngine(MemoryEngineInterface):
         from .retain import fact_storage
 
         now = datetime.now(UTC)
-        op_id = operation_id or uuid.uuid4().hex
+        if item_operation_ids and len(item_operation_ids) == len(contents):
+            event_operation_ids = item_operation_ids
+        else:
+            # An operation validator may have added or dropped items since the claim.
+            event_operation_ids = [operation_id or uuid.uuid4().hex] * len(contents)
         # memory_unit_count is left unset here and filled in at fire time: it is
         # only knowable once the retain has written its units — see _callback.
         event_data = []
@@ -5685,7 +5926,7 @@ class MemoryEngine(MemoryEngineInterface):
             # from the HTTP path (http.py calls _build_retain_outbox_callback before
             # retain_batch_async which is where _authenticate_tenant sets the schema).
             resolved_schema = schema or _current_schema.get()
-            for data in event_data:
+            for data, event_operation_id in zip(event_data, event_operation_ids, strict=True):
                 if data.document_id:
                     # Counted on the retain's own connection, so the units written
                     # by the transaction this callback is queued in are already
@@ -5697,7 +5938,7 @@ class MemoryEngine(MemoryEngineInterface):
                 event = WebhookEvent(
                     event=WebhookEventType.RETAIN_COMPLETED,
                     bank_id=bank_id,
-                    operation_id=op_id,
+                    operation_id=event_operation_id,
                     status="completed",
                     timestamp=now,
                     data=data,
@@ -5711,11 +5952,13 @@ class MemoryEngine(MemoryEngineInterface):
         bank_id: str,
         operation_id: str | None,
         schema: str | None = None,
+        item_operation_ids: list[str] | None = None,
     ) -> RetainOutboxCallbackFactory:
         """Build retain outbox callbacks for grouped retain batches.
 
         The factory captures one operation_id so per-document webhook events from
-        the same logical retain operation keep a shared event operation_id.
+        the same logical retain operation keep a shared event operation_id. A folded
+        execution passes ``item_operation_ids`` instead: its items came from several.
         """
         op_id = operation_id or uuid.uuid4().hex
 
@@ -5727,6 +5970,7 @@ class MemoryEngine(MemoryEngineInterface):
                 contents=callback_contents,
                 operation_id=op_id,
                 schema=schema,
+                item_operation_ids=item_operation_ids,
             )
 
         return _factory
@@ -6489,11 +6733,31 @@ class MemoryEngine(MemoryEngineInterface):
         """Initialize the connection pool, models, and background workers.
 
         Loads models (embeddings, cross-encoder) in parallel with pg0 startup
-        for faster overall initialization.
+        for faster overall initialization. If startup fails, the pg0 this call
+        started is stopped before the error propagates: a failed startup never
+        reaches close(), and the atexit hook is too late to stop it cleanly
+        (issue #7031). A pg0 that was already running is left alone.
         """
         if self._initialized:
             return
+        try:
+            await self._initialize()
+        except BaseException:
+            # The pg0 start may still be in flight when a sibling init task
+            # fails first; let it land so we know whether it is ours to stop.
+            if self._pg0_starting is not None:
+                await asyncio.gather(self._pg0_starting, return_exceptions=True)
+            if self._pg0 is not None:
+                try:
+                    await self._pg0.stop()
+                    self._pg0 = None
+                except Exception as stop_error:
+                    logger.error(f"Failed to stop pg0 after a failed startup: {stop_error}")
+            raise
+        finally:
+            self._pg0_starting = None
 
+    async def _initialize(self) -> None:
         # Before anything can make an LLM call through it.
         if self._llm_request_extension is not None:
             await self._llm_request_extension.on_startup()
@@ -6521,6 +6785,8 @@ class MemoryEngine(MemoryEngineInterface):
                     kwargs["password"] = self._pg0_password
                 if self._pg0_config is not None:
                     kwargs["config"] = self._pg0_config
+                if self._pg0_data_dir is not None:
+                    kwargs["data_dir"] = self._pg0_data_dir
                 pg0 = EmbeddedPostgres(**kwargs)
                 # Check if pg0 is already running before we start it
                 was_already_running = await pg0.is_running()
@@ -6598,8 +6864,11 @@ class MemoryEngine(MemoryEngineInterface):
         # eagerly here (single-threaded, before any request is served) so that
         # the per-request ensure_initialized() guard always short-circuits and
         # concurrent cold-start recalls can never double-load the model.
+        # Shielded so a timeout cancelling the gather does not abandon a pg0
+        # start halfway; initialize() waits for it on the failure path.
+        self._pg0_starting = asyncio.ensure_future(start_pg0())
         init_tasks = [
-            start_pg0(),
+            asyncio.shield(self._pg0_starting),
             init_embeddings(),
             init_query_analyzer(),
             init_cross_encoder(),
@@ -6697,8 +6966,12 @@ class MemoryEngine(MemoryEngineInterface):
         trgm_similarity_threshold = self._entity_trgm_probe_threshold
         text_search_extension = get_config().text_search_extension
 
+        # Computed on the first connection and reused: the catalog does not change under a running pool.
+        vchord_path: str | None = None
+
         # Per-connection initialization callback (PostgreSQL-specific for now)
         async def _init_connection(conn: asyncpg.Connection) -> None:
+            nonlocal vchord_path
             settings: list[tuple[str, str]] = []
 
             # VectorChord BM25 registers its objects in dedicated schemas
@@ -6711,8 +6984,20 @@ class MemoryEngine(MemoryEngineInterface):
             # Postgres does not, so we add them ourselves. Tenant tables are always
             # accessed via fully-qualified names (fq_table), so this does not
             # affect schema isolation. Only needed for the vchord backend.
+            # This path replaces the role's own, so schemas still holding one of
+            # our extensions (pgvector in an admin-owned `extensions` schema we
+            # could not relocate) are appended too, or pgvector stops resolving
+            # (#6826). Looked up once per process: concurrent first connections
+            # may each run the cheap catalog query, which is harmless.
             if text_search_extension == "vchord":
-                settings.append(("search_path", '"$user", public, bm25_catalog, tokenizer_catalog'))
+                if vchord_path is None:
+                    rows = await conn.fetch(
+                        STRANDED_EXTENSION_SCHEMAS_SQL.format(names="$1", exclude="$2"),
+                        list(MANAGED_EXTENSIONS),
+                        list(VCHORD_SEARCH_SCHEMAS),
+                    )
+                    vchord_path = vchord_search_path([row[0] for row in rows])
+                settings.append(("search_path", vchord_path))
 
             # Session-scoped (not SET LOCAL) so per-backend ANN tuning persists for
             # the connection lifetime. The dispatcher returns only safe, portable
@@ -7446,12 +7731,17 @@ class MemoryEngine(MemoryEngineInterface):
             total_usage = TokenUsage()
             total_processed_content_tokens = 0
             cancelled = False
+            # A fold runs several submitted operations as one; any of them may be cancelled.
+            live_ids = (
+                [m.operation_id for m in fold_members] if fold_members else [operation_id] if operation_id else []
+            )
             for group_idx, group in enumerate(groups):
                 # Checkpoint: abort if the operation was cancelled or deleted (bank
                 # deleted) between documents, mirroring the sub-batch loop's checkpoint.
-                if operation_id and not await self._check_op_alive(operation_id):
+                if live_ids and not all([await self._check_op_alive(op_id) for op_id in live_ids]):
                     logger.info(
-                        f"[BATCH_RETAIN] bank={bank_id} operation {operation_id} cancelled, "
+                        f"[BATCH_RETAIN] bank={bank_id} operation {operation_id} (or an operation folded into it) "
+                        "cancelled, "
                         f"stopping after {group_idx}/{len(groups)} documents"
                     )
                     cancelled = True
@@ -7527,6 +7817,12 @@ class MemoryEngine(MemoryEngineInterface):
         # A cancelled run (bank deleted mid-flight) skips the completion side
         # effects, mirroring the pre-grouping early return from the sub-batch loop.
         if cancelled:
+            if fold_members and len(fold_members) > 1:
+                # A fold is one document, and its checkpoints all sit before that document is
+                # written, so nothing was stored. Returning would get every member still
+                # 'processing' marked completed with its turn never stored (#7449). Requeue the
+                # fold instead: the cancelled members stay cancelled, the rest run again without them.
+                raise DeferOperation(exec_date=datetime.now(UTC), reason="a folded retain was cancelled")
             if return_usage:
                 return result, total_usage
             return result
@@ -7743,6 +8039,33 @@ class MemoryEngine(MemoryEngineInterface):
             max_attachments_per_chunk=config.retain_max_attachments_per_chunk,
         )
 
+    async def _reads_a_whole_document(
+        self, bank_id: str, request_context: "RequestContext", strategy: str | None, contents: list[RetainContentDict]
+    ) -> bool:
+        """Whether the bank's scan chunking keeps one of these items whole (a conversation), so the retain must not be
+        sliced. The config first: it is cached, while telling a conversation apart parses every item, which a fixed
+        bank never needs. Same predicate as the orchestrator and the extractor (scan.reads_whole_document)."""
+        config = await self._resolve_retain_config(bank_id, request_context, strategy)
+        return any(reads_whole_document(config, c["content"]) for c in contents)
+
+    async def _is_applied_append(self, contents: list[RetainContentDict]) -> bool:
+        """Whether this is one queued append that an earlier run of its operation already stored.
+
+        One item only: an oversized item is always queued as an operation of its own, and the
+        worker folds queued appends only up to ``retain_batch_tokens`` (``worker/poller.py``), so a
+        fold never reaches the split below. Loosen that cap and a folded retry needs this check too.
+        """
+        from .retain import orchestrator
+
+        if len(contents) != 1:
+            return False
+        append_operation_id, document_id = contents[0].get("append_operation_id"), contents[0].get("document_id")
+        if not append_operation_id or not document_id:
+            return False
+        return bool(
+            await orchestrator.applied_append_operations(await self._get_backend(), [append_operation_id], document_id)
+        )
+
     async def _run_retain_execution(
         self,
         *,
@@ -7841,7 +8164,17 @@ class MemoryEngine(MemoryEngineInterface):
         # silently skipped for every other document in the retain.
         #
         # Postgres keeps splitting. Its writes really are per sub-batch, so the bound is real there.
-        if retain_session is None and total_tokens > tokens_per_batch:
+        # Except for an append whose text is stored already: what is left to do is read from the
+        # stored body, and slicing the item would put its text on that body again (#7444).
+        if (
+            retain_session is None
+            and total_tokens > tokens_per_batch
+            and not await self._is_applied_append(contents)
+            # Scan chunking reads a whole conversation at once: slicing it here would hand it ~3k-char pieces,
+            # one after another (seen on a 900k-char CL-Bench session: 433 slices). Checked last, so the config
+            # is resolved only for a retain that would otherwise be split.
+            and not await self._reads_a_whole_document(bank_id, request_context, strategy, contents)
+        ):
             # Split into smaller batches based on token count
             logger.info(
                 f"Large batch detected ({total_tokens:,} tokens from {len(contents)} items). Splitting into sub-batches of ~{tokens_per_batch:,} tokens each..."
@@ -7892,6 +8225,18 @@ class MemoryEngine(MemoryEngineInterface):
                             max_attachments_per_chunk=chunking_config.max_attachments_per_chunk,
                         )
                     )
+
+            # An item cut into several slices is ONE document, so it needs its id before the cut.
+            # Left without one, each slice resolved its own: a new id per slice on the sync path
+            # (one copy of the whole text per slice), or the operation's recorded id with every
+            # slice restarting at chunk 0 and overwriting the one before (#7782). Derived from the
+            # operation when there is one, so a retry writes to the same document.
+            if not document_id:
+                for idx, item in enumerate(contents):
+                    if not item.get("document_id") and count_tokens(item.get("content", "")) > tokens_per_batch:
+                        item["document_id"] = str(
+                            uuid.uuid5(uuid.UUID(operation_id), str(idx)) if operation_id else uuid.uuid4()
+                        )
 
             # Streamed, not collected: the slices are the document cut up, and holding
             # them all costs a second copy of it for the whole retain (#3756). Each is
@@ -9341,7 +9686,7 @@ class MemoryEngine(MemoryEngineInterface):
                 "images, or send the content as text only."
             )
 
-        supported = self._vlm_config.supports_vision()
+        supported = _slot_supports_vision(get_config().vlm_vision, self._vlm_config)
         if supported:
             return
 
@@ -9356,7 +9701,7 @@ class MemoryEngine(MemoryEngineInterface):
         raise VisionNotSupportedError(
             f"Hindsight cannot tell whether the model configured to read attachments ({model}) "
             f"can read images, and this retain carries inline image content. If that model is "
-            f"vision-capable, set HINDSIGHT_API_LLM_VISION=true; otherwise point "
+            f"vision-capable, set HINDSIGHT_API_VLM_VISION=true; otherwise point "
             f"HINDSIGHT_API_VLM_MODEL at one that is, or send the content as text only."
         )
 
@@ -9447,19 +9792,37 @@ class MemoryEngine(MemoryEngineInterface):
                     )
                 )
             # Only a bank this operation created, and only if it is still there (someone
-            # may have deleted the leftovers by hand before the retry ran).
-            if (metadata or {}).get("restored_bank_id") == bank_id and (
-                await bank_utils.get_bank_profile_if_exists(backend, bank_id) is not None
-            ):
-                logger.info("[transfer] Retrying operation %s: discarding partial restore of %s", operation_id, bank_id)
-                await self.delete_bank(bank_id, request_context=request_context)
+            # may have deleted the leftovers by hand before the retry ran). The id alone does
+            # not say that: the leftovers may have been deleted and the id taken by another
+            # bank since, which this retry would then delete as its own. So the marker also
+            # carries the bank row's internal_id, minted per row, and the bank must still have
+            # it. A marker without one comes from an operation that crashed before this check
+            # existed, and keeps the old id-only behaviour.
+            marker = metadata or {}
+            if marker.get("restored_bank_id") == bank_id:
+                async with acquire_with_retry(backend) as conn:
+                    current_internal_id = await conn.fetchval(
+                        f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1", bank_id
+                    )
+                marked_internal_id = marker.get("restored_bank_internal_id")
+                if current_internal_id is not None and (
+                    marked_internal_id is None or str(current_internal_id) == marked_internal_id
+                ):
+                    logger.info(
+                        "[transfer] Retrying operation %s: discarding partial restore of %s", operation_id, bank_id
+                    )
+                    await self.delete_bank(bank_id, request_context=request_context)
 
             async def on_bank_created(conn: Any) -> None:
+                # Same transaction as the bank row, after the restore checked the row is its own.
+                internal_id = await conn.fetchval(
+                    f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1", bank_id
+                )
                 await conn.execute(
                     f"UPDATE {operations} "
                     f"SET result_metadata = COALESCE(result_metadata, '{{}}'::jsonb) || $1::jsonb "
                     f"WHERE operation_id = $2",
-                    json.dumps({"restored_bank_id": bank_id}),
+                    json.dumps({"restored_bank_id": bank_id, "restored_bank_internal_id": str(internal_id)}),
                     uuid.UUID(operation_id),
                 )
 
@@ -9966,6 +10329,15 @@ class MemoryEngine(MemoryEngineInterface):
         # stay 422, and the profile row is process-cached, so an existing bank pays no extra query.
         await self._require_bank_exists(bank_id)
 
+        # A query with no words ("?", "...", "👍") has nothing to look up. The semantic arm would
+        # still answer it with the memories nearest to a question mark, and a caller that injects
+        # recall into a prompt would read that noise as relevant (#7274). "Nothing found" is the
+        # honest answer, for every caller: REST, MCP, reflect, consolidation.
+        from .search.retrieval import tokenize_query
+
+        if not tokenize_query(query):
+            return RecallResultModel(results=[], entities={}, chunks={})
+
         # Resolve fuzzy tag tokens into real tags before anything builds SQL. Runs after
         # the validator so a validator-supplied tag_groups is resolved too. The linked knowledge
         # banks get the groups as asked: each resolves fuzzy leaves against its own tags.
@@ -10017,7 +10389,9 @@ class MemoryEngine(MemoryEngineInterface):
         # Log recall start with tags if present (skip if quiet mode for internal operations)
         if not _quiet:
             tags_info = f", tags={tags} ({tags_match})" if tags else ""
-            logger.info(f"[RECALL {recall_id}] Starting recall for query: {query[:50]}...{tags_info}")
+            # The query is the user's words: INFO carries only its length, DEBUG the preview (#7428).
+            logger.info(f"[RECALL {recall_id}] Starting recall, query_length={len(query)}{tags_info}")
+            logger.debug(f"[RECALL {recall_id}] query preview: {query[:50]!r}")
 
         # Create parent span for recall operation
         from ..tracing import get_tracer
@@ -10337,7 +10711,8 @@ class MemoryEngine(MemoryEngineInterface):
         log_buffer = []
         tags_info = f", tags={request.tags}, tags_match={request.tags_match}" if request.tags else ""
         log_buffer.append(
-            f"[RECALL {request.recall_id}] Query: '{request.query[:50]}...' (budget={request.thinking_budget}, max_tokens={request.max_tokens}{tags_info})"
+            f"[RECALL {request.recall_id}] query_length={len(request.query)} "
+            f"(budget={request.thinking_budget}, max_tokens={request.max_tokens}{tags_info})"
         )
 
         # Import tracing utilities
@@ -11990,6 +12365,291 @@ class MemoryEngine(MemoryEngineInterface):
 
         return result
 
+    async def _authorize_bulk_document_delete(self, bank_id: str, request_context: "RequestContext") -> None:
+        """The checks a bulk document delete (and its dry run) passes before touching the bank."""
+        await self._authenticate_tenant(request_context)
+        if self._operation_validator:
+            ctx = BankWriteContext(
+                bank_id=bank_id, operation=BankWriteOperation.DELETE_DOCUMENT, request_context=request_context
+            )
+            await self._validate_operation(self._operation_validator.validate_bank_write(ctx))
+        # The selection is a bank-wide query (a prefix, a tag, a metadata value), so a caller
+        # confined to a tag scope could reach documents outside it: refuse, as export does.
+        await self._refuse_bank_wide_if_scoped(bank_id, request_context, "bulk delete documents")
+
+    async def _select_documents_for_delete(self, bank_id: str, selector: DocumentSelector) -> list[str]:
+        """The sorted ids of the documents a bulk delete takes, read once up front."""
+        if selector.is_empty():
+            # An empty selector would mean "every document": that is DELETE /banks/{bank_id}'s job.
+            raise ValueError("Select documents by document_ids, id_prefix, tags or metadata")
+        from .memories import get_memories
+
+        async with acquire_with_retry(await self._get_backend()) as conn:
+            return await get_memories().select_document_ids(
+                conn=conn, fq_table=fq_table, bank_id=bank_id, selector=selector
+            )
+
+    async def preview_delete_documents(
+        self, bank_id: str, selector: DocumentSelector, *, request_context: "RequestContext"
+    ) -> DocumentDeleteCounts:
+        """What :meth:`delete_documents` would remove for ``selector``, without writing anything.
+
+        Read in the same batches the delete runs in, on a connection per batch, and counted
+        across the whole selection (see :class:`_DocumentDeleteTally`)."""
+        await self._authorize_bulk_document_delete(bank_id, request_context)
+        from .memories import get_memories
+
+        store = get_memories()
+        backend = await self._get_backend()
+        document_ids = await self._select_documents_for_delete(bank_id, selector)
+        tally = _DocumentDeleteTally()
+        for start in range(0, len(document_ids), BULK_DOCUMENT_DELETE_BATCH):
+            batch = document_ids[start : start + BULK_DOCUMENT_DELETE_BATCH]
+            async with acquire_with_retry(backend) as conn:
+                units = await store.documents_source_units(
+                    conn=conn, fq_table=fq_table, bank_id=bank_id, document_ids=batch
+                )
+                observations = (
+                    await store.observations_for_sources(
+                        conn=conn, ops=self._backend.ops, fq_table=fq_table, bank_id=bank_id, unit_ids=units.unit_ids
+                    )
+                    if units.unit_ids
+                    else []
+                )
+            tally.add(documents=len(batch), units=units, observations=observations)
+        return tally.counts()
+
+    async def submit_delete_documents_async(
+        self, bank_id: str, selector: DocumentSelector, *, request_context: "RequestContext"
+    ) -> dict[str, Any]:
+        """Queue a bulk document delete and return its ``operation_id``.
+
+        The selection is resolved when the worker runs it, not here: a document retained in
+        between and matching the filter goes too, and one already gone is simply not found, so
+        re-sending the same request is safe."""
+        await self._authorize_bulk_document_delete(bank_id, request_context)
+        if selector.is_empty():
+            raise ValueError("Select documents by document_ids, id_prefix, tags or metadata")
+        task_payload: dict[str, Any] = {
+            "selector": {
+                "document_ids": selector.document_ids,
+                "id_prefix": selector.id_prefix,
+                "tags": selector.tags,
+                "tags_match": selector.tags_match,
+                "metadata": selector.metadata,
+            }
+        }
+        if request_context.tenant_id:
+            task_payload["_tenant_id"] = request_context.tenant_id
+        if request_context.api_key_id:
+            task_payload["_api_key_id"] = request_context.api_key_id
+        return await self._submit_async_operation(
+            bank_id, operation_type="delete_documents", task_type="delete_documents", task_payload=task_payload
+        )
+
+    async def _handle_delete_documents(self, task_dict: dict[str, Any]) -> None:
+        """Worker handler for :meth:`submit_delete_documents_async`."""
+        from hindsight_api.models import RequestContext
+
+        bank_id = task_dict.get("bank_id")
+        if not bank_id:
+            raise ValueError("bank_id is required for delete_documents task")
+        # One id, read from one key: _submit_async_operation writes "operation_id" into every
+        # payload, while the worker poller's "_operation_id" copy is absent under an in-process
+        # task backend. The two always hold the same value when both are set.
+        operation_id = task_dict.get("operation_id")
+        context = RequestContext(
+            internal=True,
+            user_initiated=True,
+            tenant_id=task_dict.get("_tenant_id"),
+            api_key_id=task_dict.get("_api_key_id"),
+            retry_count=task_dict.get("_retry_count", 0),
+            operation_id=operation_id,
+        )
+        await self.delete_documents(
+            bank_id,
+            DocumentSelector(**task_dict["selector"]),
+            request_context=context,
+            operation_id=operation_id,
+        )
+
+    async def delete_documents(
+        self,
+        bank_id: str,
+        selector: DocumentSelector,
+        *,
+        request_context: "RequestContext",
+        operation_id: str | None = None,
+    ) -> DocumentDeleteCounts:
+        """Delete every document ``selector`` matches, with :meth:`delete_document`'s cascade (#6979).
+
+        One document per request used to cost a transaction, a bank-lock wait and a queued
+        graph_maintenance each, so a client deleting 7k documents spent hours polling. Here the
+        set is read once, then deleted ``BULK_DOCUMENT_DELETE_BATCH`` documents per transaction:
+        each batch takes the bank row once, locks its documents in id order, and runs every step
+        set-based through the store (one read of the batch's memories, one stale-observation
+        sweep before and after, one links delete, one `documents` DELETE). A connection is held
+        per batch, not for the whole run, and the bank's follow-up work (stats cache, one
+        consolidation, one graph_maintenance, page refreshes) is queued once at the end.
+
+        Batches are separate transactions on purpose: one transaction over thousands of
+        documents would hold the bank row and millions of row locks for minutes, blocking every
+        retain into the bank. A failure therefore leaves the batches before it deleted; the
+        operation fails and re-sending it finishes the rest.
+
+        ``operation_id``, when set, receives the running counts in its ``result_metadata``
+        after each batch, so the operation shows progress."""
+        await self._authenticate_tenant(request_context)
+        from .llm_trace import _llm_requests_persistable  # noqa: PLC0415
+        from .memories import get_memories
+
+        store = get_memories()
+        await self._get_backend()
+        # Opt-in (#6098), as in delete_document: the traces quoting these documents go with them.
+        delete_traces = get_config().llm_trace_delete_with_document and _llm_requests_persistable()
+        if delete_traces:
+            await self._llm_recorder.flush()
+
+        document_ids = await self._select_documents_for_delete(bank_id, selector)
+        tally = _DocumentDeleteTally()
+        invalidated_obs = 0
+        any_deleted = False
+        any_units = False
+        for start in range(0, len(document_ids), BULK_DOCUMENT_DELETE_BATCH):
+            batch = document_ids[start : start + BULK_DOCUMENT_DELETE_BATCH]
+            done = await retry_with_backoff(
+                lambda batch=batch: self._delete_document_batch(store, bank_id, batch, delete_traces=delete_traces)
+            )
+            await self._delete_files_quietly(done.orphaned_files)
+            tally.add(documents=len(done.deleted_ids), units=done.units, observations=done.observations)
+            invalidated_obs += done.invalidated_observations
+            any_deleted = any_deleted or bool(done.deleted_ids)
+            any_units = any_units or bool(done.units.unit_ids)
+            if operation_id:
+                await self._record_bulk_delete_progress(operation_id, tally.counts(), len(document_ids))
+
+        if any_deleted:
+            try:
+                await self._bank_stats_cache.invalidate(get_current_schema(), bank_id)
+            except Exception as e:
+                logger.warning(f"Failed to invalidate bank stats cache after bulk document deletion for {bank_id}: {e}")
+        if invalidated_obs > 0:
+            config = await self._config_resolver.resolve_full_config(bank_id, request_context)
+            if config.enable_auto_consolidation:
+                try:
+                    await self.submit_async_consolidation(bank_id=bank_id, request_context=request_context)
+                except Exception as e:
+                    logger.warning(f"Failed to submit consolidation after bulk document deletion for {bank_id}: {e}")
+        if any_deleted:
+            await self._submit_refreshes_for_retracted_grounding(bank_id, request_context=request_context)
+        # ONE graph_maintenance for the whole set: its relink and prune read the queues every
+        # batch filled, so a run per document (as the per-document loop paid) is pure overhead.
+        if any_units:
+            try:
+                await self.submit_async_graph_maintenance(
+                    bank_id=bank_id, request_context=request_context, force_sweep=True
+                )
+            except Exception as e:
+                logger.warning(f"Failed to submit graph maintenance after bulk document deletion for {bank_id}: {e}")
+            await self._submit_vector_index_maintenance_quietly(
+                bank_id, request_context, after="bulk document deletion", grew=False
+            )
+        return tally.counts()
+
+    async def _delete_document_batch(
+        self, store: "MemoriesExtension", bank_id: str, document_ids: list[str], *, delete_traces: bool
+    ) -> "_DeletedDocumentBatch":
+        """One transaction of :meth:`delete_documents`: the steps and lock order of
+        :meth:`delete_document`, each run once for the batch."""
+        async with acquire_with_retry(self._backend) as conn:
+            async with conn.transaction():
+                # Bank row first, as every bank-scoped delete takes it (see delete_document).
+                await conn.fetchrow(
+                    f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR NO KEY UPDATE",
+                    bank_id,
+                )
+                # The documents before their memories, in id order (#5433).
+                await store.lock_document_rows(conn=conn, fq_table=fq_table, bank_id=bank_id, document_ids=document_ids)
+                units = await store.documents_source_units(
+                    conn=conn, fq_table=fq_table, bank_id=bank_id, document_ids=document_ids
+                )
+                unit_ids = units.unit_ids
+                observations: list[StoredMemory] = []
+                invalidated = 0
+                if unit_ids:
+                    # Read for the counts only; the sweep below re-reads under its locks.
+                    observations = await store.observations_for_sources(
+                        conn=conn, ops=self._backend.ops, fq_table=fq_table, bank_id=bank_id, unit_ids=unit_ids
+                    )
+                    # Sweep before the cascade, in the sweep's lock order (see delete_document).
+                    invalidated = await self._delete_stale_observations_for_memories(conn, bank_id, unit_ids)
+                    from .graph_maintenance import enqueue_entity_prune_candidates, enqueue_relink_victims
+
+                    await enqueue_relink_victims(conn, bank_id, unit_ids)
+                    await enqueue_entity_prune_candidates(conn, bank_id, unit_ids)
+
+                deleted = await store.delete_documents_rows(
+                    conn=conn,
+                    ops=self._backend.ops,
+                    fq_table=fq_table,
+                    bank_id=bank_id,
+                    document_ids=document_ids,
+                    unit_ids=unit_ids,
+                )
+
+                if deleted.deleted_ids and delete_traces:
+                    from .llm_trace import llm_requests_locked_in_id_order  # noqa: PLC0415
+
+                    _llm_table = fq_table("llm_requests")
+                    _traced = llm_requests_locked_in_id_order(
+                        _llm_table,
+                        "bank_id = $1 AND (metadata->>'document_id' = ANY($2::text[])"
+                        " OR metadata->'memory_ids' ?| $3::text[]"
+                        " OR metadata->'source_memory_ids' ?| $3::text[])",
+                    )
+                    await conn.execute(
+                        f"{_traced} DELETE FROM {_llm_table} t USING target WHERE t.id = target.id",
+                        bank_id,
+                        deleted.deleted_ids,
+                        unit_ids,
+                    )
+
+                if unit_ids:
+                    # And after, for observations consolidation committed in between.
+                    invalidated += await self._delete_stale_observations_for_memories(conn, bank_id, unit_ids)
+
+                orphaned_files = list(deleted.file_storage_keys)
+                for document_id in deleted.deleted_ids:
+                    orphaned_files.extend(await self._drop_orphaned_attachments(conn, bank_id, document_id))
+
+        return _DeletedDocumentBatch(
+            deleted_ids=deleted.deleted_ids,
+            units=units,
+            observations=observations,
+            invalidated_observations=invalidated,
+            orphaned_files=orphaned_files,
+        )
+
+    async def _record_bulk_delete_progress(
+        self, operation_id: str, counts: DocumentDeleteCounts, documents_selected: int
+    ) -> None:
+        """Merge a bulk delete's running counts into its operation's ``result_metadata``
+        (best-effort: a missed update only delays what the progress shows)."""
+        import json
+
+        progress = {**counts.model_dump(), "documents_selected": documents_selected}
+        try:
+            async with acquire_with_retry(await self._get_backend()) as conn:
+                await conn.execute(
+                    f"UPDATE {fq_table('async_operations')} "
+                    f"SET result_metadata = COALESCE(result_metadata, '{{}}'::jsonb) || $1::jsonb "
+                    f"WHERE operation_id = $2",
+                    json.dumps(progress),
+                    uuid.UUID(operation_id),
+                )
+        except Exception as e:
+            logger.warning(f"Failed to record progress on operation {operation_id}: {e}")
+
     async def update_document(
         self,
         document_id: str,
@@ -12060,13 +12720,14 @@ class MemoryEngine(MemoryEngineInterface):
         write_scope = await self._write_tag_scope(bank_id, request_context)
         if observation_scopes is not None:
             self._refuse_unwritable_scopes(observation_scopes, write_scope)
-        # A retag replaces the DOCUMENT's tags on every unit, but the column also holds the
-        # projection of the `entity_labels` groups flagged `tag: true` — derived per memory from
-        # that memory's own entities at extraction, not from the document. This PATCH re-processes
-        # nothing, so it has no business rewriting them: each unit keeps the ones it carries
-        # (issue #4068). Resolved before the row lock below: on a cache miss it takes a second
-        # pool connection, which must not be awaited while holding the lock.
-        from .retain.entity_labels import carried_label_tags, label_tag_keys
+        # A retag changes the DOCUMENT's tags on every unit, but the column also holds tags given
+        # per memory at extraction: the projection of the `entity_labels` groups flagged
+        # `tag: true` (issue #4068) and whatever an extension's `filter_retain_facts` set (issue
+        # #6452). This PATCH re-processes nothing, so it applies only the change: the tags the
+        # document dropped leave, the ones it gained join, the rest stays (`relabelled_unit_tags`).
+        # The label keys are resolved before the row lock below: on a cache miss that takes a
+        # second pool connection, which must not be awaited while holding the lock.
+        from .retain.entity_labels import label_tag_keys, relabelled_unit_tags
 
         _label_keys: set[str] = set()
         if tags is not None or partial:
@@ -12130,13 +12791,7 @@ class MemoryEngine(MemoryEngineInterface):
                         if retag is None:
                             # A scope change alone: every unit keeps the tags it has.
                             return list(existing or [])
-                        merged = list(retag)
-                        seen = set(merged)
-                        for t in carried_label_tags(existing, _label_keys, current_tags):
-                            if t not in seen:
-                                seen.add(t)
-                                merged.append(t)
-                        return merged
+                        return relabelled_unit_tags(existing, retag, current_tags, _label_keys)
 
                     def _rescoped(scopes: Any) -> str | None:
                         # The unit's scopes after the PATCH, as JSON — or None when they do not change.
@@ -12832,6 +13487,10 @@ class MemoryEngine(MemoryEngineInterface):
                 else [f"{prefix}documents/", f"{prefix}attachments/", f"{prefix}files/"],
             )
 
+        # The sessions' turns, in a store of their own (the Postgres one's rows went with the bank row).
+        if delete_bank_profile and not fact_type:
+            await self.sessions.turns.bank_deleted(bank_id)
+
         # A store that keeps memories outside SQL was not touched by the deletes above (its
         # purge_bank_rows / delete_bank_memories_of_type leave its memories alone), so it must be
         # told to drop the bank's memories here, or they are orphaned. Runs after the
@@ -13187,6 +13846,149 @@ class MemoryEngine(MemoryEngineInterface):
         return str(embeddings[0]) if embeddings else None
 
     @_bind_bank_id()
+    async def invalidate_memory_units(
+        self,
+        bank_id: str,
+        memory_ids: list[str],
+        *,
+        reason: str | None = None,
+        request_context: "RequestContext",
+    ) -> list[MemoryInvalidateResult]:
+        """Invalidate many world/experience memories in one transaction.
+
+        Each memory goes to the archive exactly as :meth:`update_memory_unit` with
+        ``state='invalidated'`` moves it (reversible the same way, one memory at a time), but
+        the observation sweep, the relink/prune queueing and the store's archive move run once
+        over the whole set, and consolidation and graph maintenance are queued once per call.
+        Returns one result per distinct id, in request order. An id the caller cannot read is
+        reported ``not_found``; one it can read but not write refuses the whole call (403).
+        """
+        ids: list[str] = []
+        for memory_id in memory_ids:
+            try:
+                ids.append(str(uuid.UUID(memory_id)))
+            except ValueError:
+                raise ValueError(f"Invalid memory_id: '{memory_id}' is not a valid UUID")
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            raise ValueError("memory_ids must not be empty.")
+        if len(ids) > MAX_MEMORY_IDS_PER_INVALIDATE:
+            raise ValueError(f"At most {MAX_MEMORY_IDS_PER_INVALIDATE} memory_ids per request.")
+
+        await self._authenticate_tenant(request_context)
+        if self._operation_validator:
+            ctx = BankWriteContext(
+                bank_id=bank_id, operation=BankWriteOperation.UPDATE_MEMORY_UNIT, request_context=request_context
+            )
+            await self._validate_operation(self._operation_validator.validate_bank_write(ctx))
+            for memory_id in ids:
+                update_ctx = MemoryUpdateContext(
+                    bank_id=bank_id, memory_id=memory_id, request_context=request_context, state="invalidated"
+                )
+                await self._validate_operation(self._operation_validator.validate_memory_update(update_ctx))
+        tag_scope = await self._tag_scope(bank_id, request_context)
+        write_scope = await self._write_tag_scope(bank_id, request_context)
+
+        from .graph_maintenance import enqueue_entity_prune_candidates, enqueue_relink_victims
+        from .memories import get_memories
+
+        store = get_memories()
+        backend = await self._get_backend()
+        status: dict[str, MemoryInvalidateStatus] = {}
+        document_of: dict[str, str | None] = {}
+        with track_observation_changes() as changes:
+            async with acquire_with_retry(backend) as conn:
+                async with conn.transaction():
+                    # Bank row first, the lock order every bank-scoped delete takes (#6979).
+                    await conn.fetchrow(
+                        f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR NO KEY UPDATE", bank_id
+                    )
+                    live = {
+                        m.unit_id: m
+                        for m in await store.get_memories(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=ids)
+                    }
+                    to_move: list[str] = []
+                    for memory_id in ids:
+                        record = live.get(memory_id) or await store.get_archived_memory(
+                            conn=conn, fq_table=fq_table, bank_id=bank_id, unit_id=memory_id
+                        )
+                        if record is None or (tag_scope and not tags_satisfy_groups(record.tags, tag_scope)):
+                            status[memory_id] = "not_found"
+                            continue
+                        self._refuse_unwritable(record.tags, write_scope, f"memory '{memory_id}'")
+                        if record.fact_type not in ("experience", "world"):
+                            status[memory_id] = "not_curatable"
+                        elif memory_id in live:
+                            to_move.append(memory_id)
+                            document_of[memory_id] = record.document_id
+                        else:
+                            status[memory_id] = "already_invalidated"
+                    if to_move:
+                        # Same sequence as the single-memory invalidate, once over the set: sweep
+                        # before the move (in the sweep's lock order), queue relink victims and
+                        # prune candidates while the links and postings still exist, move, and
+                        # sweep again for a racing observation insert.
+                        await self._delete_stale_observations_for_memories(conn, bank_id, to_move)
+                        await enqueue_relink_victims(conn, bank_id, to_move)
+                        await enqueue_entity_prune_candidates(conn, bank_id, to_move)
+                        moved = await store.invalidate_memories(
+                            conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=to_move, reason=reason
+                        )
+                        await self._delete_stale_observations_for_memories(conn, bank_id, to_move)
+                        moved_set = set(moved)
+                        for memory_id in to_move:
+                            # Not moved means it left the live set between the read and the move.
+                            status[memory_id] = "invalidated" if memory_id in moved_set else "not_found"
+
+        invalidated = [m for m in ids if status[m] == "invalidated"]
+        if invalidated:
+            # One history event per fact, each naming only the observations that stood on it.
+            events = [
+                DocumentEvent(
+                    document_id=doc_id,
+                    kind=DocumentEventKind.FACT_INVALIDATED,
+                    fact_id=memory_id,
+                    observations_removed=ObservationIdSample.of(
+                        obs for obs, sources in changes.removed.items() if memory_id in sources
+                    ),
+                )
+                for memory_id in invalidated
+                if (doc_id := document_of.get(memory_id))
+            ]
+            consolidation_submitted = False
+            config = await self._config_resolver.resolve_full_config(bank_id, request_context)
+            if config.enable_auto_consolidation:
+                try:
+                    submitted = await self.submit_async_consolidation(bank_id=bank_id, request_context=request_context)
+                    consolidation_submitted = True
+                    await append_operation_events(backend, submitted["operation_id"], events)
+                except Exception as e:
+                    logger.warning(f"Failed to submit consolidation after bulk invalidate in bank {bank_id}: {e}")
+            try:
+                await self.submit_async_graph_maintenance(
+                    bank_id=bank_id, request_context=request_context, force_sweep=True
+                )
+            except Exception as e:
+                logger.warning(f"Failed to submit graph maintenance after bulk invalidate in bank {bank_id}: {e}")
+            await self._submit_refreshes_for_retracted_grounding(bank_id, request_context=request_context)
+            if self._operation_validator:
+                for memory_id in invalidated:
+                    try:
+                        await self._operation_validator.on_memory_update_complete(
+                            MemoryUpdateResult(
+                                bank_id=bank_id,
+                                memory_id=memory_id,
+                                request_context=request_context,
+                                action="invalidate",
+                                consolidation_submitted=consolidation_submitted,
+                            )
+                        )
+                    except Exception as hook_err:
+                        logger.warning(f"Post-memory-update hook error (non-fatal): {hook_err}")
+
+        return [MemoryInvalidateResult(memory_id=m, status=status[m]) for m in ids]
+
+    @_bind_bank_id()
     async def update_memory_unit(
         self,
         bank_id: str,
@@ -13515,6 +14317,17 @@ class MemoryEngine(MemoryEngineInterface):
             with track_observation_changes() as edit_changes:
                 async with acquire_with_retry(backend) as conn:
                     async with conn.transaction():
+                        if do_invalidate:
+                            # Bank row first, as document delete takes it (#6979). Without it an
+                            # invalidate locked the memory, its observations and co-sources while
+                            # a document delete holding the bank row reached for the same rows in
+                            # its own order, and the two deadlocked (DeadlockDetectedError on the
+                            # invalidate's DELETE). Same FOR NO KEY UPDATE every bank-scoped
+                            # delete takes; FK inserts into the bank (retain) are not blocked by it.
+                            await conn.fetchrow(
+                                f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR NO KEY UPDATE",
+                                bank_id,
+                            )
                         # Re-read under the write transaction: moving the embed out widened the read→write
                         # window, so re-validate existence and skip cleanly if the row was concurrently
                         # moved or deleted between the phases.
@@ -14336,6 +15149,57 @@ class MemoryEngine(MemoryEngineInterface):
             return None
         return unit
 
+    async def get_memory_units(
+        self,
+        bank_id: str,
+        memory_ids: list[str],
+        request_context: "RequestContext",
+    ) -> MemoryUnitsLookup:
+        """
+        Get several memory units by ID in one call, each rendered like :meth:`get_memory_unit`.
+
+        One malformed id fails the call (a caller bug); a missing or out-of-scope id is
+        listed in ``missing`` and does not stop the others. Duplicate ids are fetched once.
+
+        Raises:
+            ValueError: If any memory_id is not a valid UUID
+        """
+        normalized: list[str] = []
+        for memory_id in memory_ids:
+            try:
+                normalized.append(str(uuid.UUID(memory_id)))
+            except ValueError:
+                raise ValueError(f"Invalid memory_id: '{memory_id}' is not a valid UUID")
+        unit_ids = list(dict.fromkeys(normalized))
+        await self._authenticate_tenant(request_context)
+
+        tag_scope = await self._authorize_bank_read(bank_id, BankReadOperation.GET_MEMORY_UNIT, request_context)
+        # An unknown bank is a 404, not a page of "missing" ids that hides a typo'd bank_id (#4175).
+        await self._require_bank_exists(bank_id)
+        from .memories import get_memories
+
+        items: dict[str, dict[str, Any]] = {}
+        missing: list[str] = []
+        backend = await self._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            # The store renders each unit exactly as GET /memories/{id} does, and reads the set in
+            # one go where its reads are round trips.
+            found = await get_memories().get_memory_units(
+                conn=conn,
+                ops=self._backend.ops,
+                fq_table=fq_table,
+                bank_id=bank_id,
+                unit_ids=unit_ids,
+            )
+        for unit_id in unit_ids:
+            unit = found.get(unit_id)
+            # Out of tag scope reads like missing, as in get_memory_unit.
+            if unit is None or (tag_scope and not tags_satisfy_groups(unit.get("tags"), tag_scope)):
+                missing.append(unit_id)
+            else:
+                items[unit_id] = unit
+        return MemoryUnitsLookup(items=items, missing=missing)
+
     async def list_documents(
         self,
         bank_id: str,
@@ -14343,11 +15207,13 @@ class MemoryEngine(MemoryEngineInterface):
         search_query: str | None = None,
         tags: list[str] | None = None,
         tags_match: "TagsMatch" = "any_strict",
+        tag_groups: list[TagGroup] | None = None,
         time_field: str | None = None,
         start_date: datetime | None = None,
         end_date: datetime | None = None,
         limit: int = 100,
         offset: int = 0,
+        cursor: str | None = None,
         request_context: "RequestContext",
     ):
         """
@@ -14362,6 +15228,8 @@ class MemoryEngine(MemoryEngineInterface):
                 past the cap ``total`` is a lower bound and ``total_is_estimate`` is true.
             tags: Filter by tags
             tags_match: How to match tags (any, all, any_strict, all_strict)
+            tag_groups: Compound tag filter, AND-ed with ``tags`` and with any tag scope the
+                operation validator forces, so the forced scope is never widened.
             time_field: Time axis to filter and order by — ``created_at`` (when the
                 document first arrived) or ``updated_at`` (its last write, the
                 default ordering). See :mod:`hindsight_api.engine.time_filter`.
@@ -14369,15 +15237,21 @@ class MemoryEngine(MemoryEngineInterface):
             end_date: Exclusive upper bound on ``time_field`` (half-open window).
             limit: Maximum number of results
             offset: Offset for pagination
+            cursor: The previous page's ``next_cursor``, to walk every page without re-sorting and
+                re-counting the bank on each one. Pass the same filters with it; not with ``offset``.
             request_context: Request context for authentication.
 
         Returns:
-            Dict with items (list of documents without original_text), total count and ``total_is_estimate``
+            Dict with items (list of documents without original_text), total count, ``total_is_estimate``
+            and ``next_cursor``
         """
         await self._authenticate_tenant(request_context)
 
         tag_scope = await self._authorize_bank_read(bank_id, BankReadOperation.LIST_DOCUMENTS, request_context)
         await self._require_bank_exists(bank_id)
+        tag_groups = await self._resolve_fuzzy_tag_groups(bank_id, tag_groups)
+        if tag_scope:
+            tag_groups = [*(tag_groups or []), *tag_scope]
 
         # Validated here rather than inside the Postgres store's SQL builder, because a store that
         # owns its documents never reaches it: without this, an inverted window is a 400 on Postgres and a silently
@@ -14385,8 +15259,11 @@ class MemoryEngine(MemoryEngineInterface):
         validate_time_window(
             time_field=time_field, start_date=start_date, end_date=end_date, allowed=DOCUMENT_TIME_FIELDS
         )
+        if cursor and offset:
+            raise ValueError("Pass either cursor or offset, not both")
 
         from .memories import get_memories
+        from .memories.base import DocumentCursor
 
         # `tags`/`tags_match` and the time window go WITH the call: a store that owns its documents
         # once dropped them and returned the unfiltered page, with a `total` that ignored the filter.
@@ -14397,12 +15274,13 @@ class MemoryEngine(MemoryEngineInterface):
             search_query=search_query,
             tags=tags,
             tags_match=tags_match,
-            tag_groups=tag_scope,
+            tag_groups=tag_groups,
             time_field=time_field,
             start_date=start_date,
             end_date=end_date,
             limit=limit,
             offset=offset,
+            cursor=DocumentCursor.decode(cursor) if cursor else None,
         )
 
     async def get_observation_history(
@@ -14757,17 +15635,61 @@ class MemoryEngine(MemoryEngineInterface):
 
     # ==================== LLM request tracing read methods ====================
 
-    # Column list shared by the flat and grouped llm_requests queries.
-    _LLM_REQUEST_COLUMNS = (
+    # Every llm_requests column the read API returns, except input and output.
+    _LLM_REQUEST_META_COLUMNS = (
         "id, bank_id, operation, scope, trace_id, span_id, parent_span_id, "
         "provider, model, status, started_at, ended_at, duration_ms, "
         "input_tokens, output_tokens, cached_tokens, thoughts_tokens, total_tokens, "
-        "input, output, error, llm_info, metadata"
+        "error, llm_info, metadata"
     )
+    # How much of a call's input and output the list returns. A page can hold
+    # hundreds of calls, each with a prompt of tens of KB (#7433); the full
+    # payload is served one call at a time by get_llm_request.
+    _LLM_REQUEST_PREVIEW_BYTES = 2000
+
+    @classmethod
+    def _llm_request_preview_columns(cls) -> str:
+        """Columns for the list: input/output cut to a preview inside Postgres.
+
+        A payload up to the preview size comes back whole in ``<col>``; a longer one
+        only as its first bytes in ``<col>_head`` plus its size in ``<col>_bytes``,
+        so the full text never leaves the database. The cut is on raw bytes
+        (``convert_to`` → bytea) rather than ``left()``/``length()`` on text: on a
+        SQL_ASCII database those count bytes and can split a character, which fails
+        the query (#5986). Python decodes the head and drops a split last character.
+        """
+        n = cls._LLM_REQUEST_PREVIEW_BYTES
+
+        def preview(col: str) -> str:
+            size = f"octet_length({col}::text)"
+            return (
+                f"CASE WHEN {size} <= {n} THEN {col} END AS {col}, "
+                f"CASE WHEN {size} > {n} THEN substring(convert_to({col}::text, 'UTF8') FROM 1 FOR {n}) "
+                f"END AS {col}_head, {size} AS {col}_bytes"
+            )
+
+        return f"{cls._LLM_REQUEST_META_COLUMNS}, {preview('input')}, {preview('output')}"
 
     @staticmethod
-    def _llm_request_entry(conn: Any, row: Any) -> LLMRequestEntry:
-        """Map a llm_requests row (selected via _LLM_REQUEST_COLUMNS) to the model."""
+    def _llm_payload(conn: Any, row: Any, col: str, preview: bool) -> Any:
+        """The input or output of a llm_requests row: whole, or the preview marker."""
+        if preview and row[f"{col}_head"] is not None:
+            # Shaped like the marker the recorder stores for an oversized payload
+            # (llm_trace._safe_json), but sized in bytes: the cut above is by byte.
+            return {
+                "_truncated": True,
+                "_original_bytes": row[f"{col}_bytes"],
+                "preview": bytes(row[f"{col}_head"]).decode("utf-8", "ignore"),
+            }
+        return conn.parse_json(row[col]) if row[col] is not None else None
+
+    @classmethod
+    def _llm_request_entry(cls, conn: Any, row: Any, *, preview: bool) -> LLMRequestEntry:
+        """Map a llm_requests row to the model.
+
+        ``preview`` rows were selected with ``_llm_request_preview_columns``; the
+        others with plain ``input, output``.
+        """
         return LLMRequestEntry(
             id=str(row["id"]),
             bank_id=row["bank_id"],
@@ -14787,8 +15709,8 @@ class MemoryEngine(MemoryEngineInterface):
             cached_tokens=row["cached_tokens"],
             thoughts_tokens=row["thoughts_tokens"],
             total_tokens=row["total_tokens"],
-            input=conn.parse_json(row["input"]) if row["input"] is not None else None,
-            output=conn.parse_json(row["output"]) if row["output"] is not None else None,
+            input=cls._llm_payload(conn, row, "input", preview),
+            output=cls._llm_payload(conn, row, "output", preview),
             error=row["error"],
             llm_info=conn.parse_json(row["llm_info"]) if row["llm_info"] is not None else {},
             metadata=conn.parse_json(row["metadata"]) if row["metadata"] is not None else {},
@@ -14815,6 +15737,8 @@ class MemoryEngine(MemoryEngineInterface):
         trace_id: str | None = None,
         document_id: str | None = None,
         memory_id: str | None = None,
+        operation_id: str | None = None,
+        otel_trace_id: str | None = None,
         start_date: datetime | None = None,
         end_date: datetime | None = None,
         group: bool = False,
@@ -14874,6 +15798,33 @@ class MemoryEngine(MemoryEngineInterface):
             where_clauses.append(f"metadata->>'document_id' = ${idx}")
             params.append(document_id)
             idx += 1
+        if otel_trace_id is not None:
+            # The distributed (OpenTelemetry) trace a call ran in; see traced_call_metadata.
+            where_clauses.append(f"metadata->>'otel_trace_id' = ${idx}")
+            params.append(otel_trace_id.lower())
+            idx += 1
+        if operation_id is not None:
+            # Calls carry the id of the background operation whose task made them. A
+            # batch retain's calls are made by its sub-batches, so a parent also
+            # matches its children's calls. Calls traced before this existed have no id.
+            op_ids = [operation_id]
+            try:
+                op_uuid = uuid.UUID(operation_id)
+            except ValueError:
+                op_uuid = None
+            if op_uuid is not None:
+                backend = await self._get_backend()
+                async with acquire_with_retry(backend) as conn:
+                    rows = await conn.fetch(
+                        f"SELECT operation_id FROM {fq_table('async_operations')} "
+                        "WHERE bank_id = $1 AND result_metadata::jsonb @> $2::jsonb",
+                        bank_id,
+                        json.dumps({"parent_operation_id": str(op_uuid)}),
+                    )
+                op_ids += [str(r["operation_id"]) for r in rows]
+            where_clauses.append(f"metadata->>'operation_id' = ANY(${idx}::text[])")
+            params.append(op_ids)
+            idx += 1
         if memory_id is not None:
             # Match the run(s) that produced this memory (metadata.memory_ids) or
             # consumed it as a consolidation source (metadata.source_memory_ids),
@@ -14894,7 +15845,7 @@ class MemoryEngine(MemoryEngineInterface):
 
         where_sql = " AND ".join(where_clauses)
         table = fq_table("llm_requests")
-        cols = self._LLM_REQUEST_COLUMNS
+        cols = self._llm_request_preview_columns()
 
         backend = await self._get_backend()
         async with acquire_with_retry(backend) as conn:
@@ -14946,7 +15897,7 @@ class MemoryEngine(MemoryEngineInterface):
                     offset,
                 )
 
-            items = [self._llm_request_entry(conn, row) for row in rows]
+            items = [self._llm_request_entry(conn, row, preview=True) for row in rows]
 
         return LLMRequestListResponse(
             bank_id=bank_id,
@@ -14956,6 +15907,39 @@ class MemoryEngine(MemoryEngineInterface):
             items=items,
             retention_days=self._llm_trace_retention_days(),
         )
+
+    async def get_llm_request(
+        self,
+        bank_id: str,
+        request_id: str,
+        *,
+        request_context: "RequestContext",
+    ) -> LLMRequestEntry | None:
+        """One traced LLM request with its full input and output.
+
+        Returns None when the bank does not exist, or the request does not
+        exist in this bank.
+        """
+        try:
+            request_uuid = uuid.UUID(request_id)
+        except ValueError:
+            return None
+        if await self.get_bank_profile(bank_id, request_context=request_context) is None:
+            return None
+        await self._refuse_bank_wide_if_scoped(bank_id, request_context, "read the bank's LLM requests")
+        if _is_oracle():
+            # llm_requests is PostgreSQL-only; see list_llm_requests.
+            return None
+
+        backend = await self._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            row = await conn.fetchrow(
+                f"SELECT {self._LLM_REQUEST_META_COLUMNS}, input, output "
+                f"FROM {fq_table('llm_requests')} WHERE id = $1 AND bank_id = $2",
+                request_uuid,
+                bank_id,
+            )
+            return self._llm_request_entry(conn, row, preview=False) if row is not None else None
 
     async def llm_request_stats(
         self,
@@ -15028,7 +16012,8 @@ class MemoryEngine(MemoryEngineInterface):
                        COALESCE(SUM(output_tokens), 0) AS output_tokens,
                        COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
                        COALESCE(SUM(thoughts_tokens), 0) AS thoughts_tokens,
-                       COALESCE(SUM(total_tokens), 0) AS total_tokens
+                       COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                       COALESCE(SUM(duration_ms), 0) AS duration_ms
                 FROM {table}
                 WHERE {where_sql}
                 GROUP BY bucket, status, series
@@ -15043,6 +16028,7 @@ class MemoryEngine(MemoryEngineInterface):
         statuses_by_bucket: dict[str, dict[str, int]] = {}
         tokens_by_bucket: dict[str, dict[str, int]] = {}
         series_by_bucket: dict[str, dict[str, LLMRequestSeriesSums]] = {}
+        duration_by_bucket: dict[str, int] = {}
         order: list[str] = []
         for row in rows:
             key = row["bucket"].isoformat()
@@ -15050,13 +16036,19 @@ class MemoryEngine(MemoryEngineInterface):
                 statuses_by_bucket[key] = {}
                 tokens_by_bucket[key] = {"input": 0, "output": 0, "cached": 0, "thoughts": 0, "total": 0}
                 series_by_bucket[key] = {}
+                duration_by_bucket[key] = 0
                 order.append(key)
             statuses = statuses_by_bucket[key]
             statuses[row["status"]] = statuses.get(row["status"], 0) + row["count"]
+            duration_by_bucket[key] += row["duration_ms"]
             if split_by:
-                sums = series_by_bucket[key].setdefault(row["series"], LLMRequestSeriesSums(calls=0, tokens=0))
+                sums = series_by_bucket[key].setdefault(
+                    row["series"], LLMRequestSeriesSums(calls=0, tokens=0, errors=0, duration_ms=0)
+                )
                 sums.calls += row["count"]
                 sums.tokens += row["total_tokens"] + row["thoughts_tokens"]
+                sums.errors = (sums.errors or 0) + (row["count"] if row["status"] == "error" else 0)
+                sums.duration_ms = (sums.duration_ms or 0) + row["duration_ms"]
             tok = tokens_by_bucket[key]
             tok["input"] += row["input_tokens"]
             tok["output"] += row["output_tokens"]
@@ -15076,6 +16068,7 @@ class MemoryEngine(MemoryEngineInterface):
                     statuses=statuses_by_bucket[k],
                     total=sum(statuses_by_bucket[k].values()),
                     tokens=LLMRequestTokenSums(**tokens_by_bucket[k]),
+                    duration_ms=duration_by_bucket[k],
                     series=series_by_bucket[k] if split_by else None,
                 )
                 for k in order
@@ -15446,19 +16439,10 @@ class MemoryEngine(MemoryEngineInterface):
         The ``HINDSIGHT_API_DEFAULT_BANK_TEMPLATE`` hook is best-effort, opens
         its own connections and can itself create pinned mental models, so it is
         never run inside the caller's transaction. When ``conn`` is omitted it is
-        applied inline here. When ``conn`` is supplied the caller MUST apply it
-        after committing, gated on the returned flag::
-
-            async with acquire_with_retry(backend) as conn:
-                async with conn.transaction():
-                    created = await self._ensure_bank_exists(bank_id, rc, conn=conn)
-                    ...  # bank-scoped write on the same conn
-            if created:
-                await self._apply_default_bank_template(bank_id, rc)
-
-        A ``conn`` caller must also run that transaction under ``retry_with_backoff``: a fresh
-        bank's plain CREATE INDEX can lose a deadlock to another bank's CONCURRENTLY index DDL,
-        and only the caller can redo the rolled-back transaction (#5830).
+        applied inline here. Pass ``conn`` only through ``_write_in_bank``, which
+        applies it after the commit and retries the transaction: every caller that
+        did both by hand eventually forgot one (#7279 — a folder as a bank's first
+        write never got the template; webhooks never retried the #5830 deadlock).
 
         Concurrency:
           An existence probe runs first, so a write to an already-existing bank
@@ -15536,6 +16520,37 @@ class MemoryEngine(MemoryEngineInterface):
         if created:
             await self._apply_default_bank_template(bank_id, request_context)
         return created
+
+    async def _write_in_bank(
+        self,
+        bank_id: str,
+        request_context: "RequestContext",
+        write: Callable[[Any], Awaitable[_R]],
+    ) -> _R:
+        """Run ``write(conn)`` in one transaction that also creates the bank if it is missing.
+
+        The single path for a write that may be a bank's first: the bank row commits or rolls
+        back with ``write``, and the default bank template is applied after the commit, never
+        inside it (it opens its own connections and can itself create pinned mental models).
+
+        Retried as a whole: a fresh bank's plain CREATE INDEX can lose a deadlock to another
+        bank's CONCURRENTLY index DDL, and only a redo of the rolled-back transaction recovers
+        (#5830). ``created`` is taken from the attempt that committed.
+        """
+        backend = await self._get_backend()
+        created = False
+
+        async def _attempt() -> _R:
+            nonlocal created
+            async with acquire_with_retry(backend) as conn:
+                async with conn.transaction():
+                    created = await self._ensure_bank_exists(bank_id, request_context, conn=conn)
+                    return await write(conn)
+
+        result = await retry_with_backoff(_attempt)
+        if created:
+            await self._apply_default_bank_template(bank_id, request_context)
+        return result
 
     async def _ensure_bank_storage(self, bank_id: str) -> None:
         """Make sure the bank's external storage exists, for a store that owns its own.
@@ -16275,32 +17290,32 @@ class MemoryEngine(MemoryEngineInterface):
         verdict. Its questions are sized to the configured window, counted in the setup's
         tokenizer (#6659); with no window (Hindsight Inference) at the Jev-sized default.
 
-        Reflect runs on the System One providers (typesafe, hindsight) only, as measured; another
-        provider (cloudflare, openai) leaves reflect on agent turns.
+        Reflect runs on the providers it was measured on (REFLECT_DECISION_MODEL_PROVIDERS); a
+        provider added later leaves reflect on agent turns until it is checked there too.
         """
         model = self._decision_engine_for("reflect")
         if model is None:
             return None
-        if model.provider not in SYSTEM_ONE_DECISION_MODEL_PROVIDERS:
+        if model.provider not in REFLECT_DECISION_MODEL_PROVIDERS:
             if not self._reflect_decision_model_unsupported_logged:
                 self._reflect_decision_model_unsupported_logged = True
                 logger.warning(
-                    "Reflect's decision model supports only the typesafe and hindsight providers, not %r: "
-                    "reflect keeps agent turns.",
+                    "Reflect's decision model supports only the %s providers, not %r: reflect keeps agent turns.",
+                    ", ".join(sorted(REFLECT_DECISION_MODEL_PROVIDERS)),
                     model.provider,
                 )
             return None
         return model
 
-    async def _prune_reflect_evidence(self, query: str, texts: list[str]) -> list[bool]:
-        """Keep flags for the first retrieval of a decision-orchestrated reflect."""
+    async def _prune_reflect_evidence(self, query: str, texts: list[str]) -> list[float]:
+        """Rank scores for the first retrieval of a decision-orchestrated reflect: higher ranks
+        first, and 0.0 for a candidate the decision model cut."""
         model = self._reflect_decision_model()
         assert model is not None  # only wired when a decision model is configured
         # The recall cut keeps at most 12; a reflect answer can need more (a count over seven
         # customers is seven facts plus the observations about them). The floor guards the
         # cut's coarse levels: on that count it kept five.
-        scores = await model.rank(query, texts, prune=True, shortlist=25, min_keep=15)
-        return [score > 0.0 for score in scores]
+        return await model.rank(query, texts, prune=True, shortlist=25, min_keep=15)
 
     def _llm_for_reflect_operation(self, operation_label: str) -> "LLMConfig | MultiLLMProvider":
         """Pick the LLM for a reflect-pipeline run: interactive, or background refresh.
@@ -16341,8 +17356,16 @@ class MemoryEngine(MemoryEngineInterface):
         created_after: datetime | None = None,
         created_before: datetime | None = None,
         answer_as_document: bool = False,
+        abstain: bool = False,
+        evidence_text_only: bool = False,
         _skip_span: bool = False,
         _operation_label: str = "reflect",
+        # Internal, never from the API: a hard cap on the run's LLM calls (run_reflect_agent's max_llm_calls).
+        _max_llm_calls: int | None = None,
+        # Internal, never from the API: the operation the validator hooks see (ReflectContext.operation).
+        # Apart from _operation_label, which picks the LLM and names its calls: a session's check is
+        # its own operation to a validator but the same reflect to the model.
+        _validator_operation: str = "reflect",
     ) -> ReflectResult:
         """
         Reflect and formulate an answer using an agentic loop with tools.
@@ -16433,6 +17456,7 @@ class MemoryEngine(MemoryEngineInterface):
                 request_context=request_context,
                 budget=budget,
                 context=context,
+                operation=_validator_operation,
             )
             await self._validate_operation(self._operation_validator.validate_reflect(ctx))
 
@@ -16455,7 +17479,9 @@ class MemoryEngine(MemoryEngineInterface):
         # one bank started in the same millisecond the same id.
         reflect_id = f"{bank_id[:8]}-{int(time.time() * 1000) % 100000}-{uuid.uuid4().hex[:6]}"  # noqa: TID251
         tags_info = f", tags={tags} ({tags_match})" if tags else ""
-        logger.info(f"[REFLECT {reflect_id}] Starting agentic reflect for query: {query[:50]}...{tags_info}")
+        # The query is the user's words: INFO carries only its length, DEBUG the preview (#7428).
+        logger.info(f"[REFLECT {reflect_id}] Starting agentic reflect, query_length={len(query)}{tags_info}")
+        logger.debug(f"[REFLECT {reflect_id}] query preview: {query[:50]!r}")
 
         # Get bank profile for agent identity
         _mark("validate")
@@ -16533,6 +17559,7 @@ class MemoryEngine(MemoryEngineInterface):
                     tag_groups=tag_groups,
                     exclude_ids=exclude_mental_model_ids,
                     last_memory_write_at=last_memory_write_at,
+                    enable_text_search=resolved_reflect_config.enable_text_search,
                 )
 
         async def read_mental_models_fn(page_ids: list[str], max_tokens: int) -> dict[str, Any]:
@@ -16667,10 +17694,10 @@ class MemoryEngine(MemoryEngineInterface):
                 kb_images=kb_images,
             )
 
-        async def expand_fn(memory_ids: list[str], depth: str) -> dict[str, Any]:
+        async def expand_fn(memory_ids: list[str]) -> dict[str, Any]:
             async with backend.acquire() as conn:
                 return await tool_expand(
-                    conn, bank_id, memory_ids, depth, tags=tags, tags_match=tags_match, tag_groups=tag_groups
+                    conn, bank_id, memory_ids, tags=tags, tags_match=tags_match, tag_groups=tag_groups
                 )
 
         # Load directives from the dedicated directives table.
@@ -16725,7 +17752,9 @@ class MemoryEngine(MemoryEngineInterface):
         # settings, not per bank: what the model is shown costs the operator.
         kb_images = (
             config.reflect_kb_search_max_images
-            if not is_refresh and config.reflect_kb_search_images and reflect_llm.supports_vision() is True
+            if not is_refresh
+            and config.reflect_kb_search_images
+            and _slot_supports_vision(get_config().reflect_llm_vision, reflect_llm) is True
             else 0
         )
 
@@ -16771,12 +17800,16 @@ class MemoryEngine(MemoryEngineInterface):
                             llm_output_language=getattr(resolved_reflect_config, "llm_output_language", None),
                             cancel_check=request_context.raise_if_cancelled,
                             store_document_text=config_dict.get("store_document_text", DEFAULT_STORE_DOCUMENT_TEXT),
+                            observations_show_source_facts=reflect_source_facts_max_tokens != -1,
                             answer_as_document=answer_as_document,
                             tool_token_limits=tool_token_limits,
                             evidence_is_sufficient_fn=decision_model.evidence_is_sufficient if decision_model else None,
                             prune_evidence_fn=self._prune_reflect_evidence if decision_model else None,
+                            abstain=abstain,
+                            evidence_text_only=evidence_text_only,
                             reflect_id=reflect_id,
                             tz=bank_timezone(resolved_reflect_config),
+                            max_llm_calls=_max_llm_calls,
                         )
             except (asyncio.CancelledError, OperationCancelledError):
                 # Logged here, under this reflect's id, because the HTTP layer's
@@ -16790,12 +17823,17 @@ class MemoryEngine(MemoryEngineInterface):
                 raise
             except asyncio.TimeoutError:
                 total_time = time.perf_counter() - reflect_start
+                _mark("agent")
                 logger.error(
-                    "[REFLECT %s] Wall-clock timeout after %.1fs (limit: %ss) for query: %.50s...",
+                    "[REFLECT %s] Wall-clock timeout after %.1fs (limit: %ss) | %s | query_length=%d",
                     reflect_id,
                     total_time,
                     wall_timeout,
-                    query,
+                    " ".join(
+                        f"{step}={int((at - before) * 1000)}ms"
+                        for (_, before), (step, at) in zip(_timeline, _timeline[1:])
+                    ),
+                    len(query),
                 )
                 raise TimeoutError(
                     f"Reflect operation timed out after {wall_timeout} seconds. "
@@ -16820,7 +17858,13 @@ class MemoryEngine(MemoryEngineInterface):
 
             # Convert agent LLM trace to LLMCallTrace objects
             llm_trace_result = [
-                LLMCallTrace(scope=lc.scope, duration_ms=lc.duration_ms, started_at_ms=lc.started_at_ms)
+                LLMCallTrace(
+                    scope=lc.scope,
+                    duration_ms=lc.duration_ms,
+                    started_at_ms=lc.started_at_ms,
+                    input_tokens=lc.input_tokens,
+                    output_tokens=lc.output_tokens,
+                )
                 for lc in agent_result.llm_trace
             ]
 
@@ -16843,7 +17887,9 @@ class MemoryEngine(MemoryEngineInterface):
                 "directives": [],
             }
             seen_memory_ids: set[str] = set()
-            for tc in agent_result.tool_trace:
+            # An abstained answer used nothing: what was retrieved did not answer the request.
+            answered_from = [] if agent_result.abstained else agent_result.tool_trace
+            for tc in answered_from:
                 if tc.tool in ("recall", "expand"):
                     for memory in returned_memories(tc.tool, tc.output):
                         # Only include memories that the agent declared as used (or all if none specified)
@@ -16895,7 +17941,7 @@ class MemoryEngine(MemoryEngineInterface):
                 for read_model in trace_call.output.get("mental_models", [])
                 if read_model.get("id")
             }
-            for tc in agent_result.tool_trace:
+            for tc in answered_from:
                 if tc.tool == "get_mental_model":
                     # Single model lookup (with full details)
                     if tc.output.get("found") and "model" in tc.output:
@@ -16976,6 +18022,7 @@ class MemoryEngine(MemoryEngineInterface):
             # Return response (compatible with existing API)
             result = ReflectResult(
                 text=agent_result.text,
+                abstained=agent_result.abstained,
                 document=agent_result.document,
                 based_on=based_on,
                 structured_output=agent_result.structured_output,
@@ -16997,6 +18044,7 @@ class MemoryEngine(MemoryEngineInterface):
                     result=result,
                     success=True,
                     error=None,
+                    operation=_validator_operation,
                 )
                 try:
                     await self._operation_validator.on_reflect_complete(result_ctx)
@@ -17095,11 +18143,10 @@ class MemoryEngine(MemoryEngineInterface):
         matching observations are grouped, so a scope gets its own topics, not a filtered copy of
         the whole bank's.
 
-        # ponytail: scans every observation and rebuilds on each call (~0.06s for 2.5k observations).
-        # Cache by the bank's last write once banks are large.
+        # ponytail: scans every observation and rebuilds on each call (~8s for 237k observations,
+        # off the event loop). Cache by the bank's last write if that gets too slow.
         """
         from .memories import get_memories
-        from .observation_tree import TreeObservation, build_observation_tree
 
         await self._authenticate_tenant(request_context)
         tag_scope = await self._authorize_bank_read(bank_id, BankReadOperation.LIST_MEMORY_UNITS, request_context)
@@ -17108,55 +18155,64 @@ class MemoryEngine(MemoryEngineInterface):
         # The caller's tag scope narrows the tree like any other read's.
         if tag_scope:
             tag_groups = [*(tag_groups or []), *tag_scope]
-        store = get_memories()
-        async with self._store_read_conn(bank_id) as conn:
-            units = await store.scan_all_memories(
-                conn=conn,
-                fq_table=fq_table,
-                bank_id=bank_id,
-                fact_types=["observation"],
-                tags=tags,
-                tags_match=tags_match,
-                tag_groups=tag_groups or None,
-            )
-            if store.store_owned_for(bank_id):
-                # A store that owns its memories returns each one with its full entity ids, an
-                # observation's included (unioned from its sources when written), as export
-                # relies on. So only the names are left to look up: `entity_map_for_units` would
-                # read every observation a second time to recover ids already in hand, which
-                # on a bank with ~16k observations is about half the entity step. The map is
-                # built the way recall builds it from ids in hand, in the SQL path's shape.
-                ids_by_unit = {u.unit_id: u.entity_ids for u in units}
-                names = await store.resolve_entity_names(
+        # One build per bank at a time: each holds every observation and its features in memory, and a
+        # refresh or a second tab used to start another alongside (~15 GiB and an OOM kill, #7029).
+        # A waiter whose client leaves is cancelled while queued.
+        # ponytail: per-process lock; with several workers each can still run one build.
+        lock = self._observation_tree_locks.setdefault((asyncio.get_running_loop(), bank_id), asyncio.Lock())
+        async with lock:
+            store = get_memories()
+            async with self._store_read_conn(bank_id) as conn:
+                units = await store.scan_all_memories(
                     conn=conn,
                     fq_table=fq_table,
                     bank_id=bank_id,
-                    entity_ids=list({e for ids in ids_by_unit.values() for e in ids}),
+                    fact_types=["observation"],
+                    tags=tags,
+                    tags_match=tags_match,
+                    tag_groups=tag_groups or None,
                 )
-                entity_map = _entity_map_from_results(ids_by_unit, names)
-            else:
-                # SQL stores leave `entity_ids` empty on a scanned row, and an observation
-                # inherits its source memories' entities, which this resolves.
-                entity_map = await store.entity_map_for_units(
-                    conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=[u.unit_id for u in units]
-                )
-        observations = [
-            TreeObservation(
-                id=u.unit_id,
-                text=u.text,
-                proof_count=u.proof_count or 1,
-                entities=[e["canonical_name"] for e in entity_map.get(u.unit_id, [])],
-                occurred_start=u.occurred_start,
-                occurred_end=u.occurred_end,
-                mentioned_at=u.mentioned_at,
-                updated_at=u.updated_at,
-                tags=list(u.tags or []),
-            )
-            for u in units
-        ]
-        # CPU-bound (~0.1s per few thousand observations): off the event loop, like the entity graph.
-        tz = bank_timezone(await self._config_resolver.resolve_full_config(bank_id, request_context))
-        return await asyncio.to_thread(build_observation_tree, observations, bank_id, tz)
+                if store.store_owned_for(bank_id):
+                    # A store that owns its memories returns each one with its full entity ids, an
+                    # observation's included (unioned from its sources when written), as export
+                    # relies on. So only the names are left to look up: `entity_map_for_units` would
+                    # read every observation a second time to recover ids already in hand, which
+                    # on a bank with ~16k observations is about half the entity step. The map is
+                    # built the way recall builds it from ids in hand, in the SQL path's shape.
+                    ids_by_unit = {u.unit_id: u.entity_ids for u in units}
+                    names = await store.resolve_entity_names(
+                        conn=conn,
+                        fq_table=fq_table,
+                        bank_id=bank_id,
+                        entity_ids=list({e for ids in ids_by_unit.values() for e in ids}),
+                    )
+                    entity_map = _entity_map_from_results(ids_by_unit, names)
+                else:
+                    # SQL stores leave `entity_ids` empty on a scanned row, and an observation
+                    # inherits its source memories' entities, which this resolves. In pages: one
+                    # query for every observation returned millions of rows and held the event loop
+                    # while they became Python objects (#7029); a page at a time keeps each step short.
+                    unit_ids = [u.unit_id for u in units]
+                    entity_map = {}
+                    for start in range(0, len(unit_ids), _OBSERVATION_TREE_ENTITY_PAGE):
+                        entity_map.update(
+                            await store.entity_map_for_units(
+                                conn=conn,
+                                fq_table=fq_table,
+                                bank_id=bank_id,
+                                unit_ids=unit_ids[start : start + _OBSERVATION_TREE_ENTITY_PAGE],
+                            )
+                        )
+            tz = bank_timezone(await self._config_resolver.resolve_full_config(bank_id, request_context))
+            # Off the event loop, like the entity graph: building the observations and the tree is
+            # seconds of CPU on a large bank, and health checks and every other request wait meanwhile.
+            stop = threading.Event()
+            try:
+                return await asyncio.to_thread(_build_observation_tree_from_units, units, entity_map, bank_id, tz, stop)
+            except asyncio.CancelledError:
+                # The request was abandoned; the thread can't be cancelled, so tell it to stop.
+                stop.set()
+                raise
 
     async def get_entity_graph(
         self,
@@ -17334,8 +18390,8 @@ class MemoryEngine(MemoryEngineInterface):
             pattern_clause = ""
             params: list[Any] = [bank_id]
             if pattern:
-                sql_pattern = pattern.replace("*", "%")
-                pattern_clause = "AND tag ILIKE $2"
+                sql_pattern = escape_like(pattern).replace("*", "%")
+                pattern_clause = "AND tag ILIKE $2 ESCAPE '!'"
                 params.append(sql_pattern)
 
             # Get backend-specific SQL fragments for tag listing
@@ -18518,7 +19574,6 @@ class MemoryEngine(MemoryEngineInterface):
         _refuse_tags_outside_scope(tags, tag_scope)
         self._refuse_unwritable(tags, await self._write_tag_scope(bank_id, request_context), "a mental model")
         trigger = _scope_mental_model_trigger(trigger, tag_scope)
-        backend = await self._get_backend()
 
         embedding_vec = await self._mental_model_embedding_vector(bank_id, name, content)
         embedding = str(embedding_vec) if embedding_vec else None
@@ -18529,38 +19584,23 @@ class MemoryEngine(MemoryEngineInterface):
         # mental_models.bank_id has a FK to banks. Retain creates banks lazily;
         # pinned model creation must do the same. The lazy bank-create runs inside
         # the same transaction as the INSERT below, so a freshly-created bank never
-        # outlives a mental-model insert that ultimately fails.
-        #
-        # Retried as a whole transaction: creating a bank builds its vector indexes with a plain
-        # CREATE INDEX (ShareLock on the shared memory_units table), which can lose a deadlock to
-        # a concurrent CONCURRENTLY build/drop of another bank's index (#5830). The transaction
-        # rolled back, so a redo is safe.
-        created = False
-
-        async def _write() -> Any:
-            nonlocal created
-            async with acquire_with_retry(backend) as conn:
-                async with conn.transaction():
-                    created = await self._ensure_bank_exists(
-                        bank_id,
-                        request_context,
-                        conn=conn,
-                    )
-                    return await self._insert_pinned_mental_model(
-                        conn,
-                        mental_model_id=mental_model_id,
-                        bank_id=bank_id,
-                        name=name,
-                        source_query=source_query,
-                        content=content,
-                        embedding=embedding,
-                        tags=tags,
-                        max_tokens=max_tokens,
-                        trigger=trigger,
-                    )
+        # outlives a mental-model insert that ultimately fails (retried whole: see _write_in_bank).
+        async def _write(conn: Any) -> Any:
+            return await self._insert_pinned_mental_model(
+                conn,
+                mental_model_id=mental_model_id,
+                bank_id=bank_id,
+                name=name,
+                source_query=source_query,
+                content=content,
+                embedding=embedding,
+                tags=tags,
+                max_tokens=max_tokens,
+                trigger=trigger,
+            )
 
         try:
-            row = await retry_with_backoff(_write)
+            row = await self._write_in_bank(bank_id, request_context, _write)
         except asyncpg.UniqueViolationError as exc:
             # mental_models_pkey is the table's only unique constraint, so a violation naming
             # this table is the caller's id colliding with a model that already exists. Anything
@@ -18578,11 +19618,6 @@ class MemoryEngine(MemoryEngineInterface):
         self._index_created_page_soon(
             bank_id, mental_model_id, index_text=_page_index_text(row["name"], row["content"]), embedding=embedding_vec
         )
-
-        # Best-effort default-template hook runs after the bank-create commits
-        # (it opens its own connections and can create pinned models).
-        if created:
-            await self._apply_default_bank_template(bank_id, request_context)
 
         logger.info(f"[MENTAL_MODELS] Created pinned mental model '{name}' for bank {bank_id}")
         return self._row_to_mental_model(row)
@@ -18624,7 +19659,9 @@ class MemoryEngine(MemoryEngineInterface):
         refresh has stamped since the migration backfill). A still-uncommitted straddling
         row is excluded from the max, so when it commits it stays newer than the watermark
         and is caught next time; ``None`` leaves the column untouched, so an in-flight
-        first row is not skipped.
+        first row is not skipped. On Postgres the watermark is also kept below the start
+        of the oldest still-open write (``_cap_below_open_writes``), so a write that
+        started before the newest row seen but commits after it is not skipped (#7477).
 
         ``newest_in_scope`` is the same reading *unclamped*, bounded below by the delta
         window's ``created_after``, and is what the refresh's emptiness check (#3875)
@@ -18650,6 +19687,9 @@ class MemoryEngine(MemoryEngineInterface):
                 bank_id,
                 mental_model_id,
             )
+            # Taken before the max, not after: see open_writes_floor for why that order
+            # covers every write the max cannot see.
+            open_writes_floor = await get_memories().open_writes_floor(conn=conn)
             newest_in_scope = await get_memories().newest_memory_updated_at(
                 conn=conn,
                 fq_table=fq_table,
@@ -18663,11 +19703,10 @@ class MemoryEngine(MemoryEngineInterface):
             )
         if newest_in_scope is None:
             return _MentalModelScopeWatermark(newest_in_scope=None, watermark=None)
+        watermark = _cap_below_open_writes(newest_in_scope, open_writes_floor)
         if current_memory_seen_at is not None:
-            return _MentalModelScopeWatermark(
-                newest_in_scope=newest_in_scope, watermark=max(newest_in_scope, current_memory_seen_at)
-            )
-        return _MentalModelScopeWatermark(newest_in_scope=newest_in_scope, watermark=newest_in_scope)
+            watermark = max(watermark, current_memory_seen_at)
+        return _MentalModelScopeWatermark(newest_in_scope=newest_in_scope, watermark=watermark)
 
     async def _gate_delta_refresh(
         self,
@@ -18762,7 +19801,15 @@ class MemoryEngine(MemoryEngineInterface):
             listed[memory.fact_type] = listed.get(memory.fact_type, 0) + 1
             if could_change:
                 kept.setdefault(memory.fact_type, []).append(
-                    MemoryFact(id=memory.unit_id, text=memory.text, fact_type=memory.fact_type, context=memory.context)
+                    MemoryFact(
+                        id=memory.unit_id,
+                        text=memory.text,
+                        fact_type=memory.fact_type,
+                        context=memory.context,
+                        occurred_start=memory.occurred_start.isoformat() if memory.occurred_start else None,
+                        occurred_end=memory.occurred_end.isoformat() if memory.occurred_end else None,
+                        mentioned_at=memory.mentioned_at.isoformat() if memory.mentioned_at else None,
+                    )
                 )
         if kept:
             # Reflect hands the delta edit the bank's directives too, scoped like the
@@ -18974,16 +20021,18 @@ class MemoryEngine(MemoryEngineInterface):
         # run recomputes the same set) and covers invalidation, every delete path, and
         # the observation sweep without instrumenting any of them.
         #
-        # Only delta needs this. A full refresh regenerates the document from live
-        # facts and rebuilds ``based_on`` wholesale, so a retracted fact cannot survive
-        # either surface. It is read before reflect runs because it can turn delta off.
+        # Both modes read it. A full refresh rebuilds the document and ``based_on``
+        # from live facts, so a partly retracted grounding cannot survive it — but a
+        # full refresh with nothing left in scope keeps the document as it is, and
+        # only this lookup can tell that its whole source was deleted (#7230). It is
+        # read before reflect runs because it can turn delta off.
         retracted = RetractedGrounding()
         retraction_deferred_reason: str | None = None
         # Set once the unsay pass has run to completion, which is what licenses
         # pruning the retracted ids out of based_on below.
         retraction_handled = False
         retraction_operations: MentalModelDeltaOperations | None = None
-        if use_delta:
+        if has_delta_baseline:
             stored_based_on = (mental_model.get("reflect_response") or {}).get("based_on")
             cited_ids = based_on_fact_ids(stored_based_on)
             if cited_ids:
@@ -18999,7 +20048,9 @@ class MemoryEngine(MemoryEngineInterface):
                         conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=cited_ids
                     )
                     retracted = partition_retracted(stored_based_on, live_ids)
-                    if retracted:
+                    # A full rebuild drops a partly retracted grounding by itself; only
+                    # a page whose whole source is gone is worth the wait there.
+                    if retracted and (use_delta or retracted.unresolvable):
                         # Re-ingesting a document deletes its facts and re-extracts them
                         # under fresh ids, so the old ones read exactly like a retraction.
                         # The replacements are not observations yet — those are minted by a
@@ -19029,9 +20080,13 @@ class MemoryEngine(MemoryEngineInterface):
         # replacements are not there yet, and a rebuild then would empty the page.
         gone_citations = 0
         if retracted.unresolvable and retraction_deferred_reason is None:
-            use_delta = False
-            mode_fallback_reason = "grounding_gone"
+            if use_delta:
+                use_delta = False
+                mode_fallback_reason = "grounding_gone"
             gone_citations = retracted.cited_count
+            retracted = RetractedGrounding()
+        elif not use_delta:
+            # A full rebuild drops the dead citations by itself; no unsay pass.
             retracted = RetractedGrounding()
 
         tag_filtering = _resolve_refresh_tag_filtering(model_tags, trigger_data)
@@ -19114,8 +20169,8 @@ class MemoryEngine(MemoryEngineInterface):
         )
         processed_watermark = scope_watermark.watermark
 
-        # Tell the reflect agent what this page is about, and — full vs delta — how to
-        # treat time: see build_mental_model_refresh_context.
+        # Tell the reflect agent what this page is about, and — for a full refresh only —
+        # how to treat time: see build_mental_model_refresh_context.
         from .reflect.prompts import build_mental_model_refresh_context
 
         reflect_kwargs["context"] = build_mental_model_refresh_context(mm_name, delta=created_after is not None)
@@ -19207,13 +20262,17 @@ class MemoryEngine(MemoryEngineInterface):
                         }
                     )
                 else:
-                    # MemoryFact object with .id, .text, .context attributes
+                    # MemoryFact object. The dates go along so the delta edit can tell
+                    # which of two facts is later (#7303).
                     serialized_facts.append(
                         {
                             "id": str(fact.id),
                             "text": fact.text,
                             "type": fact_type,
                             "context": fact.context,
+                            "occurred_start": fact.occurred_start,
+                            "occurred_end": fact.occurred_end,
+                            "mentioned_at": fact.mentioned_at,
                         }
                     )
             based_on_serialized_payload[fact_type] = serialized_facts
@@ -19522,6 +20581,8 @@ class MemoryEngine(MemoryEngineInterface):
                     max_output_tokens=delta_max_tokens,
                     document_tokens=document_tokens,
                     document_budget=doc_max_tokens,
+                    # Fact dates in the bank's zone, like every other prompt (#6441).
+                    tz=bank_timezone(await self._config_resolver.resolve_full_config(bank_id, request_context)),
                 )
                 # Trace the delta call. Unlike the synthesis, this runs on the raw
                 # ``_reflect_llm_config`` outside ``reflect_async``'s trace context,
@@ -19684,6 +20745,11 @@ class MemoryEngine(MemoryEngineInterface):
         # empty-candidate guard below keeps refusing it.
         write_empty = gone_citations > 0 and not has_sources
         if not has_sources and not delta_applied and not write_empty:
+            # The page is kept, so what it cites is kept too. This run read nothing, so
+            # its own based_on is empty; storing that beside the kept prose would leave
+            # a page citing nothing, and no later refresh could notice its source is
+            # gone (#7230). A page that never stored one cites nothing yet.
+            reflect_response_payload["based_on"] = (mental_model.get("reflect_response") or {}).get("based_on") or {}
             return _finish(
                 effective_mode=effective_mode,
                 mode_fallback_reason=mode_fallback_reason,
@@ -19825,6 +20891,9 @@ class MemoryEngine(MemoryEngineInterface):
                 the watermark are left untouched, so a retry reads the same window
                 again, and the reason is recorded on the operation and in the model's
                 history.
+            DeferOperation: The page was cleared or edited while the refresh ran
+                (#7454). Nothing was written; the worker reruns the refresh on the
+                page as it is now. Not a failure, so nothing records one.
         """
         await self._authenticate_tenant(request_context)
 
@@ -19880,9 +20949,6 @@ class MemoryEngine(MemoryEngineInterface):
                         outcome="refresh_failed_error",
                         failure_reason=failure_reason,
                         error_message=detail,
-                        # A reranker or embedder that timed out inside a search answers
-                        # on the next trigger; only a failure that would repeat pauses (#6582).
-                        pause_automatic=not is_transient_remote_error(exc),
                     )
                     raise MentalModelRefreshError(
                         f"Refresh failed for mental_model_id={mental_model_id}: {detail} "
@@ -19939,19 +21005,6 @@ class MemoryEngine(MemoryEngineInterface):
             prev_structured_output = (mental_model.get("reflect_response") or {}).get("structured_output")
             prev_based_on = (mental_model.get("reflect_response") or {}).get("based_on")
 
-            async def _structured_output_for(content_text: str) -> StructuredOutputResult:
-                if not response_schema or not content_text.strip():
-                    return StructuredOutputResult(error="no response_schema, or the content was empty")
-                from .reflect.agent import _generate_structured_output
-
-                return await _generate_structured_output(
-                    content_text,
-                    response_schema,
-                    self._reflect_llm_config,
-                    f"mm-{mental_model_id[:8]}",
-                    mental_model.get("max_tokens"),
-                )
-
             if run.outcome == "content_preserved_no_new_facts":
                 logger.info(
                     f"[MENTAL_MODELS] Refresh for {mental_model_id} ({run.effective_mode}): "
@@ -19973,6 +21026,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # there is, so it counts. Left unstamped, a full_refresh_cron on a
                     # quiet scope would come due again on every scheduler tick.
                     full_refresh_completed=run.effective_mode == "full",
+                    refresh_baseline=run.current_content,
                     request_context=request_context,
                 )
 
@@ -20010,6 +21064,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # and stamping the query of a run that wrote nothing makes the
                     # retry after a failed full refresh (source_query changed) run as
                     # a delta against the old query's document (#4579).
+                    refresh_baseline=run.current_content,
                     request_context=request_context,
                 )
                 # ``refresh_skipped`` above is only readable until the next refresh
@@ -20070,8 +21125,20 @@ class MemoryEngine(MemoryEngineInterface):
             # persisting content with no structured view (which would also clobber the
             # previously-stored value); failing here leaves content/structured untouched,
             # so the prior content and structured_output are preserved for retry.
-            if response_schema:
-                structured = await _structured_output_for(run.final_content)
+            # An empty document reaching this point was emptied on purpose (its whole
+            # source is gone — every accidental empty failed above), so it has no
+            # structured view: store none rather than fail a refresh whose retry is
+            # bound to come back the same (#7277).
+            if response_schema and run.final_content.strip():
+                from .reflect.agent import _generate_structured_output
+
+                structured = await _generate_structured_output(
+                    run.final_content,
+                    response_schema,
+                    self._reflect_llm_config,
+                    f"mm-{mental_model_id[:8]}",
+                    mental_model.get("max_tokens"),
+                )
                 if structured.structured_output is None:
                     await _preserve_and_fail(
                         reason="structured_output_failed",
@@ -20096,6 +21163,7 @@ class MemoryEngine(MemoryEngineInterface):
                 refresh_completed=True,
                 full_refresh_completed=run.effective_mode == "full",
                 structured_content=(run.final_structured.model_dump() if run.final_structured is not None else None),
+                refresh_baseline=run.current_content,
                 request_context=request_context,
             )
 
@@ -20212,6 +21280,7 @@ class MemoryEngine(MemoryEngineInterface):
         refresh_completed: bool = False,
         full_refresh_completed: bool = False,
         structured_content: dict[str, Any] | None = None,
+        refresh_baseline: str | None = None,
         conn: Any | None = None,
         request_context: "RequestContext",
     ) -> dict[str, Any] | None:
@@ -20241,6 +21310,12 @@ class MemoryEngine(MemoryEngineInterface):
             full_refresh_completed: True when that completed refresh ran in full mode;
                 also stamps ``last_full_refreshed_at``, the clock ``full_refresh_cron``
                 comes due against.
+            refresh_baseline: Set by a refresh only: the stripped content it read when
+                it started. The write goes through only if the stored content is still
+                that text. Otherwise the page was cleared or edited while the refresh
+                ran, nothing is written, and ``DeferOperation`` makes the worker rerun
+                the refresh on the new content (#7454). Manual edits leave it None and
+                always write.
             conn: Run on this connection instead of acquiring one, so the write joins
                 the caller's open transaction and rolls back with it. Used by the
                 pages patch, where the backing model and its node row have to
@@ -20318,7 +21393,21 @@ class MemoryEngine(MemoryEngineInterface):
         new_embedding_vec: list[float] | None = None
         current_row: Any = None
         document_changed = name is not None or content is not None
-        if document_changed:
+
+        # A refresh spends its LLM call on the content it read at the start. If the page
+        # was cleared or edited meanwhile, writing now would bring the old text back, or
+        # stamp its watermark or failure on the newer version (#7454). So a refresh's
+        # write is a compare-and-set on that content: on a mismatch it writes nothing and
+        # the worker reruns it from the page as it is now. Compared in Python, not in the
+        # UPDATE's WHERE, because Oracle cannot compare a CLOB there.
+        def _refuse_if_moved(row: Any) -> None:
+            if refresh_baseline is not None and (row["content"] or "").strip() != refresh_baseline:
+                raise DeferOperation(
+                    exec_date=datetime.now(UTC),
+                    reason=f"mental model {mental_model_id} changed while its refresh ran; rerunning on the new content",
+                )
+
+        if document_changed or refresh_baseline is not None:
             async with use_or_acquire(backend, conn) as read_conn:
                 current_row = await read_conn.fetchrow(
                     f"SELECT name, content FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2",
@@ -20327,7 +21416,13 @@ class MemoryEngine(MemoryEngineInterface):
                 )
             if current_row is None:
                 return None
+            # Refresh writes that carry no content (preserve, failure) rely on this unlocked
+            # read, which leaves a millisecond window before their UPDATE; taking the row lock
+            # for them too would close it. The content write re-checks under the row lock it
+            # already takes below.
+            _refuse_if_moved(current_row)
 
+        if document_changed:
             new_embedding_vec = await self._mental_model_embedding_vector(
                 bank_id,
                 name if name is not None else (current_row["name"] or ""),
@@ -20361,6 +21456,7 @@ class MemoryEngine(MemoryEngineInterface):
                 )
                 if locked_row is None:
                     return None
+                _refuse_if_moved(locked_row)
                 if trigger is not None:
                     trigger = self._merge_trigger(trigger, base=self._stored_trigger(locked_row["trigger"]))
                     trigger = _scope_mental_model_trigger(trigger, tag_scope)
@@ -20647,6 +21743,42 @@ class MemoryEngine(MemoryEngineInterface):
                 """
             await conn.execute(trim_sql, mental_model_id, bank_id, max_entries)
 
+    async def _pause_automatic_refresh_after_final_failure(self, task_dict: dict[str, Any], e: Exception) -> None:
+        """Pause a model's automatic refresh once its operation has failed for good.
+
+        Called from the worker only when no retry is left: on the last attempt, or on
+        a failure it never retries. Pausing on the attempt itself, as the refresh used
+        to, paused the page while the worker still had a retry queued — automatic
+        submits answered "paused" during the backoff, and a retry that then succeeded
+        cleared it again (#7456). A provider that is down or rate-limited will answer
+        later, so a temporary failure never pauses, even the last one (#5394, #6582).
+        """
+        if is_transient_remote_error(e):
+            return
+        await self._pause_automatic_refresh(task_dict.get("bank_id", ""), task_dict.get("mental_model_id", ""))
+
+    async def _pause_automatic_refresh(self, bank_id: str, mental_model_id: str) -> None:
+        """Stamp ``last_refresh_failed_at``, which stops the automatic triggers.
+
+        A failed refresh leaves ``last_refreshed_at`` behind, so the model still looks
+        stale and the scheduler used to queue the same doomed refresh every tick,
+        paying the LLM each time (#4532). See ``_automatic_refresh_paused``.
+
+        Best-effort, like the history row: the refresh has already failed and is about
+        to raise; losing this write must not also swallow that exception.
+        """
+        try:
+            backend = await self._get_backend()
+            async with acquire_with_retry(backend) as conn:
+                await conn.execute(
+                    f"UPDATE {fq_table('mental_models')} SET last_refresh_failed_at = now() "
+                    "WHERE bank_id = $1 AND id = $2",
+                    bank_id,
+                    mental_model_id,
+                )
+        except Exception as e:
+            logger.warning(f"Failed to pause automatic refresh for mental model {mental_model_id}: {e}")
+
     async def _record_mental_model_refresh_failure(
         self,
         bank_id: str,
@@ -20655,29 +21787,25 @@ class MemoryEngine(MemoryEngineInterface):
         outcome: "RefreshOperationOutcome",
         failure_reason: "RefreshFailureReason",
         error_message: str,
-        pause_automatic: bool = True,
     ) -> None:
-        """Record a refusal to write: stamp the model, and add a row to its history.
+        """Record a refusal to write as a row in the model's history.
 
         A failed refresh writes no content, so before this it left no trace on the
         model at all: the History tab kept rendering the last SUCCESSFUL trace as
         though it were current, and the only record of the failure was prose on an
         async-operation row that a mental-model view never reads (#2894).
 
-        ``last_refresh_failed_at`` is what stops the automatic triggers: the failure
-        leaves ``last_refreshed_at`` behind, so the model still looks stale and the
-        scheduler used to queue the same doomed refresh every tick, paying the LLM
-        each time (#4532). See ``_automatic_refresh_paused``.
-
-        ``pause_automatic=False`` writes the history row but not the stamp: a
-        transient provider failure (429, 5xx, timeout) is not the same doomed prompt,
-        and pausing on it froze pages for days after a rate limit had lifted (#5394).
+        Written for every failed attempt. Pausing the automatic triggers is decided
+        apart from this, by the worker, once no retry is left (#7456): this used to
+        stamp the pause on every attempt, including ones the worker was about to retry.
 
         Best-effort by design — the refresh has already failed and is about to
-        raise; losing either write must not also swallow that exception, and the
+        raise; losing the write must not also swallow that exception, and the
         operation still carries the same reason in its typed ``details``.
         """
         config = get_config()
+        if not config.enable_mental_model_history:
+            return
         content = json.dumps(
             {
                 "kind": _MM_HISTORY_KIND_FAILURE,
@@ -20689,25 +21817,14 @@ class MemoryEngine(MemoryEngineInterface):
         try:
             backend = await self._get_backend()
             async with acquire_with_retry(backend) as conn:
-                # Stamp first, on its own statement: it is the one that stops the
-                # automatic triggers, so it must land even if the audit row below
-                # (optional, and capped) cannot be written.
-                if pause_automatic:
-                    await conn.execute(
-                        f"UPDATE {fq_table('mental_models')} SET last_refresh_failed_at = now() "
-                        "WHERE bank_id = $1 AND id = $2",
-                        bank_id,
-                        mental_model_id,
-                    )
-                if config.enable_mental_model_history:
-                    await self._insert_mental_model_history_row(
-                        conn,
-                        bank_id,
-                        mental_model_id,
-                        content,
-                        config.mental_model_history_max_entries,
-                        is_failure=True,
-                    )
+                await self._insert_mental_model_history_row(
+                    conn,
+                    bank_id,
+                    mental_model_id,
+                    content,
+                    config.mental_model_history_max_entries,
+                    is_failure=True,
+                )
         except Exception as e:
             logger.warning(f"Failed to record refresh failure for mental model {mental_model_id}: {e}")
 
@@ -21045,31 +22162,25 @@ class MemoryEngine(MemoryEngineInterface):
             )
             await self._validate_operation(self._operation_validator.validate_bank_write(ctx))
         await self._require_page_nodes_in_tag_scope(bank_id, request_context, [parent_id])
-        backend = await self._get_backend()
         folder_id = f"kf-{uuid.uuid4().hex}"
 
-        # Retried for the same reason as create_mental_model: the lazy bank create can lose a
-        # deadlock to another bank's index DDL (#5830).
-        async def _write() -> Any:
-            async with acquire_with_retry(backend) as conn:
-                async with conn.transaction():
-                    await self._ensure_bank_exists(bank_id, request_context, conn=conn)
-                    await self._kp_lock_bank(conn, bank_id)
-                    await self._kp_assert_folder_parent(conn, bank_id, parent_id)
-                    return await conn.fetchrow(
-                        f"""
-                        INSERT INTO {fq_table("knowledge_pages")} (id, bank_id, parent_id, kind, name, managed)
-                        VALUES ($1, $2, $3, 'folder', $4, $5)
-                        RETURNING {self._KP_COLUMNS}
-                        """,
-                        folder_id,
-                        bank_id,
-                        parent_id,
-                        name,
-                        managed,
-                    )
+        async def _write(conn: Any) -> Any:
+            await self._kp_lock_bank(conn, bank_id)
+            await self._kp_assert_folder_parent(conn, bank_id, parent_id)
+            return await conn.fetchrow(
+                f"""
+                INSERT INTO {fq_table("knowledge_pages")} (id, bank_id, parent_id, kind, name, managed)
+                VALUES ($1, $2, $3, 'folder', $4, $5)
+                RETURNING {self._KP_COLUMNS}
+                """,
+                folder_id,
+                bank_id,
+                parent_id,
+                name,
+                managed,
+            )
 
-        return self._row_to_page_node(await retry_with_backoff(_write))
+        return self._row_to_page_node(await self._write_in_bank(bank_id, request_context, _write))
 
     async def create_page(
         self,
@@ -21120,52 +22231,45 @@ class MemoryEngine(MemoryEngineInterface):
         _refuse_tags_outside_scope(tags, page_scope)
         self._refuse_unwritable(tags, await self._write_tag_scope(bank_id, request_context), "a page")
         effective_trigger = _scope_mental_model_trigger(effective_trigger, page_scope)
-        backend = await self._get_backend()
         page_id = f"kp-{uuid.uuid4().hex}"
-        created = False
         mm_row: Any = None
         row: Any = None
 
-        # Retried for the same reason as create_mental_model: the lazy bank create can lose a
-        # deadlock to another bank's index DDL (#5830).
-        async def _write() -> None:
-            nonlocal created, mm_row, row
-            async with acquire_with_retry(backend) as conn:
-                # The page row and its backing model have one lifecycle, so they
-                # share a transaction instead of compensating after a partial commit.
-                async with conn.transaction():
-                    created = await self._ensure_bank_exists(bank_id, request_context, conn=conn)
-                    await self._kp_lock_bank(conn, bank_id)
-                    await self._kp_assert_folder_parent(conn, bank_id, parent_id)
-                    mm_row = await self._insert_pinned_mental_model(
-                        conn,
-                        mental_model_id=mental_model_id,
-                        bank_id=bank_id,
-                        name=name,
-                        source_query=source_query,
-                        content=content,
-                        embedding=embedding,
-                        tags=tags,
-                        max_tokens=effective_max_tokens,
-                        trigger=effective_trigger,
-                    )
-                    row = await conn.fetchrow(
-                        f"""
-                        INSERT INTO {fq_table("knowledge_pages")}
-                            (id, bank_id, parent_id, kind, name, mental_model_id, managed)
-                        VALUES ($1, $2, $3, 'page', $4, $5, $6)
-                        RETURNING {self._KP_COLUMNS}
-                        """,
-                        page_id,
-                        bank_id,
-                        parent_id,
-                        name,
-                        mental_model_id,
-                        managed,
-                    )
+        # The page row and its backing model have one lifecycle, so they
+        # share a transaction instead of compensating after a partial commit.
+        async def _write(conn: Any) -> None:
+            nonlocal mm_row, row
+            await self._kp_lock_bank(conn, bank_id)
+            await self._kp_assert_folder_parent(conn, bank_id, parent_id)
+            mm_row = await self._insert_pinned_mental_model(
+                conn,
+                mental_model_id=mental_model_id,
+                bank_id=bank_id,
+                name=name,
+                source_query=source_query,
+                content=content,
+                embedding=embedding,
+                tags=tags,
+                max_tokens=effective_max_tokens,
+                trigger=effective_trigger,
+            )
+            row = await conn.fetchrow(
+                f"""
+                INSERT INTO {fq_table("knowledge_pages")}
+                    (id, bank_id, parent_id, kind, name, mental_model_id, managed)
+                VALUES ($1, $2, $3, 'page', $4, $5, $6)
+                RETURNING {self._KP_COLUMNS}
+                """,
+                page_id,
+                bank_id,
+                parent_id,
+                name,
+                mental_model_id,
+                managed,
+            )
 
         try:
-            await retry_with_backoff(_write)
+            await self._write_in_bank(bank_id, request_context, _write)
         except asyncpg.UniqueViolationError as exc:
             if getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename":
                 raise
@@ -21178,10 +22282,6 @@ class MemoryEngine(MemoryEngineInterface):
             index_text=_page_index_text(mm_row["name"], mm_row["content"]),
             embedding=embedding_vec,
         )
-
-        # This hook opens its own connections and therefore must run after commit.
-        if created:
-            await self._apply_default_bank_template(bank_id, request_context)
         logger.info(f"[MENTAL_MODELS] Created pinned mental model '{name}' for bank {bank_id}")
         mm = self._row_to_mental_model(mm_row)
         node = self._row_to_page_node(row)
@@ -21363,6 +22463,7 @@ class MemoryEngine(MemoryEngineInterface):
         *,
         limit: int = 10,
         tag_filter: PageTagFilter | None = None,
+        min_scores: MinScores | None = None,
         request_context: "RequestContext",
     ) -> list[dict[str, Any]]:
         """Doc-level hybrid search over a bank's pages.
@@ -21396,60 +22497,202 @@ class MemoryEngine(MemoryEngineInterface):
 
         ``tag_filter`` restricts every arm to the pages whose tags match it, before
         ranking, so a filtered search still fills ``limit`` from the matching pages.
-        """
 
-        tag_filter = await self._page_read_filter(
-            bank_id, BankReadOperation.SEARCH_KNOWLEDGE_BASE, tag_filter or PageTagFilter(), request_context
+        ``min_scores`` gives the search a way to say "nothing relevant" (#6253): since
+        ``scores.final`` is a rank, the best page always comes back near 1.0. Only its
+        retrieval-level floors apply, with recall's meaning — ``semantic`` prunes the
+        vector arm by cosine similarity, ``keyword`` the BM25 arm by raw keyword score,
+        each only its own arm. Each hit carries a recall-style ``scores`` object: the raw
+        ``semantic`` / ``keyword`` score of the arms that surfaced it (``None``
+        otherwise), so a caller can pick a floor. ``reranker`` / ``final`` are refused: no reranker runs here.
+        """
+        return await self._hybrid_search_mental_models(
+            bank_id,
+            query,
+            limit=limit,
+            tag_filter=tag_filter,
+            min_scores=min_scores,
+            request_context=request_context,
+            pages_only=True,
+            operation=BankReadOperation.SEARCH_KNOWLEDGE_BASE,
         )
-        # Search returns pages only, so the caller's tag scope simply joins the filter.
+
+    async def search_mental_models(
+        self,
+        bank_id: str,
+        query: str,
+        *,
+        limit: int = 10,
+        tag_filter: PageTagFilter | None = None,
+        min_scores: MinScores | None = None,
+        request_context: "RequestContext",
+    ) -> list[dict[str, Any]]:
+        """:meth:`search_pages` over every mental model in the bank, the ones that back a page and
+        the standalone ones alike. Same arms, same fusion, same score, same ``min_scores``; ``id`` is
+        the mental model's."""
+        return await self._hybrid_search_mental_models(
+            bank_id,
+            query,
+            limit=limit,
+            tag_filter=tag_filter,
+            min_scores=min_scores,
+            request_context=request_context,
+            pages_only=False,
+            operation=BankReadOperation.SEARCH_MENTAL_MODELS,
+        )
+
+    async def _hybrid_search_mental_models(
+        self,
+        bank_id: str,
+        query: str,
+        *,
+        limit: int,
+        tag_filter: PageTagFilter | None,
+        min_scores: MinScores | None,
+        request_context: "RequestContext",
+        pages_only: bool,
+        operation: BankReadOperation,
+    ) -> list[dict[str, Any]]:
+        """The body of :meth:`search_pages` and :meth:`search_mental_models`. ``pages_only`` ranks
+        through the page tree (folders out, ``id`` is the page's); otherwise straight off
+        ``mental_models`` (``id`` is the mental model's)."""
+        min_scores = min_scores or MinScores()
+        if min_scores.reranker is not None or min_scores.final is not None:
+            raise OperationValidationError(
+                "Page search supports only min_scores.semantic and min_scores.keyword: it runs no reranker, "
+                "and its score is a rank, not a relevance.",
+                status_code=400,
+            )
+        tag_filter = await self._page_read_filter(bank_id, operation, tag_filter or PageTagFilter(), request_context)
+        # Search returns documents only, so the caller's tag scope simply joins the filter.
         tag_scope = await self._tag_scope(bank_id, request_context)
         if tag_scope:
             tag_filter = replace(tag_filter, tag_groups=[*(tag_filter.tag_groups or []), *tag_scope])
         query = (query or "").strip()
         if not query:
             return []
-        limit = max(1, min(limit, 50))
-        # Over-fetch each arm so RRF has room to reorder before the final cut.
-        fetch = min(max(limit * 4, 40), 200)
 
         from .retain import embedding_utils
 
         # Embed with the query input type (asymmetric models prefix queries).
         emb = await embedding_utils.generate_embeddings_batch(self.embeddings, [query], input_type="query")
-        emb_str = str(emb[0]) if emb and emb[0] else None
+        # enable_text_search is per bank, so it is resolved rather than read off the
+        # global config: a bank that switched the keyword arm off in recall must not
+        # keep hitting a text index here. Costs one config round trip, the same one
+        # recall already pays.
+        bank_config = await self._config_resolver.get_bank_config(bank_id, request_context)
+        return await self._rank_mental_models(
+            bank_id,
+            query,
+            list(emb[0]) if emb and emb[0] else None,
+            limit=max(1, min(limit, 50)),
+            tag_filter=tag_filter,
+            pages_only=pages_only,
+            enable_text_search=bool(bank_config.get("enable_text_search", True)),
+            min_scores=min_scores,
+        )
+
+    async def _rank_mental_models(
+        self,
+        bank_id: str,
+        query: str,
+        embedding: list[float] | None,
+        *,
+        limit: int,
+        tag_filter: PageTagFilter,
+        pages_only: bool,
+        enable_text_search: bool,
+        exclude_ids: list[str] | None = None,
+        conn: DatabaseConnection | None = None,
+        min_scores: MinScores | None = None,
+    ) -> list[dict[str, Any]]:
+        """The ranking half of :meth:`_hybrid_search_mental_models`: BM25 over the whole page text
+        fused with the page vector, for a caller that has already authorized the read and scoped
+        ``tag_filter``. Reflect's page search calls it directly, so it ranks pages the same way the
+        page search API does — the BM25 arm is what sees past the ~512 tokens the page vector
+        covers (#6010). ``exclude_ids`` drops mental models (a refresh must not find itself).
+        ``conn`` reuses a connection the caller already holds instead of taking a second one.
+        ``min_scores`` carries the semantic / keyword floors, already checked by the caller."""
+        sem_floor = min_scores.semantic if min_scores else None
+        kw_floor = min_scores.keyword if min_scores else None
+        # Over-fetch each arm so RRF has room to reorder before the final cut.
+        fetch = min(max(limit * 4, 40), 200)
+        emb_str = str(embedding) if embedding else None
+
+        def filters(param_offset: int) -> TagClause:
+            clause = tag_filter.clause(param_offset)
+            if not exclude_ids:
+                return clause
+            return TagClause(
+                f"{clause.sql} AND mm.id != ALL(${clause.next_param_offset}::text[])",
+                [*clause.params, list(exclude_ids)],
+                clause.next_param_offset + 1,
+            )
 
         kp = fq_table("knowledge_pages")
         mm = fq_table("mental_models")
-        join = self._kp_join()
+        # What the SQL below ranks: pages through the page tree, or every mental model directly.
+        # `scope(n)` is the WHERE prefix with the bank bound at $n.
+        if pages_only:
+            src = self._kp_join()
+            key = "kp.id"
+            cols = "kp.id, kp.name, kp.mental_model_id"
 
-        # A store that indexes pages answers the ranking; Postgres still hydrates it. The store is
-        # given the whole page set and knows nothing about folders, so the join below is what keeps
-        # folders and pinned mental models out — which is also why it over-fetches: ids the join
-        # drops would otherwise eat into `limit`.
+            def scope(n: int) -> str:
+                return f"kp.bank_id = ${n} AND kp.kind = 'page'"
+
+            hydrate = (
+                f"JOIN {kp} kp ON kp.id = f.page_id AND kp.bank_id = $2 "
+                f"LEFT JOIN {mm} mm ON mm.id = kp.mental_model_id AND mm.bank_id = kp.bank_id"
+            )
+        else:
+            src = f"{mm} mm"
+            key = "mm.id"
+            cols = "mm.id, mm.name, mm.id AS mental_model_id"
+
+            def scope(n: int) -> str:
+                return f"mm.bank_id = ${n}"
+
+            hydrate = f"JOIN {mm} mm ON mm.id = f.page_id AND mm.bank_id = $2"
+
+        # A store that indexes pages answers the ranking; Postgres still hydrates it. The store
+        # indexes every mental model and knows nothing about folders, so for page search the join
+        # below is what keeps folders and standalone mental models out — which is also why it
+        # over-fetches: ids the join drops would otherwise eat into `limit`. Mental-model search
+        # keeps every id the store returns.
         from .memories import get_memories
 
         store = get_memories()
         if store.store_owned_for(bank_id):
+            if sem_floor is not None or kw_floor is not None:
+                # The store fuses its arms itself and hands back ids and one score only, so there is
+                # no per-arm score here to put a floor on.
+                raise OperationValidationError(
+                    "min_scores is not supported for this bank: its pages are searched by an external store.",
+                    status_code=400,
+                )
+            # The tag scope goes to the store so out-of-scope pages never take a ranked slot;
+            # `exclude_ids` (a handful at most) is dropped at hydration, inside the over-fetch.
             matches = await store.search_pages(
                 bank_id,
-                embedding=list(emb[0]) if emb and emb[0] else None,
+                embedding=embedding,
                 text=query,
                 limit=fetch,
+                tags=tag_filter.tags,
+                tags_match=tag_filter.tags_match,
+                tag_groups=tag_filter.tag_groups,
             )
             if not matches:
                 return []
             order = {m.page_id: i for i, m in enumerate(matches)}
-            # ponytail: the store ranks the whole page set, so a filter applied at hydration can
-            # leave fewer than `limit` hits; push the filter into the store protocol if that bites.
-            store_tags = tag_filter.clause(3)
-            backend = await self._get_backend()
-            async with acquire_with_retry(backend) as conn:
-                rows = await conn.fetch(
+            store_tags = filters(3)
+            async with nullcontext(conn) if conn is not None else acquire_with_retry(await self._get_backend()) as db:
+                rows = await db.fetch(
                     f"""
-                    SELECT kp.id, kp.name, kp.mental_model_id,
+                    SELECT {cols},
                            mm.content, mm.source_query, mm.last_refreshed_at AS updated_at
-                    FROM {join}
-                    WHERE kp.bank_id = $1 AND kp.kind = 'page' AND kp.mental_model_id = ANY($2::text[])
+                    FROM {src}
+                    WHERE {scope(1)} AND mm.id = ANY($2::text[])
                           {store_tags.sql}
                     """,
                     bank_id,
@@ -21468,7 +22711,9 @@ class MemoryEngine(MemoryEngineInterface):
                     "snippet": _page_snippet(r["content"]),
                     # Same normalized single-arm RRF curve as the SQL paths below, so a
                     # store-owned bank's scores mean what a Postgres-ranked bank's do.
-                    "score": _PAGE_RRF_NORM / (_PAGE_RRF_K + 1 + order[r["mental_model_id"]]),
+                    "scores": PageSearchScores(
+                        final=_PAGE_RRF_NORM / (_PAGE_RRF_K + 1 + order[r["mental_model_id"]])
+                    ).model_dump(),
                     "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
                 }
                 for r in rows
@@ -21482,13 +22727,8 @@ class MemoryEngine(MemoryEngineInterface):
         cfg = get_config()
         text_search_extension = cfg.text_search_extension
         pg_search_function_schema = cfg.text_search_extension_pg_search_function_schema
-        # enable_text_search is per bank, so it is resolved rather than read off the
-        # global config: a bank that switched the keyword arm off in recall must not
-        # keep hitting a text index here. Costs one config round trip, the same one
-        # recall already pays. With no embedding either there is no arm left to run,
-        # so the search has no answer to give rather than a degraded one.
-        bank_config = await self._config_resolver.get_bank_config(bank_id, request_context)
-        enable_text_search = bool(bank_config.get("enable_text_search", True))
+        # With no embedding and no keyword arm there is no arm left to run, so the search has
+        # no answer to give rather than a degraded one.
 
         from .search.retrieval import tokenize_query
 
@@ -21501,23 +22741,37 @@ class MemoryEngine(MemoryEngineInterface):
         if not include_bm25 and emb_str is None:
             return []
 
-        backend = await self._get_backend()
-        async with acquire_with_retry(backend) as conn:
+        # The min_scores floors (#6253). Each arm already orders by its own score and keeps the top
+        # slice, so filtering that slice from the outside keeps exactly the rows an inner predicate
+        # would — the same trick recall's keyword arm uses (build_bm25_arm) — while leaving the
+        # ordered scan (ANN index, BM25 operator) untouched. It is also the only place a floor can
+        # go on backends whose score is valid only in the target list (pgroonga, pg_search).
+        # Floors are floats from a validated model, inlined with !r as recall's are (bm25_score_gate).
+        sem_score = "(1 - (mm.embedding <=> $1::vector))"
+        sem_gate = f"semantic >= {float(sem_floor)!r}" if sem_floor is not None else None
+        kw_gate = f"keyword >= {float(kw_floor)!r}" if kw_floor is not None else None
+        vec_src = f"(SELECT * FROM vec WHERE {sem_gate}) vec" if sem_gate else "vec"
+        bm_src = f"(SELECT * FROM bm WHERE {kw_gate}) bm" if kw_gate else "bm"
+
+        async with nullcontext(conn) if conn is not None else acquire_with_retry(await self._get_backend()) as db:
             # Two binds precede the filter on the vector-only and BM25-only paths, three on the fused one.
-            tags_clause = tag_filter.clause(4 if emb_str is not None and include_bm25 else 3)
+            tags_clause = filters(4 if emb_str is not None and include_bm25 else 3)
             if emb_str is not None and not include_bm25:
                 # Vector-only: no BM25 arm to fuse with, so rank straight off the ANN scan.
                 sql = f"""
-                    SELECT kp.id, kp.name, kp.mental_model_id,
+                    SELECT {cols},
                            mm.content, mm.source_query, mm.last_refreshed_at AS updated_at,
-                           {_PAGE_RRF_NORM} / ({_PAGE_RRF_K} + ROW_NUMBER() OVER (ORDER BY mm.embedding <=> $1::vector)) AS score
-                    FROM {join}
-                    WHERE kp.bank_id = $2 AND kp.kind = 'page' AND mm.embedding IS NOT NULL
+                           {_PAGE_RRF_NORM} / ({_PAGE_RRF_K} + ROW_NUMBER() OVER (ORDER BY mm.embedding <=> $1::vector)) AS score,
+                           {sem_score} AS semantic, NULL AS keyword
+                    FROM {src}
+                    WHERE {scope(2)} AND mm.embedding IS NOT NULL
                           {tags_clause.sql}
                     ORDER BY mm.embedding <=> $1::vector
                     LIMIT {limit}
                 """
-                rows = await conn.fetch(sql, emb_str, bank_id, *tags_clause.params)
+                if sem_gate:
+                    sql = f"SELECT * FROM ({sql}) r WHERE r.{sem_gate} ORDER BY r.score DESC"
+                rows = await db.fetch(sql, emb_str, bank_id, *tags_clause.params)
             else:
                 # Same builder the memory-recall BM25 arm uses, so the two paths cannot
                 # drift apart on query shape again — page search used to bind the
@@ -21528,9 +22782,9 @@ class MemoryEngine(MemoryEngineInterface):
                 # config (see migrations), so its stats are read with 'english' too.
                 from .search.bm25_term_selection import build_bm25_query_text
 
-                backend_type = getattr(conn, "backend_type", "postgresql")
+                backend_type = getattr(db, "backend_type", "postgresql")
                 bm25_text = await build_bm25_query_text(
-                    conn,
+                    db,
                     create_sql_dialect(backend_type),
                     tokens=tokens,
                     query_text=query,
@@ -21547,25 +22801,29 @@ class MemoryEngine(MemoryEngineInterface):
                         pg_search_function_schema=pg_search_function_schema,
                         pg_search_tokenizer=cfg.text_search_extension_pg_search_tokenizer,
                         max_query_terms=cfg.bm25_max_query_terms,
+                        pgroonga_max_query_matches=cfg.text_search_extension_pgroonga_max_query_matches,
                         backend_type=backend_type,
+                        index_name=fq_table(text_search_index_name("mental_models")),
                     )
                     # Vector arm (ANN over mm.embedding) + BM25 arm, each ranked
                     # independently, then RRF-fused (k=60) in SQL.
                     sql = f"""
                         WITH vec AS (
-                            SELECT kp.id AS page_id,
-                                   ROW_NUMBER() OVER (ORDER BY mm.embedding <=> $1::vector) AS rnk
-                            FROM {join}
-                            WHERE kp.bank_id = $2 AND kp.kind = 'page' AND mm.embedding IS NOT NULL
+                            SELECT {key} AS page_id,
+                                   ROW_NUMBER() OVER (ORDER BY mm.embedding <=> $1::vector) AS rnk,
+                                   {sem_score} AS semantic
+                            FROM {src}
+                            WHERE {scope(2)} AND mm.embedding IS NOT NULL
                                   {tags_clause.sql}
                             ORDER BY mm.embedding <=> $1::vector
                             LIMIT {fetch}
                         ),
                         bm AS (
-                            SELECT kp.id AS page_id,
-                                   ROW_NUMBER() OVER (ORDER BY {bm25.order_by}) AS rnk
-                            FROM {join}
-                            WHERE kp.bank_id = $2 AND kp.kind = 'page'
+                            SELECT {key} AS page_id,
+                                   ROW_NUMBER() OVER (ORDER BY {bm25.order_by}) AS rnk,
+                                   {bm25.score} AS keyword
+                            FROM {src}
+                            WHERE {scope(2)}
                                   {bm25.match_filter}
                                   {tags_clause.sql}
                             ORDER BY {bm25.order_by}
@@ -21574,18 +22832,19 @@ class MemoryEngine(MemoryEngineInterface):
                         fused AS (
                             SELECT COALESCE(vec.page_id, bm.page_id) AS page_id,
                                    ({_PAGE_RRF_NORM} / 2) * (COALESCE(1.0 / ({_PAGE_RRF_K} + vec.rnk), 0)
-                                                                + COALESCE(1.0 / ({_PAGE_RRF_K} + bm.rnk), 0)) AS score
-                            FROM vec FULL OUTER JOIN bm ON vec.page_id = bm.page_id
+                                                                + COALESCE(1.0 / ({_PAGE_RRF_K} + bm.rnk), 0)) AS score,
+                                   vec.semantic, bm.keyword
+                            FROM {vec_src} FULL OUTER JOIN {bm_src} ON vec.page_id = bm.page_id
                         )
-                        SELECT kp.id, kp.name, kp.mental_model_id,
-                               mm.content, mm.source_query, mm.last_refreshed_at AS updated_at, f.score
+                        SELECT {cols},
+                               mm.content, mm.source_query, mm.last_refreshed_at AS updated_at, f.score,
+                               f.semantic, f.keyword
                         FROM fused f
-                        JOIN {kp} kp ON kp.id = f.page_id AND kp.bank_id = $2
-                        LEFT JOIN {mm} mm ON mm.id = kp.mental_model_id AND mm.bank_id = kp.bank_id
+                        {hydrate}
                         ORDER BY f.score DESC
                         LIMIT {limit}
                     """
-                    rows = await conn.fetch(sql, emb_str, bank_id, bm25_text, *tags_clause.params)
+                    rows = await db.fetch(sql, emb_str, bank_id, bm25_text, *tags_clause.params)
                 else:
                     # Embedding unavailable → BM25-only fallback (still useful).
                     bm25 = page_bm25_arm(
@@ -21595,24 +22854,29 @@ class MemoryEngine(MemoryEngineInterface):
                         pg_search_function_schema=pg_search_function_schema,
                         pg_search_tokenizer=cfg.text_search_extension_pg_search_tokenizer,
                         max_query_terms=cfg.bm25_max_query_terms,
+                        pgroonga_max_query_matches=cfg.text_search_extension_pgroonga_max_query_matches,
                         backend_type=backend_type,
+                        index_name=fq_table(text_search_index_name("mental_models")),
                     )
                     # Ranked, not raw: each backend's BM25 operator returns its own scale
                     # (ts_rank_cd, a negated distance, paradedb.score), and those have
                     # nothing in common with each other or with the fused path above. The
                     # rank does, so the same normalized RRF curve is applied here too.
                     sql = f"""
-                        SELECT kp.id, kp.name, kp.mental_model_id,
+                        SELECT {cols},
                                mm.content, mm.source_query, mm.last_refreshed_at AS updated_at,
-                               {_PAGE_RRF_NORM} / ({_PAGE_RRF_K} + ROW_NUMBER() OVER (ORDER BY {bm25.order_by})) AS score
-                        FROM {join}
-                        WHERE kp.bank_id = $1 AND kp.kind = 'page'
+                               {_PAGE_RRF_NORM} / ({_PAGE_RRF_K} + ROW_NUMBER() OVER (ORDER BY {bm25.order_by})) AS score,
+                               NULL AS semantic, {bm25.score} AS keyword
+                        FROM {src}
+                        WHERE {scope(1)}
                               {bm25.match_filter}
                               {tags_clause.sql}
                         ORDER BY {bm25.order_by}
                         LIMIT {limit}
                     """
-                    rows = await conn.fetch(sql, bank_id, bm25_text, *tags_clause.params)
+                    if kw_gate:
+                        sql = f"SELECT * FROM ({sql}) r WHERE r.{kw_gate} ORDER BY r.score DESC"
+                    rows = await db.fetch(sql, bank_id, bm25_text, *tags_clause.params)
 
         return [
             {
@@ -21621,7 +22885,13 @@ class MemoryEngine(MemoryEngineInterface):
                 "mental_model_id": r["mental_model_id"],
                 "source_query": r["source_query"],
                 "snippet": _page_snippet(r["content"]),
-                "score": float(r["score"]) if r["score"] is not None else 0.0,
+                # Recall's score shape minus `reranker` (none runs here): `final` is the
+                # rank-fusion score hits are ordered by.
+                "scores": PageSearchScores(
+                    final=float(r["score"]) if r["score"] is not None else 0.0,
+                    semantic=float(r["semantic"]) if r["semantic"] is not None else None,
+                    keyword=float(r["keyword"]) if r["keyword"] is not None else None,
+                ).model_dump(),
                 "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
             }
             for r in rows
@@ -22098,7 +23368,8 @@ class MemoryEngine(MemoryEngineInterface):
             async with acquire_with_retry(backend) as conn:
                 # Someone else is already going to notice. Consolidation is pending, and
                 # its completion hook re-checks staleness — which now asks about retracted
-                # grounding too — so scheduling here would only queue a refresh that
+                # grounding too, for every page that refreshes after consolidation, not only
+                # the ones whose tags that run touched (#6895) — so scheduling here would only queue a refresh that
                 # defers on those same pending facts and has to be repaid afterwards.
                 # (A bank with auto-consolidation off never reaches that hook; its
                 # cron-refreshed pages are still covered by the scheduled loop, and its
@@ -22686,35 +23957,25 @@ class MemoryEngine(MemoryEngineInterface):
                 await self._validate_operation(self._operation_validator.validate_bank_write(ctx))
         # An untagged directive steers everyone's reflect, so a restricted writer cannot make one.
         self._refuse_unwritable(tags, await self._write_tag_scope(bank_id, request_context), "a directive")
-        backend = await self._get_backend()
 
         # A first write to a new bank creates it, like retain and pinned mental models do (#6853).
-        # Same transaction as the insert, retried whole: see create_mental_model for why (#5830).
-        created = False
+        async def _write(conn: Any) -> Any:
+            return await conn.fetchrow(
+                f"""
+                INSERT INTO {fq_table("directives")}
+                (bank_id, name, content, priority, is_active, tags)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                RETURNING id, bank_id, name, content, priority, is_active, tags, created_at, updated_at
+                """,
+                bank_id,
+                name,
+                content,
+                priority,
+                is_active,
+                tags or [],
+            )
 
-        async def _write() -> Any:
-            nonlocal created
-            async with acquire_with_retry(backend) as conn:
-                async with conn.transaction():
-                    created = await self._ensure_bank_exists(bank_id, request_context, conn=conn)
-                    return await conn.fetchrow(
-                        f"""
-                        INSERT INTO {fq_table("directives")}
-                        (bank_id, name, content, priority, is_active, tags)
-                        VALUES ($1, $2, $3, $4, $5, $6)
-                        RETURNING id, bank_id, name, content, priority, is_active, tags, created_at, updated_at
-                        """,
-                        bank_id,
-                        name,
-                        content,
-                        priority,
-                        is_active,
-                        tags or [],
-                    )
-
-        row = await retry_with_backoff(_write)
-        if created:
-            await self._apply_default_bank_template(bank_id, request_context)
+        row = await self._write_in_bank(bank_id, request_context, _write)
 
         logger.info(f"[DIRECTIVES] Created directive '{name}' for bank {bank_id}")
         return self._row_to_directive(row)
@@ -22944,8 +24205,8 @@ class MemoryEngine(MemoryEngineInterface):
             )
             operations = await conn.fetch(
                 f"""
-                SELECT {op_hint}operation_id, operation_type, created_at, updated_at, status, error_message,
-                       result_metadata, retry_count, next_retry_at
+                SELECT {op_hint}operation_id, operation_type, created_at, updated_at, claimed_at, completed_at,
+                       status, error_message, result_metadata, retry_count, next_retry_at
                 FROM {fq_table("async_operations")}{op_alias}
                 WHERE {where_clause}
                 ORDER BY created_at DESC
@@ -22983,6 +24244,11 @@ class MemoryEngine(MemoryEngineInterface):
                         "details": _operation_details(row["operation_type"], result_metadata),
                         "created_at": row["created_at"].isoformat(),
                         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+                        # The worker's claim time is the start of the current or last attempt
+                        # (a retry or deferral clears it). A parent batch is never claimed —
+                        # its sub-batches are — so it stays null here; the single read derives it.
+                        "started_at": row["claimed_at"].isoformat() if row["claimed_at"] else None,
+                        "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
                         "status": row["status"],
                         "error_message": row["error_message"],
                         "retry_count": row["retry_count"] or 0,
@@ -23012,7 +24278,8 @@ class MemoryEngine(MemoryEngineInterface):
         Returns:
             - status: "pending", "completed", or "failed" (from database)
             - updated_at: last update timestamp
-            - completed_at: completion timestamp (if completed)
+            - started_at: when a worker claimed it (last attempt); a parent's earliest child claim
+            - completed_at: when it ended (completed, failed or cancelled)
             - child_operations: (for parent operations) list of child operation statuses
         """
         await self._authenticate_tenant(request_context)
@@ -23036,7 +24303,8 @@ class MemoryEngine(MemoryEngineInterface):
             payload_column = ", task_payload" if include_payload else ""
             row = await conn.fetchrow(
                 f"""
-                SELECT operation_id, operation_type, created_at, updated_at, completed_at, status, error_message, result_metadata, retry_count, next_retry_at{payload_column}
+                SELECT operation_id, operation_type, created_at, updated_at, claimed_at, completed_at, status,
+                       error_message, result_metadata, retry_count, next_retry_at{payload_column}
                 FROM {fq_table("async_operations")}
                 WHERE operation_id = $1 AND bank_id = $2
                 """,
@@ -23060,7 +24328,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # Query child operations
                     child_rows = await conn.fetch(
                         f"""
-                        SELECT operation_id, status, error_message, result_metadata
+                        SELECT operation_id, status, error_message, result_metadata, claimed_at
                         FROM {fq_table("async_operations")}
                         WHERE bank_id = $1
                         AND result_metadata::jsonb @> $2::jsonb
@@ -23072,6 +24340,9 @@ class MemoryEngine(MemoryEngineInterface):
 
                     # Build child operations list and check if parent status needs updating
                     child_statuses = []
+                    # A worker never claims the parent itself, only its sub-batches: the batch
+                    # started when the first of them did.
+                    started_at = None
                     all_done = True
                     any_failed = False
 
@@ -23090,6 +24361,9 @@ class MemoryEngine(MemoryEngineInterface):
                             }
                         )
 
+                        child_claimed_at = child_row["claimed_at"]
+                        if child_claimed_at and (started_at is None or child_claimed_at < started_at):
+                            started_at = child_claimed_at
                         if child_status not in ("completed", "failed"):
                             all_done = False
                         if child_status == "failed":
@@ -23121,6 +24395,7 @@ class MemoryEngine(MemoryEngineInterface):
                         "mental_model_id": result_metadata.get("mental_model_id"),
                         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
                         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+                        "started_at": started_at.isoformat() if started_at else None,
                         "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
                         "error_message": row["error_message"],
                         "retry_count": row["retry_count"] or 0,
@@ -23143,6 +24418,7 @@ class MemoryEngine(MemoryEngineInterface):
                         "mental_model_id": result_metadata.get("mental_model_id"),
                         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
                         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+                        "started_at": row["claimed_at"].isoformat() if row["claimed_at"] else None,
                         "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
                         "error_message": row["error_message"],
                         "retry_count": row["retry_count"] or 0,
@@ -23642,32 +24918,21 @@ class MemoryEngine(MemoryEngineInterface):
 
         backend = await self._get_backend()
 
-        # Ensure the bank row exists before inserting into webhooks (FK constraint).
-        # The lazy bank-create shares the webhook insert's transaction so the two
-        # commit (or roll back) atomically.
-        async with acquire_with_retry(backend) as conn:
-            async with conn.transaction():
-                created = await self._ensure_bank_exists(
-                    bank_id,
-                    request_context,
-                    conn=conn,
-                )
-                row = await backend.ops.create_webhook(
-                    conn,
-                    fq_table("webhooks"),
-                    webhook_id,
-                    bank_id,
-                    url,
-                    secret,
-                    event_types,
-                    enabled,
-                    http_config_json,
-                )
+        # The webhook row has a FK to banks: a first write to a new bank creates it.
+        async def _write(conn: Any) -> Any:
+            return await backend.ops.create_webhook(
+                conn,
+                fq_table("webhooks"),
+                webhook_id,
+                bank_id,
+                url,
+                secret,
+                event_types,
+                enabled,
+                http_config_json,
+            )
 
-        # Best-effort default-template hook runs after the bank-create commits.
-        if created:
-            await self._apply_default_bank_template(bank_id, request_context)
-
+        row = await self._write_in_bank(bank_id, request_context, _write)
         return dict(row) if row is not None else None
 
     async def list_webhooks(
@@ -24039,10 +25304,14 @@ class MemoryEngine(MemoryEngineInterface):
                         if dedupe_by_bank_includes_processing
                         else "status = 'pending'"
                     )
+                    # Only rows a worker can claim (the claim query requires a payload): a
+                    # payload-less row is never run, so letting it stand for "already queued"
+                    # stopped the bank consolidating, silently and for good (#7017).
                     pending = await conn.fetch(
                         f"""
                         SELECT operation_id, task_payload, status FROM {fq_table("async_operations")}
                         WHERE bank_id = $1 AND operation_type = $2 AND {status_filter}
+                          AND task_payload IS NOT NULL
                         """,
                         bank_id,
                         operation_type,
@@ -24407,7 +25676,6 @@ class MemoryEngine(MemoryEngineInterface):
         # Always create parent operation (even for single batch - simpler, more reliable code path).
         # A caller-supplied id becomes the parent id so retries are idempotent.
         parent_operation_id = client_operation_id if client_operation_id is not None else uuid.uuid4()
-        backend = await self._get_backend()
 
         # Create typed metadata for parent operation. `doc_ids` was validated
         # above to be duplicate-free, so a length of 1 means the batch targets a
@@ -24445,91 +25713,88 @@ class MemoryEngine(MemoryEngineInterface):
         # defer them all uniformly for clarity.
         deferred_child_payloads: list[dict[str, Any]] = []
 
+        # async_operations.bank_id has a FK to banks: the bank is created lazily in the same
+        # transaction, so it is atomic with the parent + child operation rows.
+        async def _write(conn: Any) -> None:
+            # Cleared per attempt: a retried transaction must not queue the rolled-back children.
+            deferred_child_payloads.clear()
+            await conn.execute(
+                f"""
+                INSERT INTO {fq_table("async_operations")} (operation_id, bank_id, operation_type, result_metadata, status)
+                VALUES ($1, $2, $3, $4, $5)
+                """,
+                parent_operation_id,
+                bank_id,
+                "batch_retain",
+                json.dumps(parent_metadata.to_dict()),
+                "pending",  # Will be updated by status aggregation
+            )
+
+            for i, sub_batch in enumerate(sub_batches, 1):
+                if len(sub_batches) > 1:
+                    sub_batch_tokens = sum(count_tokens(item.get("content", "")) for item in sub_batch)
+                    logger.info(
+                        f"Submitting child {i}/{len(sub_batches)}: {len(sub_batch)} items, {sub_batch_tokens:,} tokens"
+                    )
+
+                task_payload: dict[str, Any] = {"contents": sub_batch}
+                if document_tags:
+                    task_payload["document_tags"] = document_tags
+                if strategy:
+                    task_payload["strategy"] = strategy
+                # Pass tenant_id and api_key_id through task payload
+                if request_context.tenant_id:
+                    task_payload["_tenant_id"] = request_context.tenant_id
+                if request_context.api_key_id:
+                    task_payload["_api_key_id"] = request_context.api_key_id
+                # Carry the enqueueing request's trace context so the
+                # worker's hindsight.retain span continues this trace
+                # rather than starting an unrelated one.
+                inject_task_trace_context(task_payload)
+
+                # Per-child single-document surfacing (see parent note):
+                # in a multi-document batch, each single-document child
+                # still lets the UI badge its row.
+                child_doc_ids = [item.get("document_id") for item in sub_batch if item.get("document_id")]
+                child_metadata = BatchRetainChildMetadata(
+                    items_count=len(sub_batch),
+                    parent_operation_id=str(parent_operation_id),
+                    sub_batch_index=i,
+                    total_sub_batches=len(sub_batches),
+                    document_id=child_doc_ids[0] if len(child_doc_ids) == 1 else None,
+                )
+
+                child_operation_id = uuid.uuid4()
+                full_payload = {
+                    "type": "batch_retain",
+                    "operation_id": str(child_operation_id),
+                    "bank_id": bank_id,
+                    **task_payload,
+                }
+
+                await conn.execute(
+                    f"""
+                    INSERT INTO {fq_table("async_operations")}
+                        (operation_id, bank_id, operation_type, result_metadata, status,
+                         task_payload, serialization_key)
+                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
+                    """,
+                    child_operation_id,
+                    bank_id,
+                    "retain",
+                    json.dumps(child_metadata.to_dict(), default=_json_default),
+                    "pending",
+                    json.dumps(full_payload, default=_json_default),
+                    # Serialize (and coalesce) this child against other
+                    # retains for the same document. Only a child that
+                    # targets exactly one document has a document to be
+                    # serialized on; NULL leaves it claimable freely.
+                    child_metadata.document_id,
+                )
+                deferred_child_payloads.append(full_payload)
+
         try:
-            async with acquire_with_retry(backend) as conn:
-                async with conn.transaction():
-                    # async_operations.bank_id has a FK to banks. Create the bank
-                    # lazily inside this same transaction so it is atomic with the
-                    # parent + child operation rows.
-                    created = await self._ensure_bank_exists(
-                        bank_id,
-                        request_context,
-                        conn=conn,
-                    )
-                    await conn.execute(
-                        f"""
-                        INSERT INTO {fq_table("async_operations")} (operation_id, bank_id, operation_type, result_metadata, status)
-                        VALUES ($1, $2, $3, $4, $5)
-                        """,
-                        parent_operation_id,
-                        bank_id,
-                        "batch_retain",
-                        json.dumps(parent_metadata.to_dict()),
-                        "pending",  # Will be updated by status aggregation
-                    )
-
-                    for i, sub_batch in enumerate(sub_batches, 1):
-                        if len(sub_batches) > 1:
-                            sub_batch_tokens = sum(count_tokens(item.get("content", "")) for item in sub_batch)
-                            logger.info(
-                                f"Submitting child {i}/{len(sub_batches)}: {len(sub_batch)} items, {sub_batch_tokens:,} tokens"
-                            )
-
-                        task_payload: dict[str, Any] = {"contents": sub_batch}
-                        if document_tags:
-                            task_payload["document_tags"] = document_tags
-                        if strategy:
-                            task_payload["strategy"] = strategy
-                        # Pass tenant_id and api_key_id through task payload
-                        if request_context.tenant_id:
-                            task_payload["_tenant_id"] = request_context.tenant_id
-                        if request_context.api_key_id:
-                            task_payload["_api_key_id"] = request_context.api_key_id
-                        # Carry the enqueueing request's trace context so the
-                        # worker's hindsight.retain span continues this trace
-                        # rather than starting an unrelated one.
-                        inject_task_trace_context(task_payload)
-
-                        # Per-child single-document surfacing (see parent note):
-                        # in a multi-document batch, each single-document child
-                        # still lets the UI badge its row.
-                        child_doc_ids = [item.get("document_id") for item in sub_batch if item.get("document_id")]
-                        child_metadata = BatchRetainChildMetadata(
-                            items_count=len(sub_batch),
-                            parent_operation_id=str(parent_operation_id),
-                            sub_batch_index=i,
-                            total_sub_batches=len(sub_batches),
-                            document_id=child_doc_ids[0] if len(child_doc_ids) == 1 else None,
-                        )
-
-                        child_operation_id = uuid.uuid4()
-                        full_payload = {
-                            "type": "batch_retain",
-                            "operation_id": str(child_operation_id),
-                            "bank_id": bank_id,
-                            **task_payload,
-                        }
-
-                        await conn.execute(
-                            f"""
-                            INSERT INTO {fq_table("async_operations")}
-                                (operation_id, bank_id, operation_type, result_metadata, status,
-                                 task_payload, serialization_key)
-                            VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
-                            """,
-                            child_operation_id,
-                            bank_id,
-                            "retain",
-                            json.dumps(child_metadata.to_dict(), default=_json_default),
-                            "pending",
-                            json.dumps(full_payload, default=_json_default),
-                            # Serialize (and coalesce) this child against other
-                            # retains for the same document. Only a child that
-                            # targets exactly one document has a document to be
-                            # serialized on; NULL leaves it claimable freely.
-                            child_metadata.document_id,
-                        )
-                        deferred_child_payloads.append(full_payload)
+            await self._write_in_bank(bank_id, request_context, _write)
         except Exception as e:
             # Concurrency backstop: a caller-supplied id that lost the parent
             # primary-key race against a simultaneous first submission of the
@@ -24544,10 +25809,6 @@ class MemoryEngine(MemoryEngineInterface):
             if replay is not None:
                 return replay
             raise
-
-        # Best-effort default-template hook runs after the bank-create commits.
-        if created:
-            await self._apply_default_bank_template(bank_id, request_context)
 
         logger.info(f"Created parent operation {parent_operation_id} with {len(sub_batches)} child sub-batch(es)")
 
@@ -25287,7 +26548,8 @@ class MemoryEngine(MemoryEngineInterface):
         moves ``last_refreshed_at`` past ``last_refresh_failed_at``.
 
         A temporary provider failure (rate limit, 5xx, quota reset) never sets
-        ``last_refresh_failed_at``, so it does not pause anything (#5394).
+        ``last_refresh_failed_at``, so it does not pause anything (#5394). Nor does an
+        attempt the worker will retry: only the operation's final failure pauses (#7456).
         """
         backend = await self._get_backend()
         async with acquire_with_retry(backend) as conn:

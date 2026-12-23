@@ -80,7 +80,7 @@ describe("capability probe retry", () => {
     expect(probe.failure).toBe("HTTP 404");
   });
 
-  it("carries the probe failure into the fallback warning", async () => {
+  it("names the probe failure when the API never answered", async () => {
     const fetchMock = vi.fn().mockResolvedValue(statusResponse(500));
     vi.stubGlobal("fetch", fetchMock);
     const controller = new AbortController();
@@ -95,6 +95,6 @@ describe("capability probe retry", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(logger.warn).toHaveBeenCalledTimes(1);
-    expect(String(logger.warn.mock.calls[0][0])).toContain("(probe failed: HTTP 500)");
+    expect(String(logger.warn.mock.calls[0][0])).toContain("did not answer /version (HTTP 500)");
   }, 10_000);
 });

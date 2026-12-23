@@ -55,12 +55,12 @@ def setup_test_env():
 
 
 def test_retain_max_completion_tokens_must_be_greater_than_chunk_size():
-    """Test that RETAIN_MAX_COMPLETION_TOKENS > RETAIN_CHUNK_SIZE validation works."""
+    """RETAIN_MAX_COMPLETION_TOKENS must exceed the chunk's size in tokens (~chars / 4)."""
     from hindsight_api.config import HindsightConfig
 
-    # Set invalid config: max_completion_tokens <= chunk_size
+    # Set invalid config: 8000 chars ≈ 2000 tokens > 1000 completion tokens
     os.environ["HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS"] = "1000"
-    os.environ["HINDSIGHT_API_RETAIN_CHUNK_SIZE"] = "2000"
+    os.environ["HINDSIGHT_API_RETAIN_CHUNK_SIZE"] = "8000"
     os.environ["HINDSIGHT_API_LLM_PROVIDER"] = "mock"
 
     # Should raise ValueError with helpful message
@@ -73,19 +73,19 @@ def test_retain_max_completion_tokens_must_be_greater_than_chunk_size():
     assert "HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS" in error_message
     assert "1000" in error_message
     assert "HINDSIGHT_API_RETAIN_CHUNK_SIZE" in error_message
-    assert "2000" in error_message
+    assert "8000 chars ≈ 2000 tokens" in error_message
     assert "must be greater than" in error_message
     assert "You have two options to fix this:" in error_message
     assert "Increase HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS" in error_message
     assert "Use a model that supports" in error_message
 
 
-def test_retain_max_completion_tokens_equal_to_chunk_size_fails():
-    """Test that RETAIN_MAX_COMPLETION_TOKENS == RETAIN_CHUNK_SIZE also fails."""
+def test_retain_max_completion_tokens_equal_to_chunk_tokens_fails():
+    """A completion budget equal to the chunk's token size also fails."""
     from hindsight_api.config import HindsightConfig
 
-    # Set invalid config: max_completion_tokens == chunk_size
-    os.environ["HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS"] = "3000"
+    # 3000 chars ≈ 750 tokens
+    os.environ["HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS"] = "750"
     os.environ["HINDSIGHT_API_RETAIN_CHUNK_SIZE"] = "3000"
     os.environ["HINDSIGHT_API_LLM_PROVIDER"] = "mock"
 
@@ -95,6 +95,18 @@ def test_retain_max_completion_tokens_equal_to_chunk_size_fails():
 
     error_message = str(exc_info.value)
     assert "must be greater than" in error_message
+
+
+def test_completion_tokens_below_chunk_chars_succeed():
+    """A 4096-token cap fits a 12000-char (~3000-token) chunk: chars are not tokens (#7278)."""
+    from hindsight_api.config import HindsightConfig
+
+    os.environ["HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS"] = "4096"
+    os.environ["HINDSIGHT_API_RETAIN_CHUNK_SIZE"] = "12000"
+    os.environ["HINDSIGHT_API_LLM_PROVIDER"] = "mock"
+
+    config = HindsightConfig.from_env()
+    assert config.retain_chunk_size == 12000
 
 
 def test_valid_retain_config_succeeds():
@@ -361,6 +373,38 @@ def test_embedding_similarity_thresholds_must_be_between_zero_and_one(
         HindsightConfig.from_env()
 
 
+def test_text_search_extension_native_max_term_doc_freq_defaults_off_reads_env_and_rejects_out_of_range(monkeypatch):
+    """The #6953 document-frequency ceiling is off (1.0) unless set, and must stay within 0..1."""
+    from hindsight_api.config import ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ, HindsightConfig
+
+    monkeypatch.delenv(ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ, raising=False)
+    assert HindsightConfig.from_env().text_search_extension_native_max_term_doc_freq == 1.0
+
+    monkeypatch.setenv(ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ, "0.05")
+    assert HindsightConfig.from_env().text_search_extension_native_max_term_doc_freq == 0.05
+
+    for invalid_value in ("1.5", "-0.1"):
+        monkeypatch.setenv(ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ, invalid_value)
+        with pytest.raises(ValueError):
+            HindsightConfig.from_env()
+
+
+def test_text_search_extension_pgroonga_max_query_matches_defaults_reads_env_and_rejects_negative(monkeypatch):
+    """The #7440 pgroonga match budget is 3000 unless set, 0 turns it off, and it cannot be negative."""
+    from hindsight_api.config import ENV_TEXT_SEARCH_EXTENSION_PGROONGA_MAX_QUERY_MATCHES, HindsightConfig
+
+    monkeypatch.delenv(ENV_TEXT_SEARCH_EXTENSION_PGROONGA_MAX_QUERY_MATCHES, raising=False)
+    assert HindsightConfig.from_env().text_search_extension_pgroonga_max_query_matches == 3000
+
+    for value in ("0", "20000"):
+        monkeypatch.setenv(ENV_TEXT_SEARCH_EXTENSION_PGROONGA_MAX_QUERY_MATCHES, value)
+        assert HindsightConfig.from_env().text_search_extension_pgroonga_max_query_matches == int(value)
+
+    monkeypatch.setenv(ENV_TEXT_SEARCH_EXTENSION_PGROONGA_MAX_QUERY_MATCHES, "-1")
+    with pytest.raises(ValueError):
+        HindsightConfig.from_env()
+
+
 def test_consolidation_max_completion_tokens_defaults_to_unset():
     """By default consolidation sends no explicit output budget (backwards compatible)."""
     from hindsight_api.config import HindsightConfig
@@ -605,6 +649,11 @@ def test_pg_search_bm25_columns_apply_tokenizer():
     assert pg_search_bm25_columns("id", ("text", "context"), "jieba") == "id, (text::pdb.jieba), (context::pdb.jieba)"
     assert pg_search_bm25_columns("id", ("text",), "ngram(2, 3)") == "id, (text::pdb.ngram(2,3))"
     assert pg_search_bm25_columns("id", ("text",), "edge_ngram(2, 5)") == "id, (text::pdb.edge_ngram(2,5))"
+    # Filter columns go last, verbatim, whatever the tokenizer (#7479).
+    assert (
+        pg_search_bm25_columns("id", ("text",), "jieba", ("(bank_id::pdb.literal)", "tags"))
+        == "id, (text::pdb.jieba), (bank_id::pdb.literal), tags"
+    )
 
 
 def test_pg_search_function_schema_defaults_to_paradedb(monkeypatch):
@@ -1048,3 +1097,81 @@ def test_worker_reserved_and_legacy_both_set_is_rejected(monkeypatch):
 
     with pytest.raises(ValueError, match="RESERVED_SLOTS"):
         HindsightConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    ("provider", "num_ctx", "completion", "explicit", "expected"),
+    [
+        ("ollama", None, None, None, 100_000),  # no Ollama window: the fixed default
+        ("ollama", "32768", "8192", None, int((32768 - 8192) * 0.9)),  # #7260: fits the window
+        ("ollama", "32768", None, None, int(32768 * 0.75 * 0.9)),  # uncapped reply: a quarter kept back
+        ("ollama", "1000000", None, None, 100_000),  # a huge window never raises the default
+        ("ollama", "32768", "8192", "50000", 50_000),  # an explicit budget always wins
+        ("ollama", "32768", "8192", "0", 0),  # even an explicit 0
+        ("openai", "32768", "8192", None, 100_000),  # num_ctx never reaches another provider
+        ("Ollama", "32768", "8192", None, int((32768 - 8192) * 0.9)),  # provider names are case-insensitive
+    ],
+)
+def test_reflect_context_budget_follows_ollama_num_ctx(monkeypatch, provider, num_ctx, completion, explicit, expected):
+    """The reflect budget must fit the context Hindsight asks Ollama for (#7260)."""
+    from hindsight_api.config import HindsightConfig
+
+    monkeypatch.setenv("HINDSIGHT_API_LLM_PROVIDER", provider)
+    monkeypatch.setenv("HINDSIGHT_API_LLM_API_KEY", "test-key")
+    for name, value in (
+        ("HINDSIGHT_API_LLM_OLLAMA_NUM_CTX", num_ctx),
+        ("HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS", completion),
+        ("HINDSIGHT_API_REFLECT_MAX_CONTEXT_TOKENS", explicit),
+        ("HINDSIGHT_API_REFLECT_LLM_PROVIDER", None),
+        ("HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_PROVIDER", None),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    assert HindsightConfig.from_env().reflect_max_context_tokens == expected
+
+
+def test_reflect_context_budget_follows_a_page_refresh_on_ollama(monkeypatch):
+    """Refreshes share reflect's budget, so an Ollama refresh model sizes it too (#7260)."""
+    from hindsight_api.config import HindsightConfig
+
+    monkeypatch.setenv("HINDSIGHT_API_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("HINDSIGHT_API_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("HINDSIGHT_API_LLM_OLLAMA_NUM_CTX", "32768")
+    monkeypatch.setenv("HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS", "8192")
+    monkeypatch.delenv("HINDSIGHT_API_REFLECT_MAX_CONTEXT_TOKENS", raising=False)
+    monkeypatch.delenv("HINDSIGHT_API_REFLECT_LLM_PROVIDER", raising=False)
+
+    assert HindsightConfig.from_env().reflect_max_context_tokens == int((32768 - 8192) * 0.9)
+
+
+def test_reflect_context_budget_follows_an_ollama_failover_member(monkeypatch):
+    """A failover member gets the same prompt, so an Ollama member sizes the budget too (#7260)."""
+    from hindsight_api.config import HindsightConfig
+
+    monkeypatch.setenv("HINDSIGHT_API_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("HINDSIGHT_API_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("HINDSIGHT_API_REFLECT_LLM_1_PROVIDER", "ollama")
+    monkeypatch.setenv("HINDSIGHT_API_REFLECT_LLM_1_MODEL", "qwen3")
+    monkeypatch.setenv("HINDSIGHT_API_LLM_OLLAMA_NUM_CTX", "32768")
+    monkeypatch.setenv("HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS", "8192")
+    for name in (
+        "HINDSIGHT_API_REFLECT_MAX_CONTEXT_TOKENS",
+        "HINDSIGHT_API_REFLECT_LLM_PROVIDER",
+        "HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_PROVIDER",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert HindsightConfig.from_env().reflect_max_context_tokens == int((32768 - 8192) * 0.9)
+
+
+def test_reflect_context_budget_warns_when_the_reply_fills_the_window(caplog):
+    from hindsight_api.config import _reflect_context_budget_for
+
+    with caplog.at_level(logging.WARNING, logger="hindsight_api.config"):
+        assert _reflect_context_budget_for(8192, 8192) == 1
+
+    assert "leaves no room" in caplog.text

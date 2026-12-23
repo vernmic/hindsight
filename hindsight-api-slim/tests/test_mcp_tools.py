@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,7 +12,7 @@ from pydantic import ValidationError
 
 from hindsight_api.engine import page_markdown
 from hindsight_api.engine.memory_engine import KEEP_PARENT, DirectivePage, MentalModelPage
-from hindsight_api.engine.response_models import MemoryFact, RecallResult
+from hindsight_api.engine.response_models import MemoryFact, MinScores, RecallResult
 from hindsight_api.extensions.operation_validator import OperationValidationError
 from hindsight_api.mcp_tools import (
     _ALL_TOOLS,
@@ -271,6 +272,8 @@ def mock_memory():
     # Only recall/reflect tools read from the resolver; update_bank now owns both
     # the profile and the config write, so its assertions belong on that mock.
     memory._config_resolver = MagicMock()
+    # Recall shows dates in the bank's default_timezone (#7431); unset means UTC.
+    memory._config_resolver.resolve_full_config = AsyncMock(return_value=SimpleNamespace(default_timezone=None))
 
     async def _update_bank(
         bank_id: str,
@@ -296,7 +299,20 @@ def mock_memory():
                 "name": "Deploys",
                 "mental_model_id": "mm-page",
                 "snippet": "How the service is deployed",
-                "score": 0.9,
+                "scores": {"final": 0.9, "semantic": None, "keyword": None},
+                "updated_at": "2026-01-02T00:00:00+00:00",
+            }
+        ]
+    )
+    memory.search_mental_models = AsyncMock(
+        return_value=[
+            {
+                "id": "mm-refunds",
+                "name": "Refunds",
+                "mental_model_id": "mm-refunds",
+                "source_query": "How are refunds handled?",
+                "snippet": "Refunds go out within 14 days",
+                "scores": {"final": 0.9, "semantic": None, "keyword": None},
                 "updated_at": "2026-01-02T00:00:00+00:00",
             }
         ]
@@ -475,7 +491,8 @@ class TestMentalModelToolRegistration:
         assert "get_page_tree" in tools
         assert "create_page" in tools
         assert "delete_page_node" in tools
-        assert len(tools) == 49
+        assert "search_mental_models" in tools
+        assert len(tools) == 54
 
     def test_all_tools_have_nonempty_descriptions(self):
         """Every registered tool must expose a non-empty description.
@@ -1269,6 +1286,53 @@ class TestRetainNewParams:
 
 
 @pytest.mark.asyncio
+class TestRetainObservationScopes:
+    """#7450: retain and sync_retain take observation_scopes, in both bank modes."""
+
+    @pytest.fixture
+    def mock_memory(self, mock_memory):
+        # Through call_tool (so the arguments are validated), with no tool filter or audit.
+        mock_memory._config_resolver.get_bank_config = AsyncMock(return_value={})
+        mock_memory._operation_validator = None
+        mock_memory.audit_logger.action_allowed = MagicMock(return_value=False)
+        return mock_memory
+
+    @staticmethod
+    def _item(mock_memory, tool: str) -> dict:
+        engine = mock_memory.submit_async_retain if tool == "retain" else mock_memory.retain_batch_async
+        return engine.call_args.kwargs["contents"][0]
+
+    @pytest.mark.parametrize("include_bank_id", [True, False])
+    @pytest.mark.parametrize("tool", ["retain", "sync_retain"])
+    @pytest.mark.parametrize("scopes", ["shared", [["project:orchid"]]])
+    async def test_scopes_reach_the_item(self, mock_memory, tool, include_bank_id, scopes):
+        mock_memory.retain_batch_async.return_value = [["unit-1"]]
+        mcp = _make_mcp_server(mock_memory, {tool}, include_bank_id=include_bank_id)
+        tags = ["project:orchid", "session:1"]
+        await mcp.call_tool(tool, {"content": "handoff", "tags": tags, "observation_scopes": scopes})
+        item = self._item(mock_memory, tool)
+        assert item["observation_scopes"] == scopes
+        assert item["tags"] == tags
+
+    @pytest.mark.parametrize("include_bank_id", [True, False])
+    @pytest.mark.parametrize("tool", ["retain", "sync_retain"])
+    async def test_omitted_keeps_the_bank_default(self, mock_memory, tool, include_bank_id):
+        mock_memory.retain_batch_async.return_value = [["unit-1"]]
+        mcp = _make_mcp_server(mock_memory, {tool}, include_bank_id=include_bank_id)
+        await mcp.call_tool(tool, {"content": "handoff"})
+        assert "observation_scopes" not in self._item(mock_memory, tool)
+
+    @pytest.mark.parametrize("include_bank_id", [True, False])
+    @pytest.mark.parametrize("tool", ["retain", "sync_retain"])
+    async def test_unknown_mode_is_rejected(self, mock_memory, tool, include_bank_id):
+        mcp = _make_mcp_server(mock_memory, {tool}, include_bank_id=include_bank_id)
+        with pytest.raises(MCP_ARG_VALIDATION_ERRORS):
+            await mcp.call_tool(tool, {"content": "handoff", "observation_scopes": "everything"})
+        mock_memory.submit_async_retain.assert_not_called()
+        mock_memory.retain_batch_async.assert_not_called()
+
+
+@pytest.mark.asyncio
 class TestRecallNewParams:
     """Tests for new recall parameters: budget, types, tags, tags_match, query_timestamp."""
 
@@ -1750,6 +1814,41 @@ class TestDocumentTools:
         mcp = _make_mcp_server(mock_memory, {"delete_document"}, include_bank_id=True)
         result = await _tools(mcp)["delete_document"].fn(document_id="doc-1")
         assert '"deleted"' in result
+
+    @pytest.mark.parametrize("include_bank_id", [True, False])
+    async def test_update_document_passes_only_given_fields(self, mock_memory, include_bank_id):
+        """#6760: an omitted field is None, never [] — an empty tags list would clear every tag."""
+        mock_memory.update_document = AsyncMock(return_value=True)
+        mcp = _make_mcp_server(mock_memory, {"update_document"}, include_bank_id=include_bank_id)
+        result = await _tools(mcp)["update_document"].fn(document_id="doc-1", observation_scopes="shared")
+        data = json.loads(result) if isinstance(result, str) else result
+        assert data == {"status": "updated", "document_id": "doc-1"}
+        call = mock_memory.update_document.call_args
+        assert call.args == ("doc-1", "test-bank")
+        assert call.kwargs["tags"] is None
+        assert call.kwargs["add_tags"] is None
+        assert call.kwargs["remove_tags"] is None
+        assert call.kwargs["observation_scopes"] == "shared"
+
+    @pytest.mark.parametrize("include_bank_id", [True, False])
+    async def test_update_document_without_fields_is_refused(self, mock_memory, include_bank_id):
+        mock_memory.update_document = AsyncMock(return_value=True)
+        mcp = _make_mcp_server(mock_memory, {"update_document"}, include_bank_id=include_bank_id)
+        result = await _tools(mcp)["update_document"].fn(document_id="doc-1")
+        data = json.loads(result) if isinstance(result, str) else result
+        assert "At least one field" in data["error"]
+        mock_memory.update_document.assert_not_called()
+
+    async def test_update_document_not_found(self, mock_memory):
+        mock_memory.update_document = AsyncMock(return_value=False)
+        mcp = _make_mcp_server(mock_memory, {"update_document"}, include_bank_id=True)
+        result = await _tools(mcp)["update_document"].fn(document_id="missing", add_tags=["x"])
+        assert "not found" in json.loads(result)["error"]
+
+    async def test_update_document_is_marked_destructive(self, mock_memory):
+        ann = _tools(_make_mcp_server(mock_memory, {"update_document"}))["update_document"].annotations
+        assert ann is not None
+        assert ann.destructiveHint is True
 
     async def test_list_documents_single_bank(self, mock_memory):
         mcp = _make_mcp_server(mock_memory, {"list_documents"}, include_bank_id=False)
@@ -2308,6 +2407,19 @@ class TestPagesTools:
         mcp = _make_mcp_server(mock_memory, {"search_pages"}, include_bank_id=True)
         await _tools(mcp)["search_pages"].fn(query="deploy", limit=500)
         assert mock_memory.search_pages.call_args.kwargs["limit"] == 50
+
+    async def test_search_passes_min_scores(self, mock_memory):
+        mcp = _make_mcp_server(mock_memory, {"search_pages"}, include_bank_id=True)
+        await _tools(mcp)["search_pages"].fn(query="deploy")
+        assert mock_memory.search_pages.call_args.kwargs["min_scores"] is None
+
+        await _tools(mcp)["search_pages"].fn(query="deploy", min_scores={"semantic": 0.5})
+        assert mock_memory.search_pages.call_args.kwargs["min_scores"] == MinScores(semantic=0.5)
+
+    async def test_search_mental_models_passes_min_scores(self, mock_memory):
+        mcp = _make_mcp_server(mock_memory, {"search_mental_models"}, include_bank_id=False)
+        await _tools(mcp)["search_mental_models"].fn(query="deploy", min_scores={"keyword": 0.1})
+        assert mock_memory.search_mental_models.call_args.kwargs["min_scores"] == MinScores(keyword=0.1)
 
     async def test_get_page_renders_markdown(self, mock_memory):
         mcp = _make_mcp_server(mock_memory, {"get_page"}, include_bank_id=True)
@@ -2899,8 +3011,68 @@ class TestRecallResponseSize:
         mock_memory.recall_async = AsyncMock(return_value=self._result())
         mcp = _make_mcp_server(mock_memory, {"recall"}, include_bank_id=True)
         out = await _tools(mcp)["recall"].fn(query="test")
-        assert json.loads(out) == json.loads(self._result().model_dump_json())
+        assert json.loads(out)["results"][0]["text"] == "fact number 0"
         assert "\n" not in out
+
+    @pytest.mark.parametrize("include_bank_id", [True, False])
+    async def test_recall_sends_each_context_once(self, mock_memory, include_bank_id):
+        """#5469: facts sharing a context header must not each repeat it."""
+        header = "Speaker labels are not names. " * 20
+        facts = [
+            MemoryFact(id=f"f{i}", text=f"fact {i}", fact_type="world", context=ctx)
+            for i, ctx in enumerate([header, header, header + "!", None])
+        ]
+        source = MemoryFact(id="s1", text="source", fact_type="world", context=header)
+        mock_memory.recall_async = AsyncMock(return_value=RecallResult(results=facts, source_facts={"s1": source}))
+        mcp = _make_mcp_server(mock_memory, {"recall"}, include_bank_id=include_bank_id)
+        out = await _tools(mcp)["recall"].fn(query="test")
+        data = json.loads(out) if isinstance(out, str) else out
+        assert data["contexts"] == {"c1": header, "c2": header + "!"}
+        assert [r.get("context_ref") for r in data["results"]] == ["c1", "c1", "c2", None]
+        assert all("context" not in r for r in data["results"])
+        assert data["source_facts"]["s1"]["context_ref"] == "c1"
+        assert "context" not in data["source_facts"]["s1"]
+
+    @pytest.mark.parametrize("include_bank_id", [True, False])
+    async def test_recall_shows_dates_in_the_bank_timezone(self, mock_memory, include_bank_id):
+        """#7431: an agent reads these dates as they are, so they are in the bank's zone, offset explicit."""
+        dates = {
+            "occurred_start": "2026-07-30T15:00:00+00:00",
+            "occurred_end": "2026-07-31T14:59:59+00:00",
+            "mentioned_at": "2026-07-31T00:00:00+00:00",
+        }
+        fact = MemoryFact(id="f1", text="incident", fact_type="world", **dates)
+        source = MemoryFact(id="s1", text="source", fact_type="world", **dates)
+        # A value that does not parse is left as it is.
+        odd = MemoryFact(id="f2", text="odd", fact_type="world", mentioned_at="not a date")
+        mock_memory.recall_async = AsyncMock(
+            return_value=RecallResult(results=[fact, odd], source_facts={"s1": source})
+        )
+        mock_memory._config_resolver.resolve_full_config = AsyncMock(
+            return_value=SimpleNamespace(default_timezone="Asia/Seoul")
+        )
+        mcp = _make_mcp_server(mock_memory, {"recall"}, include_bank_id=include_bank_id)
+        out = await _tools(mcp)["recall"].fn(query="incidents")
+        data = json.loads(out) if isinstance(out, str) else out
+
+        local = {
+            "occurred_start": "2026-07-31T00:00:00+09:00",
+            "occurred_end": "2026-07-31T23:59:59+09:00",
+            "mentioned_at": "2026-07-31T09:00:00+09:00",
+        }
+        for shown in (data["results"][0], data["source_facts"]["s1"]):
+            assert {k: shown[k] for k in local} == local
+        assert data["results"][1]["mentioned_at"] == "not a date"
+        assert mock_memory._config_resolver.resolve_full_config.call_args.args[0] == "test-bank"
+
+    @pytest.mark.parametrize("include_bank_id", [True, False])
+    async def test_recall_dates_stay_utc_without_a_bank_timezone(self, mock_memory, include_bank_id):
+        fact = MemoryFact(id="f1", text="x", fact_type="world", mentioned_at="2026-07-31T00:00:00+00:00")
+        mock_memory.recall_async = AsyncMock(return_value=RecallResult(results=[fact]))
+        mcp = _make_mcp_server(mock_memory, {"recall"}, include_bank_id=include_bank_id)
+        out = await _tools(mcp)["recall"].fn(query="x")
+        data = json.loads(out) if isinstance(out, str) else out
+        assert data["results"][0]["mentioned_at"] == "2026-07-31T00:00:00+00:00"
 
     @pytest.mark.parametrize("include_bank_id", [True, False])
     async def test_recall_docs_say_max_tokens_counts_fact_text_only(self, mock_memory, include_bank_id):
@@ -3003,3 +3175,31 @@ async def test_every_tool_bank_refuses_a_knowledge_bank():
     with pytest.raises(OperationValidationError):
         await _resolve_bank(config, "kb")
     assert await _resolve_bank(config, "memory-bank") == "memory-bank"
+
+
+@pytest.mark.asyncio
+class TestSearchMentalModelsTool:
+    async def test_search(self, mock_memory):
+        mcp = _make_mcp_server(mock_memory, {"search_mental_models"}, include_bank_id=True)
+        result = json.loads(await _tools(mcp)["search_mental_models"].fn(query="refunds", limit=5))
+        assert result["total"] == 1
+        assert result["results"][0]["id"] == "mm-refunds"
+        call_kwargs = mock_memory.search_mental_models.call_args.kwargs
+        assert call_kwargs["bank_id"] == "test-bank"
+        assert call_kwargs["query"] == "refunds"
+        assert call_kwargs["limit"] == 5
+
+    async def test_search_single_bank(self, mock_memory):
+        mcp = _make_mcp_server(mock_memory, {"search_mental_models"}, include_bank_id=False)
+        result = await _tools(mcp)["search_mental_models"].fn(query="refunds")
+        assert result["results"][0]["name"] == "Refunds"
+        assert mock_memory.search_mental_models.call_args.kwargs["limit"] == 10
+
+    async def test_search_clamps_limit(self, mock_memory):
+        mcp = _make_mcp_server(mock_memory, {"search_mental_models"}, include_bank_id=True)
+        await _tools(mcp)["search_mental_models"].fn(query="refunds", limit=500)
+        assert mock_memory.search_mental_models.call_args.kwargs["limit"] == 50
+
+    async def test_read_only_annotation(self, mock_memory):
+        mcp = _make_mcp_server(mock_memory, {"search_mental_models"})
+        assert _tools(mcp)["search_mental_models"].annotations.readOnlyHint is True

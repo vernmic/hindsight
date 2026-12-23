@@ -222,7 +222,9 @@ describe("R14.2: a superseded lazy initialization does not publish", () => {
       // R20.1: the old 0.4.0 endpoint's probe published nothing into the owner's flags.
       expect(authority.supportsUpdateModeAppend).toBe(true);
       expect(authority.asyncRetainOperationIdCapability).toBe("supported");
-      expect(authority.isReinitInProgress).toBe(false);
+      // The superseded attempt is neither shared with nor held against the owner.
+      expect(authority.reinitPromise).toBeNull();
+      expect(authority.lastReinitFailure).toBe(0);
     } finally {
       release();
       await pending?.catch(() => {});

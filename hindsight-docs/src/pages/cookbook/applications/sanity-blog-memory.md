@@ -69,9 +69,9 @@ export OPENAI_API_KEY=sk-...
 
 docker run --rm -it --pull always -p 8888:8888 -p 9999:9999 \
   -e HINDSIGHT_API_LLM_API_KEY=$OPENAI_API_KEY \
-  -e HINDSIGHT_API_LLM_MODEL=gpt-4o-mini \
+  -e HINDSIGHT_API_LLM_MODEL=gpt-6-luna \
   -v $HOME/.hindsight-docker:/home/hindsight/.pg0 \
-  ghcr.io/vectorize-io/hindsight:latest
+  images.hindsight.ai/hindsight:latest
 ```
 
 - **API**: http://localhost:8888
@@ -361,7 +361,7 @@ This is normal for the first query as Hindsight builds embeddings. Subsequent qu
 
 ## Resources
 
-- [Hindsight Documentation](https://hindsight.vectorize.io/)
+- [Hindsight Documentation](https://hindsight.ai/oss/)
 - [Hindsight GitHub](https://github.com/vectorize-io/hindsight)
 - [Sanity CMS Documentation](https://www.sanity.io/docs)
 - [Hindsight Cookbook](https://github.com/vectorize-io/hindsight-cookbook)

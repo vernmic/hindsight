@@ -2,7 +2,7 @@
 LiteLLM LLM provider for universal model support.
 
 This provider enables using 100+ LLM providers via the LiteLLM SDK, including:
-- AWS Bedrock (bedrock/anthropic.claude-3-5-sonnet-...)
+- AWS Bedrock (bedrock/us.anthropic.claude-haiku-5-5)
 - Azure OpenAI (azure/gpt-4o)
 - Together AI (together_ai/meta-llama/...)
 - Any other LiteLLM-supported provider
@@ -27,17 +27,16 @@ from hindsight_api.engine.llm_interface import (
     ProviderContentPolicyError,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
-from hindsight_api.engine.llm_wrapper import parse_llm_json
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
 from hindsight_api.engine.providers.openai_compatible_llm import (
     ProviderResponseError,
     _raise_if_generation_failed,
     _served_by,
-    _strip_code_fences,
+    parse_json_reply,
     record_retried_attempt,
     visible_token_usage,
 )
-from hindsight_api.engine.providers.tools_via_schema import native_call_reply
+from hindsight_api.engine.providers.tools_via_schema import native_call_reply, with_schema_on_turn
 from hindsight_api.engine.remote_retry import is_transient_remote_error, jittered_backoff
 from hindsight_api.engine.response_models import TokenUsage
 from hindsight_api.engine.structured_output import provider_json_schema, strict_json_schema
@@ -141,7 +140,7 @@ class LiteLLMLLM(LLMInterface):
     Azure OpenAI, Together AI, Fireworks AI, and more.
 
     Model names follow LiteLLM conventions with provider prefixes:
-    - bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0
+    - bedrock/us.anthropic.claude-haiku-5-5
     - azure/gpt-4o
     - together_ai/meta-llama/Llama-3-70b-chat-hf
     - fireworks_ai/accounts/fireworks/models/llama-v3p1-70b-instruct
@@ -363,11 +362,14 @@ class LiteLLMLLM(LLMInterface):
                 # #3300) gets the schema in the prompt; the reply is parsed below as usual.
                 schema_msg = (
                     f"\n\nYou must respond with valid JSON matching this schema:\n"
-                    f"{json.dumps(schema, indent=2, ensure_ascii=False)}"
+                    f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
                 )
                 # A copy: the list is the caller's.
                 messages_in = call_kwargs["messages"] = list(call_kwargs["messages"])
-                if (
+                on_turn = with_schema_on_turn(messages_in, schema_msg)
+                if on_turn is not None:
+                    call_kwargs["messages"] = on_turn
+                elif (
                     messages_in
                     and messages_in[0].get("role") == "system"
                     and isinstance(messages_in[0].get("content"), str)
@@ -427,23 +429,13 @@ class LiteLLMLLM(LLMInterface):
                 if response_format is not None:
                     # Fences are stripped line-based by the shared helper, so a
                     # JSON value that itself contains the text "```json" is no
-                    # longer truncated mid-payload (#4819).
-                    try:
-                        json_data = json.loads(_strip_code_fences(content))
-                    except json.JSONDecodeError:
-                        if attempt < max_retries:
-                            # Prefer a clean re-roll first — a fresh generation
-                            # usually beats repairing a malformed one.
-                            raise
-                        # Retry budget spent: structural repair as a last
-                        # resort (#2547/#2544). Raises again if unrecoverable,
-                        # which the outer handler surfaces loudly.
-                        json_data = parse_llm_json(content)
-
-                    if skip_validation:
-                        result = json_data
-                    else:
-                        result = response_format.model_validate(json_data)
+                    # longer truncated mid-payload (#4819). A small slip is
+                    # repaired before any retry (#7231); until then the repair
+                    # (#2547/#2544) waited for the retry budget to run out, so
+                    # every slip paid for a re-roll. A "length" reply was raised
+                    # above, so no cut-off body reaches the repair. Unrecoverable
+                    # JSON raises to the retry handler below.
+                    result = parse_json_reply(content, response_format, skip_validation=skip_validation)
                 else:
                     result = content
 
@@ -512,6 +504,14 @@ class LiteLLMLLM(LLMInterface):
                 last_exception = e
                 if attempt < max_retries:
                     logger.warning("LiteLLM returned invalid JSON, retrying...")
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
                     await asyncio.sleep(backoff)
                     continue
@@ -563,15 +563,15 @@ class LiteLLMLLM(LLMInterface):
                 # failed on its first attempt -- and a 400 mentioning a "limit" was
                 # retried (#5009).
                 if attempt < max_retries and _is_retryable(e):
-                    if isinstance(e, ProviderResponseError):
-                        record_retried_attempt(
-                            provider=self.provider,
-                            model=self.model,
-                            scope=scope,
-                            messages=messages,
-                            error=e,
-                            started=attempt_started,
-                        )
+                    # Every retried error, a 429/5xx too, not just an unusable reply (#6630).
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
+                    )
                     await asyncio.sleep(jittered_backoff(attempt, initial_backoff, max_backoff))
                     continue
 

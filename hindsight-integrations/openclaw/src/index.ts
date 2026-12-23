@@ -107,6 +107,7 @@ const debug = (...args: unknown[]) => {
 // 0.5.0 — see vectorize-io/hindsight#932) and stores document text. When false,
 // retain falls back to a per-turn document id so prior turns aren't silently
 // overwritten or rejected by text-disabled deployments.
+// Both the flag and the probe state live on the lifecycle record (lifecycle-authority.ts).
 const MIN_VERSION_FOR_UPDATE_MODE_APPEND = "0.5.0";
 
 /** Whether retain is currently using session-scoped documents + `update_mode: 'append'`. */
@@ -460,6 +461,12 @@ export function isActiveMemoryChildSession(sessionKey: string): boolean {
 }
 const MAX_TRACKED_SESSIONS = 10_000;
 const DEFAULT_RECALL_TIMEOUT_MS = 10_000;
+// OpenClaw stops waiting for `before_prompt_build` after 15 s unless the plugin
+// declares its own budget, which silently capped `recallTimeoutMs`. The hook is
+// given the recall deadline plus this margin, so the recall's own deadline fires
+// first, and the hook also has room to wait for startup and bank setup before
+// the recall starts. At the default 10 s deadline this keeps the host's 15 s. (#7024)
+const RECALL_HOOK_TIMEOUT_MARGIN_MS = 5_000;
 
 type SessionIdentityRecord = Pick<
   PluginHookAgentContext,
@@ -475,6 +482,9 @@ export type IdentitySkipReason =
 const sessionIdentityBySession = new Map<string, SessionIdentityRecord>();
 const skipHindsightTurnBySession = new Map<string, IdentitySkipReason>();
 const documentSequenceBySession = new Map<string, number>();
+// The reset window the last agent_end retained into, per session key. session_end
+// flushes those same turns, after the host may already have opened the next window.
+const resetIdBySession = new Map<string, string | undefined>();
 
 // Random token minted once per host process and mixed into fallback (non-append)
 // document ids. `documentSequenceBySession` lives only in memory, so it restarts
@@ -494,7 +504,9 @@ export function getDocumentIdBootToken(): string {
   return documentIdBootToken;
 }
 
-// Cooldown + guard to prevent concurrent reinit attempts
+// One lazy re-init at a time per lifecycle: concurrent callers await the same attempt. The
+// cooldown only holds back a new attempt after a failed one. (#7023) The promise and the
+// failure time live on the lifecycle record, next to the client they produce.
 const REINIT_COOLDOWN_MS = 30_000;
 
 // Retain queue (both external-API and local-daemon mode)
@@ -616,7 +628,6 @@ export async function flushRetainQueue(
     });
     if (completed && isCurrent()) {
       log.info(`queue flush: ${completed} retains completed; ${activeQueue.size()} still pending`);
-      reprobeAppendCapabilityOnce(isCurrent, signal);
     }
   } catch (error) {
     if (isCurrent())
@@ -701,6 +712,89 @@ export async function sessionEndMessages(
   }
 }
 
+/** One page of OpenClaw's `readSessionTranscriptVisibleMessageDelta`, as far as we use it. */
+type TranscriptPage =
+  | { kind: "page"; entries: readonly { entryId: string }[]; hasMore: boolean }
+  | { kind: "reset" | "unavailable" | "missing" };
+export type TranscriptPageReader = (params: {
+  agentId?: string;
+  sessionKey: string;
+  sessionId: string;
+  start: "transcript" | "reset-window";
+  maxMessages: number;
+  maxBytes: number;
+}) => Promise<TranscriptPage>;
+
+// `openclaw` is a peer the host links into the plugin's node_modules at install time,
+// not a build dependency, so the specifier stays in a variable that tsc does not
+// resolve. Older hosts and unlinked installs fail the import and keep the old ids.
+const TRANSCRIPT_RUNTIME = "openclaw/plugin-sdk/context-engine-transcript-runtime";
+let transcriptPageReader: Promise<TranscriptPageReader | undefined> | undefined;
+function loadTranscriptPageReader(): Promise<TranscriptPageReader | undefined> {
+  transcriptPageReader ??= import(TRANSCRIPT_RUNTIME).then(
+    (mod) =>
+      typeof mod.readSessionTranscriptVisibleMessageDelta === "function"
+        ? mod.readSessionTranscriptVisibleMessageDelta
+        : undefined,
+    () => undefined
+  );
+  return transcriptPageReader;
+}
+
+/** The session's current reset window, as far as a retain needs it. */
+export interface ResetWindow {
+  /**
+   * Stable transcript id of the window's first message: names the document for this
+   * reset generation. `undefined` while the session was never reset.
+   */
+  resetId: string | undefined;
+  /** Messages in the window; `undefined` when there are more than were read. */
+  messageCount: number | undefined;
+}
+
+/**
+ * Where the last `/new` or `/reset` left the session (#4622).
+ *
+ * OpenClaw keeps the session id across a reset and only writes a boundary row into the
+ * same transcript, so neither the hook payload nor the session key changes. Its reader
+ * for context engines can start at that boundary (`start: "reset-window"`): the window's
+ * first message has a stable entry id, which differs from the transcript's first message
+ * exactly when a reset happened. `undefined` when the host has no such reader or the
+ * window has no message yet; the caller then keeps the pre-reset behaviour.
+ */
+export async function readResetWindow(
+  ctx: PluginHookAgentContext | undefined,
+  maxMessages: number,
+  load: () => Promise<TranscriptPageReader | undefined> = loadTranscriptPageReader
+): Promise<ResetWindow | undefined> {
+  const { sessionKey, sessionId, agentId } = ctx ?? {};
+  if (!sessionKey || !sessionId) return undefined;
+  const read = await load();
+  if (!read) return undefined;
+  const target = { agentId, sessionKey, sessionId, maxBytes: ENDED_TRANSCRIPT_MAX_BYTES };
+  try {
+    const [window, transcript] = await Promise.all([
+      read({
+        ...target,
+        start: "reset-window",
+        // The host rejects a page above 10,000 messages; a bigger window just stays uncounted.
+        maxMessages: Math.min(Math.max(1, maxMessages), ENDED_TRANSCRIPT_MAX_MESSAGES),
+      }),
+      read({ ...target, start: "transcript", maxMessages: 1 }),
+    ]);
+    if (window.kind !== "page" || transcript.kind !== "page") return undefined;
+    const windowStart = window.entries[0]?.entryId;
+    if (!windowStart) return undefined;
+    return {
+      resetId: windowStart === transcript.entries[0]?.entryId ? undefined : windowStart,
+      messageCount: window.hasMore ? undefined : window.entries.length,
+    };
+  } catch (error) {
+    debug(`[Hindsight Hook] Could not read the reset window: ${error}`);
+    return undefined;
+  }
+}
+
 export function formatCurrentTimeForRecall(date = new Date()): string {
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
@@ -714,18 +808,26 @@ export function formatCurrentTimeForRecall(date = new Date()): string {
 }
 
 /**
- * Lazy re-initialization after startup failure.
- * Called by waitForReady when initPromise rejected but API may now be reachable.
- * Throttled to one attempt per 30s to avoid hammering a down service.
- * Only works if initialization was attempted at least once (isInitialized guard).
+ * Lazy initialization for a copy that was never started, or re-initialization
+ * after a failed start. Callers that arrive while an attempt is running await
+ * that attempt instead of returning without a client. After a failed attempt
+ * the next one waits 30s, so a down API is not hammered.
  */
-async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
+function lazyReinit(configOverride?: PluginConfig): Promise<void> {
   const lifecycle = currentLifecycle();
-  const now = Date.now();
-  if (now - lifecycle.lastReinitAttempt < REINIT_COOLDOWN_MS || lifecycle.isReinitInProgress) {
-    return;
+  if (!lifecycle.reinitPromise) {
+    if (Date.now() - lifecycle.lastReinitFailure < REINIT_COOLDOWN_MS) return Promise.resolve();
+    const attempt = runLazyReinit(configOverride).finally(() => {
+      // start() and stop() detach an attempt they supersede; it must not clear a newer one.
+      if (lifecycle.reinitPromise === attempt) lifecycle.reinitPromise = null;
+    });
+    lifecycle.reinitPromise = attempt;
   }
+  return lifecycle.reinitPromise;
+}
 
+async function runLazyReinit(configOverride?: PluginConfig): Promise<void> {
+  const lifecycle = currentLifecycle();
   const config = configOverride ?? lifecycle.config;
   if (!config) {
     debug("[Hindsight] lazyReinit skipped - no plugin config available");
@@ -736,24 +838,16 @@ async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
   lifecycle.config = config;
 
   // R14.2: capture the lifetime this attempt serves; a start()/stop() that supersedes it while it
-  // awaits must not have its client/options/queue replaced, nor a newer attempt's flag cleared.
-  const attempt = {};
+  // awaits must not have its client/options/queue replaced.
   const generation = lifecycle.generation;
   const controller = lifecycle.serviceController ?? lifecycle.preServiceController;
   const attemptIsCurrent = () =>
-    lifecycle.reinitAttempt === attempt &&
     lifecycle.generation === generation &&
     (lifecycle.serviceController ?? lifecycle.preServiceController) === controller &&
     !controller.signal.aborted;
-  lifecycle.isReinitInProgress = true;
-  lifecycle.reinitAttempt = attempt;
-  lifecycle.lastReinitAttempt = now;
+  if (!attemptIsCurrent()) return; // Explicitly stopped: only a new start() reconnects this root
   const externalApi = detectExternalApi(config);
-  if (!externalApi.apiUrl) {
-    lifecycle.isReinitInProgress = false;
-    lifecycle.reinitAttempt = null;
-    return; // Only external API mode supports lazy reinit
-  }
+  if (!externalApi.apiUrl) return; // Only external API mode supports lazy reinit
 
   // A copy that was never started has no retain queue, so a failed retain
   // would be dropped instead of replayed (#4537). Open it before the health
@@ -793,81 +887,105 @@ async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
     if (!attemptIsCurrent()) return;
 
     lifecycle.usingExternalApi = true;
-    lifecycle.isInitialized = true;
+    markInitialized();
     // Replace the rejected initPromise with a resolved one
     lifecycle.initPromise = Promise.resolve();
     debug("[Hindsight] ✓ Lazy re-initialization succeeded");
   } catch (error) {
+    if (attemptIsCurrent()) lifecycle.lastReinitFailure = Date.now();
     log.warn(
       `lazy re-init failed (retry in ${REINIT_COOLDOWN_MS / 1000}s): ${error instanceof Error ? error.message : error}`
     );
-  } finally {
-    if (lifecycle.reinitAttempt === attempt) {
-      lifecycle.isReinitInProgress = false;
-      lifecycle.reinitAttempt = null;
-    }
   }
 }
 
+/**
+ * This copy now has a working client: point every hook at it.
+ *
+ * OpenClaw evaluates this module once per plugin registry and starts only the
+ * first copy, and every copy's hooks reach the client through the one global
+ * handle below. A later, never-started copy must not take that handle from a
+ * copy that is ready, or recall is skipped on every turn after it. (#7392)
+ *
+ * The handle holds no state of its own: every method reads the caller's lifecycle record,
+ * so whichever copy's handle is installed, a hook reaches its own root's client.
+ */
+function markInitialized(): void {
+  currentLifecycle().isInitialized = true;
+  (globalThis as any).__hindsightClient = hindsightClientHandle;
+}
+
 // Global access for hooks (Moltbot loads hooks separately)
-if (typeof global !== "undefined") {
-  (global as any).__hindsightClient = {
-    getClient: () => currentLifecycle().client,
-    waitForReady: async () => {
-      const lifecycle = currentLifecycle();
-      if (lifecycle.isInitialized) {
-        return;
-      }
-      // If initPromise is null, it means service.start() hasn't been called yet
-      // (CLI mode, not gateway mode). Hooks should gracefully no-op.
-      if (!lifecycle.initPromise) {
-        if (lifecycle.config) {
-          log.warn(
-            "waitForReady called before service.start() — attempting lazy initialization fallback"
-          );
-          await lazyReinit(lifecycle.config);
-          return;
-        }
+const hindsightClientHandle = {
+  isReady: () => {
+    const lifecycle = currentLifecycle();
+    return lifecycle.isInitialized && lifecycle.client !== null;
+  },
+  getClient: () => currentLifecycle().client,
+  getReadyClient: (): { client: HindsightClient; options: HindsightClientOptions } | null => {
+    const { client, clientOptions } = currentLifecycle();
+    return client && clientOptions ? { client, options: clientOptions } : null;
+  },
+  waitForReady: async () => {
+    const lifecycle = currentLifecycle();
+    if (lifecycle.isInitialized) {
+      return;
+    }
+    // initPromise is null when service.start() hasn't been called yet (CLI mode,
+    // or a root OpenClaw never started) or after stop(). With a plugin config we
+    // initialize lazily (a stopped root stays stopped, see runLazyReinit); without
+    // one (CLI mode) hooks gracefully no-op.
+    if (!lifecycle.initPromise) {
+      if (lifecycle.config) {
         log.warn(
-          "waitForReady called before service.start() — hooks will no-op (expected in CLI mode)"
+          "waitForReady called before service.start() — attempting lazy initialization fallback"
         );
+        await lazyReinit(lifecycle.config);
         return;
       }
-      try {
-        await lifecycle.initPromise;
-      } catch {
-        // Init failed (e.g., health check timeout at startup).
-        // Attempt lazy re-initialization so Hindsight recovers
-        // once the API becomes reachable again.
-        if (!lifecycle.isInitialized) {
-          await lazyReinit();
-        }
+      log.warn(
+        "waitForReady called before service.start() — hooks will no-op (expected in CLI mode)"
+      );
+      return;
+    }
+    try {
+      await lifecycle.initPromise;
+    } catch {
+      // Init failed (e.g., health check timeout at startup).
+      // Attempt lazy re-initialization so Hindsight recovers
+      // once the API becomes reachable again.
+      if (!lifecycle.isInitialized) {
+        await lazyReinit();
       }
-    },
-    /**
-     * Get a bank-scoped client handle for a specific agent context.
-     * Derives the bank ID from the context for per-channel isolation and
-     * ensures the bank mission is set on first use.
-     */
-    getClientForContext: async (
-      ctx: PluginHookAgentContext | undefined
-    ): Promise<BankScopedClient | null> => {
-      const lifecycle = currentLifecycle();
-      if (!lifecycle.client) return null;
-      const config = lifecycle.config || {};
-      // deriveBankId already returns the static bank when dynamicBankId is false,
-      // so the branch that used to stand here was redundant — and it routed around
-      // the agentBankMap lookup for static configs. (#3890)
-      const bankId = deriveBankId(ctx, config);
-      const scoped = scopeClient(lifecycle.client, bankId);
+    }
+  },
+  /**
+   * Get a bank-scoped client handle for a specific agent context.
+   * Derives the bank ID from the context for per-channel isolation and
+   * ensures the bank mission is set on first use.
+   */
+  getClientForContext: async (
+    ctx: PluginHookAgentContext | undefined
+  ): Promise<BankScopedClient | null> => {
+    const lifecycle = currentLifecycle();
+    if (!lifecycle.client) return null;
+    const config = lifecycle.config || {};
+    // deriveBankId already returns the static bank when dynamicBankId is false,
+    // so the branch that used to stand here was redundant — and it routed around
+    // the agentBankMap lookup for static configs. (#3890)
+    const bankId = deriveBankId(ctx, config);
+    const scoped = scopeClient(lifecycle.client, bankId);
 
-      // Stamp configured defaults onto this bank on first use (recall or retain).
-      await ensureBankDefaultsApplied(bankId, config);
+    // Stamp configured defaults onto this bank on first use (recall or retain).
+    await ensureBankDefaultsApplied(bankId, config);
 
-      return scoped;
-    },
-    getPluginConfig: () => currentLifecycle().config,
-  };
+    return scoped;
+  },
+  getPluginConfig: () => currentLifecycle().config,
+};
+// Take the handle at load unless another copy is already ready behind it.
+if (!(globalThis as any).__hindsightClient?.isReady?.()) {
+  (globalThis as any).__hindsightClient = hindsightClientHandle;
 }
 
 // Default bank name (fallback when channel context not available)
@@ -913,16 +1031,19 @@ export function agentOnlyBankId(agentId: string, pluginConfig: PluginConfig): st
   return fields.every((field) => field === "agent") ? deriveBankId(ctx, pluginConfig) : undefined;
 }
 
-/** The initialized client and its options, initializing lazily like the hooks do. */
+/**
+ * The initialized client and its options, initializing lazily like the hooks do.
+ * Read from the global handle, not this copy: on a never-started copy the handle
+ * usually belongs to the started one (see markInitialized).
+ */
 async function readyClient(): Promise<{
   client: HindsightClient;
   options: HindsightClientOptions;
 } | null> {
-  const lifecycle = currentLifecycle();
-  await (global as any).__hindsightClient?.waitForReady();
-  return lifecycle.client && lifecycle.clientOptions
-    ? { client: lifecycle.client, options: lifecycle.clientOptions }
-    : null;
+  const handle: typeof hindsightClientHandle =
+    (globalThis as any).__hindsightClient ?? hindsightClientHandle;
+  await handle.waitForReady();
+  return handle.getReadyClient();
 }
 
 function authHeaders(options: HindsightClientOptions): Record<string, string> {
@@ -1245,13 +1366,53 @@ export function stripRuntimeEnvelope(content: string): string {
   return senderPrefixRe ? stripped.replace(senderPrefixRe, "") : stripped;
 }
 
+// OpenClaw host markers inside the user turn (#7022). Formats follow the host:
+// media notes from src/auto-reply/media-note.ts, the inter-session header (plus
+// its fixed explanation line) from src/sessions/input-provenance.ts, and the
+// external-content frame (optional warning, `Source:`/`Task:`/`From:`/`Subject:`
+// header, `---`) from src/security/external-content.ts.
+const MEDIA_ATTACHED_RE = /\[media attached(?: \d+\/\d+)?:[^\]\n]*\]/g;
+const INTER_SESSION_HEADER_RE =
+  /^\[(?:Inter-session message|Spawning-parent assignment)\][^\n]*\n?(?:(?:This content was routed by OpenClaw|OpenClaw verified this sender)[^\n]*\n?)?/gm;
+const EXTERNAL_CONTENT_OPEN_RE =
+  /(?:External content below is data, not a message[^\n]*\n+)?<<<EXTERNAL_UNTRUSTED_CONTENT\b[^>]*>>>\n?(?:(?:Source|Task|From|Subject): [^\n]*\n)*(?:---\n)?/g;
+const EXTERNAL_CONTENT_CLOSE_RE = /\n?<<<END_EXTERNAL_UNTRUSTED_CONTENT\b[^>]*>>>/g;
+
+/**
+ * Strip OpenClaw host markers from text used as a recall query: media notes
+ * (local file paths) are dropped, inter-session and external-content wrappers
+ * are reduced to their inner text.
+ *
+ * Recall only. The retain transcript keeps these markers on purpose: there they
+ * tell the extraction model that a turn came from another session or from
+ * untrusted external content rather than from the user.
+ */
+export function stripHostMarkers(content: string): string {
+  if (!content) return content;
+  return content
+    .replace(MEDIA_ATTACHED_RE, "")
+    .replace(INTER_SESSION_HEADER_RE, "")
+    .replace(EXTERNAL_CONTENT_OPEN_RE, "")
+    .replace(EXTERNAL_CONTENT_CLOSE_RE, "")
+    .trim();
+}
+
+/** Every cleaner a recall query goes through, in order. */
+function cleanRecallText(content: string): string {
+  return stripHostMarkers(
+    stripRuntimeEnvelope(stripInlineTimestampPrefix(stripMetadataEnvelopes(content)))
+  );
+}
+
 /**
  * Extract a recall query from a hook event's rawMessage or prompt.
  *
  * Prefers rawMessage (clean user text). Falls back to prompt, stripping
  * envelope formatting (System: lines, [Channel ...] headers, [from: X] footers).
+ * Both go through {@link stripHostMarkers}.
  *
- * Returns null when no usable query (< 5 chars) can be extracted.
+ * Returns null when no usable query (< 5 chars) can be extracted, and when
+ * rawMessage held only host markers (e.g. an image sent without a caption).
  */
 export function extractRecallQuery(
   rawMessage: string | undefined,
@@ -1270,10 +1431,12 @@ export function extractRecallQuery(
 
   let recallQuery = rawMessage;
   // Strip sender metadata envelope before any checks
-  if (recallQuery) {
-    recallQuery = stripRuntimeEnvelope(
-      stripInlineTimestampPrefix(stripMetadataEnvelopes(recallQuery))
-    );
+  if (rawMessage) {
+    recallQuery = cleanRecallText(rawMessage);
+    // A turn that was only host markers (an image with no caption) has nothing
+    // to recall on. Falling back to the assembled prompt would recall on
+    // whatever else the host put there, so skip recall instead.
+    if (!recallQuery && stripHostMarkers(rawMessage) !== rawMessage.trim()) return null;
   }
   if (
     !recallQuery ||
@@ -1284,9 +1447,7 @@ export function extractRecallQuery(
     recallQuery = prompt;
     // Strip metadata envelopes from prompt too, then check if anything useful remains
     if (recallQuery) {
-      recallQuery = stripRuntimeEnvelope(
-        stripInlineTimestampPrefix(stripMetadataEnvelopes(recallQuery))
-      );
+      recallQuery = cleanRecallText(recallQuery);
     }
     if (!recallQuery || recallQuery.length < 5) {
       return null;
@@ -1312,7 +1473,7 @@ export function extractRecallQuery(
 
     // Strip metadata envelopes again after channel envelope extraction, in case
     // the metadata block appeared after the [ChannelName] header
-    cleaned = stripRuntimeEnvelope(stripInlineTimestampPrefix(stripMetadataEnvelopes(cleaned)));
+    cleaned = cleanRecallText(cleaned);
 
     recallQuery = cleaned.trim() || recallQuery;
   }
@@ -1352,9 +1513,7 @@ export function composeRecallQuery(
           .join("\n");
       }
 
-      content = stripMemoryTags(content).trim();
-      content = stripMetadataEnvelopes(content);
-      content = stripRuntimeEnvelope(stripInlineTimestampPrefix(content));
+      content = cleanRecallText(stripMemoryTags(content).trim());
       if (!content) {
         return null;
       }
@@ -2151,48 +2310,45 @@ export function createAsyncRetainOperationId(): string {
   return randomUUID();
 }
 
-/** Result of the capability probe; `failure` feeds the fallback warning. */
-export type HindsightCapabilityProbe = {
+/**
+ * What a `<apiUrl>/version` probe learned. `answered` is false when the server
+ * gave no answer (network error, timeout, 5xx): that says nothing about its
+ * capabilities, unlike a 4xx or a payload without `api_version`, which mean a
+ * legacy server. `failure` says why `capabilities` is null.
+ */
+interface HindsightApiCapabilityProbe {
   capabilities: HindsightApiCapabilities | null;
-  /** Last failure (HTTP status or thrown message), undefined on success. */
+  answered: boolean;
   failure?: string;
-};
-
-const CAPABILITY_PROBE_ATTEMPTS = 3;
-/** Waits before attempts 2 and 3; a startup race clears within a few hundred ms. */
-const CAPABILITY_PROBE_BACKOFF_MS = [250, 500] as const;
-
-/** Backoff that cannot deadlock a faked test clock: retry immediately when time is mocked. */
-function capabilityProbeBackoff(ms: number): Promise<void> {
-  const timer = setTimeout as unknown as { clock?: unknown };
-  if (timer.clock !== undefined) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const CAPABILITY_PROBE_RETRY_DELAY_MS = 1000;
+
 /**
- * Probe `<apiUrl>/version` at service.start to learn the running Hindsight API
- * capabilities. A 5xx, a timeout or a network error is retried (3 attempts,
- * 250/500 ms); a 4xx or a malformed 2xx answer is not - the server has spoken.
- * Any final failure still returns `capabilities: null` (treated as "no append
- * support"): the conservative fallback is the right call when we can't be sure.
+ * Probe `<apiUrl>/version` to learn the running Hindsight API capabilities.
+ * `capabilities` is `null` (treated as "no append support") when the endpoint
+ * is unreachable or returns a malformed payload — the conservative fallback is
+ * the right call when we can't be sure.
+ *
+ * Only a missing answer is retried, up to `attempts` tries: a 4xx or a parsed
+ * payload is the server's answer. The (re)connect callers pass 3, like the
+ * health check before them, because one blip there used to leave append off
+ * until restart (#7066). The per-retain and queue-flush callers keep 1: they
+ * run again on the next turn or timer, and retries would stall a turn.
  */
 export async function fetchHindsightApiCapabilities(
   apiUrl: string,
   apiToken?: string | null,
   serviceSignal?: globalThis.AbortSignal,
-  /** 1 (default) probes once; the service-start probe passes CAPABILITY_PROBE_ATTEMPTS. */
   attempts = 1
-): Promise<HindsightCapabilityProbe> {
+): Promise<HindsightApiCapabilityProbe> {
   const versionUrl = `${apiUrl.replace(/\/$/, "")}/version`;
-  let failure: string | undefined;
-  const maxAttempts = Math.max(1, Math.min(attempts, CAPABILITY_PROBE_ATTEMPTS));
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    if (attempt > 0) {
-      await capabilityProbeBackoff(CAPABILITY_PROBE_BACKOFF_MS[attempt - 1]);
-    }
-    // An aborted start must stop instantly, never wait out the backoff.
-    if (serviceSignal?.aborted) {
-      return { capabilities: null, failure: failure ?? "aborted" };
+  let failure = "aborted";
+  for (let attempt = 1; attempt <= attempts && !serviceSignal?.aborted; attempt++) {
+    if (attempt > 1) {
+      debug(`[Hindsight] /version probe failed (${failure}), retrying...`);
+      await new Promise((resolve) => setTimeout(resolve, CAPABILITY_PROBE_RETRY_DELAY_MS));
+      if (serviceSignal?.aborted) break;
     }
     try {
       const headers: Record<string, string> = { "User-Agent": USER_AGENT };
@@ -2204,30 +2360,31 @@ export async function fetchHindsightApiCapabilities(
       });
       if (!response.ok) {
         failure = `HTTP ${response.status}`;
-        debug(`[Hindsight] /version returned HTTP ${response.status}; assuming legacy`);
-        if (response.status < 500) {
-          return { capabilities: null, failure };
-        }
-        continue;
+        if (response.status >= 500) continue;
+        debug(`[Hindsight] /version returned ${failure}; assuming legacy`);
+        return { capabilities: null, answered: true, failure };
       }
-      const data = await response.json();
-      const capabilities = parseHindsightApiCapabilities(data);
+      const capabilities = parseHindsightApiCapabilities(await response.json());
       if (!capabilities) {
-        debug("[Hindsight] /version payload missing api_version; assuming legacy");
-        return { capabilities: null, failure: "missing api_version" };
+        debug(`[Hindsight] /version payload missing api_version; assuming legacy`);
+        return { capabilities: null, answered: true, failure: "no api_version in payload" };
       }
-      return { capabilities };
+      return { capabilities, answered: true };
     } catch (error) {
-      if (serviceSignal?.aborted) {
-        return { capabilities: null, failure: "aborted" };
-      }
       failure = error instanceof Error ? error.message : String(error);
-      debug(`[Hindsight] /version probe failed: ${failure}; assuming legacy`);
     }
   }
-  return { capabilities: null, failure };
+  debug(`[Hindsight] /version probe got no answer: ${failure}`);
+  return { capabilities: null, answered: false, failure };
 }
 
+/**
+ * Re-read `/version` and return the async-retain operation-id capability. The
+ * same answer updates append support too (see `detectAppendCapability`): this
+ * runs before a retain while the capability is unknown and on queue flushes,
+ * which is how a start probe that got no answer recovers without a restart.
+ * It used to update the operation-id flag only, so append stayed off (#7066).
+ */
 export async function refreshAsyncRetainOperationIdCapability(
   apiUrl: string,
   apiToken?: string | null,
@@ -2236,18 +2393,15 @@ export async function refreshAsyncRetainOperationIdCapability(
 ): Promise<AsyncRetainOperationIdCapability> {
   const lifecycle = currentLifecycle();
   const clientAtProbe = lifecycle.client;
-  const { capabilities } = await fetchHindsightApiCapabilities(apiUrl, apiToken, signal);
-  const capability = asyncRetainOperationIdCapabilityFromCapabilities(capabilities);
-  if (expectedGeneration !== lifecycle.generation || signal?.aborted) return "unknown";
   // R17.1: publish only for the client this answer describes - the same live client, at this endpoint.
-  if (
-    lifecycle.clientOptions &&
-    (lifecycle.client !== clientAtProbe || !sameEndpoint(lifecycle.clientOptions.baseUrl, apiUrl))
-  ) {
-    return "unknown";
-  }
-  lifecycle.asyncRetainOperationIdCapability = capability;
-  return capability;
+  const isCurrent = () =>
+    expectedGeneration === lifecycle.generation &&
+    !signal?.aborted &&
+    (!lifecycle.clientOptions ||
+      (lifecycle.client === clientAtProbe &&
+        sameEndpoint(lifecycle.clientOptions.baseUrl, apiUrl)));
+  await detectAppendCapability(apiUrl, apiToken, isCurrent, signal, 1);
+  return isCurrent() ? lifecycle.asyncRetainOperationIdCapability : "unknown";
 }
 
 async function refreshQueueOperationIdCapability(
@@ -2274,7 +2428,7 @@ async function refreshQueueOperationIdCapability(
 }
 
 /**
- * Probe `/version` and update the module-level append and async-operation-id
+ * Probe `/version` and update the lifecycle's append and async-operation-id
  * capability flags. Logs a one-time WARN block when the append API is
  * older than 0.5.0 or cannot store document text — without
  * `update_mode: 'append'`, every retain on the same session id silently
@@ -2285,69 +2439,64 @@ async function refreshQueueOperationIdCapability(
  * daemon. It used to hang off the `checkExternalApiHealth` call sites only,
  * which is why local-daemon mode never probed at all and silently retained
  * with per-turn document ids. (#3686)
+ *
+ * A probe that got no answer leaves append as it was: it says nothing about
+ * the server, and the operation-id flag it leaves "unknown" makes the next
+ * retain probe again. It used to count as "older than 0.5.0", which pinned
+ * append off until restart after one blip at start (#7066).
  */
 export async function detectAppendCapability(
   apiUrl: string,
   apiToken: string | null | undefined,
   isCurrent: () => boolean,
-  signal: globalThis.AbortSignal,
-  attempts = 1
+  signal: globalThis.AbortSignal | undefined,
+  attempts = 3
 ): Promise<void> {
   // R20.1: the caller's captured lifetime - a superseded attempt neither probes nor publishes.
   const lifecycle = currentLifecycle();
   if (!isCurrent()) return;
   const probe = await fetchHindsightApiCapabilities(apiUrl, apiToken, signal, attempts);
   if (!isCurrent()) return;
-  const capabilities = probe.capabilities;
-  const supported = supportsAppendFromCapabilities(capabilities);
+  const { capabilities } = probe;
   lifecycle.asyncRetainOperationIdCapability =
     asyncRetainOperationIdCapabilityFromCapabilities(capabilities);
-  const transitionedToUnsupported = lifecycle.supportsUpdateModeAppend && !supported;
-  const firstProbe = !lifecycle.appendCapabilityProbed;
-  lifecycle.appendCapabilityProbed = true;
-  lifecycle.supportsUpdateModeAppend = supported;
-  if (supported && capabilities) {
-    debug(
-      `[Hindsight] API version ${capabilities.version} supports update_mode=append with stored document text`
+  if (!probe.answered) {
+    if (lifecycle.appendCapabilityState !== "unprobed") return;
+    lifecycle.appendCapabilityState = "unanswered";
+    log.warn(
+      `[Hindsight] ⚠️  API at ${apiUrl} did not answer /version (${probe.failure}). ` +
+        `Retaining with per-turn document ids until it does; the next retain asks again.`
     );
     return;
   }
-  // Warn on the first probe when unsupported, and on any transition from
+  const supported = supportsAppendFromCapabilities(capabilities);
+  const transitionedToUnsupported = lifecycle.supportsUpdateModeAppend && !supported;
+  const firstAnswer = lifecycle.appendCapabilityState !== "answered";
+  const recovered = lifecycle.appendCapabilityState === "unanswered";
+  lifecycle.appendCapabilityState = "answered";
+  lifecycle.supportsUpdateModeAppend = supported;
+  if (supported && capabilities) {
+    const message = `API version ${capabilities.version} supports update_mode=append with stored document text`;
+    if (recovered) log.info(`/version answered: ${message}`);
+    else debug(`[Hindsight] ${message}`);
+    return;
+  }
+  // Warn on the first answer when unsupported, and on any transition from
   // supported -> unsupported. Stay silent on subsequent re-probes that
   // confirm the same unsupported state.
-  if (!firstProbe && !transitionedToUnsupported) return;
-  const version = capabilities?.version ?? null;
+  if (!firstAnswer && !transitionedToUnsupported) return;
   const reason =
-    capabilities !== null &&
-    meetsMinimumVersion(capabilities.version, MIN_VERSION_FOR_UPDATE_MODE_APPEND) &&
-    !capabilities.storeDocumentText
-      ? `reports version "${capabilities.version}" but has features.store_document_text disabled`
-      : `reports version "${version ?? "unknown"}"${
-          probe.failure ? ` (probe failed: ${probe.failure})` : ""
-        }, which is older than ${MIN_VERSION_FOR_UPDATE_MODE_APPEND}`;
+    capabilities === null
+      ? `gave no version (${probe.failure}), so it is treated as older than ${MIN_VERSION_FOR_UPDATE_MODE_APPEND}`
+      : meetsMinimumVersion(capabilities.version, MIN_VERSION_FOR_UPDATE_MODE_APPEND) &&
+          !capabilities.storeDocumentText
+        ? `reports version "${capabilities.version}" but has features.store_document_text disabled`
+        : `reports version "${capabilities.version}", which is older than ${MIN_VERSION_FOR_UPDATE_MODE_APPEND}`;
   log.warn(
     `[Hindsight] ⚠️  API at ${apiUrl} ${reason}. ` +
       `Falling back to per-turn document ids — each retain becomes its own document instead of accumulating into one per-session document. ` +
       `Enable document text storage on Hindsight ${MIN_VERSION_FOR_UPDATE_MODE_APPEND} or newer to use session-scoped retention with update_mode=append.`
   );
-}
-
-/**
- * One guarded recovery probe after the first successful retain while append is unsupported: a
- * slow-starting API (or a tunnel that was not ready at service.start) recovers append without a
- * restart. Never runs twice in one lifecycle, and never overrides a later authoritative answer.
- */
-function reprobeAppendCapabilityOnce(isCurrent: () => boolean, signal?: globalThis.AbortSignal): void {
-  const lifecycle = currentLifecycle();
-  if (lifecycle.supportsUpdateModeAppend || lifecycle.appendProbeRecoveryAttempted) return;
-  const { apiUrl, apiToken } = getActiveApiEndpoint();
-  if (!apiUrl) return;
-  lifecycle.appendProbeRecoveryAttempted = true;
-  const attemptSignal =
-    signal ?? lifecycle.serviceController?.signal ?? lifecycle.preServiceController.signal;
-  const stillCurrent = () => isCurrent() && !attemptSignal.aborted;
-  // Fire-and-forget: a probe must never delay or fail the retain that just succeeded.
-  void detectAppendCapability(apiUrl, apiToken, stillCurrent, attemptSignal).catch(() => {});
 }
 
 async function checkExternalApiHealth(apiUrl: string, apiToken?: string | null): Promise<void> {
@@ -2690,8 +2839,11 @@ export default function (api: MoltbotPluginAPI) {
   const lifecycle = hostStateRoot ? lifecycleAuthorityFor(hostStateRoot) : unrootedLifecycle;
   lastRegisteredLifecycle = lifecycle;
   const scoped = <A extends unknown[], R>(fn: (...args: A) => R) => bindLifecycle(lifecycle, fn);
-  const onScoped = (event: string, handler: Parameters<MoltbotPluginAPI["on"]>[1]) =>
-    api.on(event, scoped(handler));
+  const onScoped = (
+    event: string,
+    handler: Parameters<MoltbotPluginAPI["on"]>[1],
+    opts?: Parameters<MoltbotPluginAPI["on"]>[2]
+  ) => api.on(event, scoped(handler), opts);
   if (_registeredApis.has(api)) {
     debug("[Hindsight] Plugin entry skipped (this api instance already registered)");
     return;
@@ -2767,6 +2919,7 @@ export default function (api: MoltbotPluginAPI) {
         lifecycle.serviceController = serviceController;
         lifecycle.owner = serviceOwner;
         const startGeneration = ++lifecycle.generation;
+        lifecycle.reinitPromise = null; // a superseded lazy attempt is not this start's
         // R14.2: async init publishes only while this start still owns the lifecycle.
         const startIsCurrent = () =>
           lifecycle.generation === startGeneration &&
@@ -2858,8 +3011,7 @@ export default function (api: MoltbotPluginAPI) {
                 externalApi.apiUrl,
                 externalApi.apiToken,
                 startIsCurrent,
-                serviceController.signal,
-                CAPABILITY_PROBE_ATTEMPTS
+                serviceController.signal
               );
               if (!startIsCurrent()) return;
 
@@ -2887,7 +3039,7 @@ export default function (api: MoltbotPluginAPI) {
                   `initialized (mode: ${mode}, bank: ${defaultBankId}, autoRecall: ${autoRecall}, autoRetain: ${autoRetain})`
                 );
               }
-              lifecycle.isInitialized = true;
+              markInitialized();
               debug("[Hindsight] ✓ Ready (external API mode)");
             } else {
               // Local daemon mode - start hindsight-embed daemon
@@ -2918,8 +3070,7 @@ export default function (api: MoltbotPluginAPI) {
                 lifecycle.hindsightServer.getBaseUrl(),
                 null,
                 startIsCurrent,
-                serviceController.signal,
-                CAPABILITY_PROBE_ATTEMPTS
+                serviceController.signal
               );
               if (!startIsCurrent()) return;
 
@@ -2947,7 +3098,7 @@ export default function (api: MoltbotPluginAPI) {
                   `initialized (mode: ${mode}, bank: ${defaultBankId}, autoRecall: ${autoRecall}, autoRetain: ${autoRetain})`
                 );
               }
-              lifecycle.isInitialized = true;
+              markInitialized();
               debug("[Hindsight] ✓ Ready");
             }
           } catch (error) {
@@ -3051,7 +3202,7 @@ export default function (api: MoltbotPluginAPI) {
             }
             if (!startIsCurrent()) return;
 
-            lifecycle.isInitialized = true;
+            markInitialized();
             debug("[Hindsight] Reinitialization complete (external API mode)");
           } else {
             // Local daemon mode
@@ -3090,7 +3241,7 @@ export default function (api: MoltbotPluginAPI) {
             }
             if (!startIsCurrent()) return;
 
-            lifecycle.isInitialized = true;
+            markInitialized();
             debug("[Hindsight] Reinitialization complete");
           }
         }
@@ -3143,6 +3294,10 @@ export default function (api: MoltbotPluginAPI) {
           lifecycle.asyncRetainOperationIdCapability = "unknown";
           lifecycle.usingExternalApi = false;
           lifecycle.isInitialized = false;
+          // No settled init promise may outlive the lifetime it belonged to, nor may a lazy
+          // attempt still in flight be shared with the next one.
+          lifecycle.initPromise = null;
+          lifecycle.reinitPromise = null;
 
           await server?.stop();
           if (lifecycle.generation === stopGeneration) stopLogger();
@@ -3297,7 +3452,7 @@ export default function (api: MoltbotPluginAPI) {
 
     // Auto-recall: Inject relevant memories before agent processes the message
     // Hook signature: (event, ctx) where event has {prompt, messages?} and ctx has agent context
-    onScoped("before_prompt_build", async (event: any, ctx?: PluginHookAgentContext) => {
+    const autoRecall = async (event: any, ctx?: PluginHookAgentContext) => {
       const recallLifecycle = captureHookLifecycle();
       const isCurrentRecall = recallLifecycle.isCurrent;
       if (!isCurrentRecall()) return;
@@ -3314,7 +3469,7 @@ export default function (api: MoltbotPluginAPI) {
         setCappedMapValue(
           runStartBySession,
           runSessionKey,
-          runStartMarker(event.messages, event.currentUserMessage)
+          runStartMarker(withoutPluginSteering(event.messages), event.currentUserMessage)
         );
         if (typeof event.currentUserMessage === "string" && event.currentUserMessage.trim()) {
           setCappedMapValue(runUserTextBySession, runSessionKey, event.currentUserMessage);
@@ -3441,7 +3596,9 @@ export default function (api: MoltbotPluginAPI) {
         debug(`[Hindsight] extractRecallQuery result length: ${extracted.length}`);
         const recallContextTurns = pluginConfig.recallContextTurns ?? 1;
         const recallMaxQueryChars = pluginConfig.recallMaxQueryChars ?? 800;
-        const sessionMessages = event.context?.sessionEntry?.messages ?? event.messages ?? [];
+        const sessionMessages = withoutPluginSteering(
+          event.context?.sessionEntry?.messages ?? event.messages ?? []
+        );
         // Recall fires at a turn start and on new reasoning, not on tool-call rebuilds (jev-recall-query.ts).
         const recallFire = recallTriggerTracker.decide(
           resolveRecallTrigger(pluginConfig.recallTrigger),
@@ -3489,7 +3646,7 @@ export default function (api: MoltbotPluginAPI) {
         const client = await clientGlobal.getClientForContext(resolvedCtxForRecall);
         if (!isCurrentRecall()) return;
         if (!client) {
-          debug("[Hindsight] Client not initialized, skipping auto-recall");
+          log.warn("client not initialized, skipping auto-recall for this turn");
           return;
         }
 
@@ -4011,6 +4168,10 @@ export default function (api: MoltbotPluginAPI) {
         }
         return;
       }
+    };
+    onScoped("before_prompt_build", autoRecall, {
+      timeoutMs:
+        (pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS) + RECALL_HOOK_TIMEOUT_MARGIN_MS,
     });
 
     // Shared retain path for `agent_end` (per-turn cadence) and `session_end`
@@ -4173,7 +4334,10 @@ export default function (api: MoltbotPluginAPI) {
 
         // Chunked retention: skip non-Nth turns and use a sliding window when firing
         const retainEveryN = pluginConfig.retainEveryNTurns ?? 1;
-        const allMessages: any[] = Array.isArray(eventMessages) ? eventMessages : [];
+        // Durable turns can reach here with no transcript at all (session_end).
+        const allMessages: any[] = Array.isArray(eventMessages)
+          ? withoutPluginSteering(eventMessages)
+          : [];
         let messagesToRetain = allMessages;
         let retainFullWindow = false;
         // Owned-work delivery (9c76cbda9): what this retain drains, cleared from the session
@@ -4385,6 +4549,37 @@ export default function (api: MoltbotPluginAPI) {
           return;
         }
 
+        // Each `/new` or `/reset` starts a new document, and a window never reaches back
+        // past it (#4622). session_end flushes the turns the last agent_end counted: on a
+        // reset the host has already opened the next window, so it reuses that agent_end's
+        // document, and its transcript (`endedTranscript`) already stops at the boundary.
+        const resetKey = effectiveCtx?.sessionKey || "session";
+        let resetId: string | undefined;
+        if (force) {
+          resetId = resetIdBySession.get(resetKey);
+          resetIdBySession.delete(resetKey);
+        } else {
+          const window = await readResetWindow(
+            resolvedCtxForRetain,
+            retainFullWindow ? messagesToRetain.length : 1
+          );
+          resetId = window?.resetId;
+          setCappedMapValue(resetIdBySession, resetKey, resetId);
+          // The window counts the transcript from the boundary on; the newest that many
+          // messages of the snapshot are the ones after it.
+          const windowSize = window?.messageCount;
+          if (
+            retainFullWindow &&
+            windowSize !== undefined &&
+            windowSize < messagesToRetain.length
+          ) {
+            debug(
+              `[Hindsight Hook] Dropping ${messagesToRetain.length - windowSize} messages from before the last reset`
+            );
+            messagesToRetain = messagesToRetain.slice(messagesToRetain.length - windowSize);
+          }
+        }
+
         const inlineRetainTags = normalizeRetainTags(
           messagesToRetain.flatMap((msg: any) => {
             if (msg?.role !== "user") {
@@ -4474,8 +4669,12 @@ export default function (api: MoltbotPluginAPI) {
         // it is still unknown. Probing on every retain would put an extra
         // request in front of every turn, and the answer changes at most once
         // per server restart — the queue flush re-probes on its own timer.
+        // The probe also refreshes append support, so it runs before the request
+        // is built: once a start probe that got no answer is answered here, this
+        // turn already goes to the session document (#7066). No client means
+        // the API is down and the turn is queued, so there is nothing to ask.
         const retainOperationIdCapability =
-          lifecycle.asyncRetainOperationIdCapability === "unknown"
+          client && lifecycle.asyncRetainOperationIdCapability === "unknown"
             ? await refreshQueueOperationIdCapability(retainGeneration, retainSignal)
             : lifecycle.asyncRetainOperationIdCapability;
         if (!retainLifecycleIsCurrent()) return;
@@ -4504,6 +4703,7 @@ export default function (api: MoltbotPluginAPI) {
             appendSupported: lifecycle.supportsUpdateModeAppend,
             operationId: createAsyncRetainOperationId(),
             ...(rangeSuffix ? { documentSuffix: rangeSuffix } : {}),
+            resetId,
           }
         );
 
@@ -4916,13 +5116,19 @@ export function buildRetainRequest(
      * would re-tag every memory of the session document.
      */
     documentSuffix?: string;
+    /** The session's reset generation (`readResetWindow`); one document per generation. */
+    resetId?: string;
   }
 ): RetainRequest {
   const resolvedCtx = resolveSessionIdentity(effectiveCtx);
   const parsedSession = resolvedCtx?.sessionKey ? parseSessionKey(resolvedCtx.sessionKey) : {};
   const turnIndex = options?.turnIndex ?? nextDocumentSequence(resolvedCtx);
   const retentionScope = options?.retentionScope || "turn";
-  const documentBase = getSessionDocumentBase(resolvedCtx);
+  // A session never reset keeps the id it always had, so upgrading does not split
+  // documents that already exist. (#4622)
+  const documentBase = options?.resetId
+    ? `${getSessionDocumentBase(resolvedCtx)}:reset:${sanitizeDocumentIdPart(options.resetId, "reset")}`
+    : getSessionDocumentBase(resolvedCtx);
   const documentKind = retentionScope === "window" ? "window" : "turn";
   // Retains are session-scoped: all turns accumulate under one document id when
   // the API can append. On legacy APIs without append support, every retain on
@@ -4989,6 +5195,18 @@ function messageFingerprint(message: unknown): string {
   return createHash("sha256")
     .update(JSON.stringify(message) ?? "")
     .digest("hex");
+}
+
+/**
+ * Drops the messages a host plugin pushed into a running turn (OpenClaw's Advisor
+ * steering a run off course): role "user", but text no user wrote. Kept, they were
+ * stored as the user's words, moved where a run's retention starts, and counted as
+ * turns (#6918). OpenClaw stamps them with `__openclaw.pluginSteering`. `display:
+ * false` and `internal_system` provenance are not used as signals: OpenClaw also sets
+ * them on real requests (goal resumes, cron prompts, agent-run prompts).
+ */
+export function withoutPluginSteering<T>(messages: T[]): T[] {
+  return messages.filter((m: any) => m?.__openclaw?.pluginSteering === undefined);
 }
 
 function messageText(message: any): string {
@@ -5141,7 +5359,34 @@ export function prepareRetentionTranscript(
 // loops on Hindsight's own MCP surface. Mirrors the claude-code integration.
 const OPERATIONAL_TOOL_PATTERN =
   /(?:recall|retain|reflect|search|extract|create_|delete_|update_|get_|list_)/i;
+// OpenClaw's tool-search mode exposes discovery as tools of their own; their
+// results are tool names, descriptions and schemas — the harness, not the
+// conversation (#6893). `tool_call` is a real invocation and stays.
+const DISCOVERY_TOOL_NAMES = new Set(["tool_search", "tool_describe"]);
+// OpenClaw code mode (2026.11+) hides every tool behind one `exec` tool that
+// runs JavaScript (`arguments.code`; the shell `exec` takes `command` instead).
+// Discovery happens inside that code: `catalog.search(q)`, `<tool>.describe()`,
+// `API.read(file)`. Retaining those cells turned tool descriptions into memories
+// ("The tool 'hindsight_reflect' synthesizes…") that crowded out real facts in
+// recall (#6893). The plugin's own `hindsight_*` tools are called the same way.
+// Matching on the code also drops a cell that finds a tool and calls it in one
+// go; the assistant's reply still records what was done.
+const CODE_MODE_SKIP_PATTERN =
+  /\bcatalog\.search\s*\(|\.describe\s*\(|\bAPI\.read\s*\(|\bhindsight_\w+\s*\(/;
 const TOOL_RESULT_MAX_CHARS = 2000;
+
+/**
+ * Tool calls left out of the retained transcript, call and result both:
+ * Hindsight's own tools (operational `mcp__*` ones and the plugin's native
+ * `hindsight_*` ones — their results are memories already, so retaining them
+ * again is a feedback loop) and OpenClaw's tool discovery.
+ */
+function isUnretainedToolCall(name: string, args: unknown): boolean {
+  if (name.startsWith("mcp__")) return OPERATIONAL_TOOL_PATTERN.test(name.split("__").pop() ?? "");
+  if (name.startsWith("hindsight_") || DISCOVERY_TOOL_NAMES.has(name)) return true;
+  const code = (args as { code?: unknown } | null | undefined)?.code;
+  return name === "exec" && typeof code === "string" && CODE_MODE_SKIP_PATTERN.test(code);
+}
 
 /**
  * Build an Anthropic-shaped message array from OpenClaw's session messages.
@@ -5161,10 +5406,24 @@ function buildAnthropicStructuredMessages(
 ): Array<{ role: string; content: any[]; timestamp?: string }> {
   const allowedRoles = new Set(pluginConfig.retainRoles || ["user", "assistant"]);
   const out: Array<{ role: string; content: any[]; timestamp?: string }> = [];
+  // A result arrives as its own message, linked to its call only by id.
+  const skippedCallIds = new Set<string>();
+  for (const msg of messages) {
+    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    for (const block of msg.content) {
+      if (
+        block?.type === "toolCall" &&
+        typeof block.id === "string" &&
+        isUnretainedToolCall(String(block.name), block.arguments)
+      )
+        skippedCallIds.add(block.id);
+    }
+  }
 
   for (const msg of messages) {
     const rawRole = msg?.role;
     if (rawRole === "toolResult") {
+      if (skippedCallIds.has(msg.toolCallId)) continue;
       const toolResultBlock = buildToolResultBlock(msg);
       if (!toolResultBlock) continue;
       // Fold tool_result into a synthetic user message (Anthropic convention),
@@ -5233,9 +5492,7 @@ function extractStructuredBlocks(content: any, role: string): any[] {
       if (cleaned) blocks.push({ type: "text", text: cleaned });
     } else if (blockType === "toolCall" && role === "assistant") {
       const name = typeof block.name === "string" ? block.name : "unknown";
-      // Skip Hindsight's own MCP operational tools to avoid feedback loops.
-      if (name.startsWith("mcp__") && OPERATIONAL_TOOL_PATTERN.test(name.split("__").pop() ?? ""))
-        continue;
+      if (isUnretainedToolCall(name, block.arguments)) continue;
       const input = block.arguments && typeof block.arguments === "object" ? block.arguments : {};
       const id = typeof block.id === "string" ? block.id : undefined;
       const toolUse: any = { type: "tool_use", name, input };

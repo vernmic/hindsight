@@ -28,7 +28,7 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.text import Text
 
-from ._http_probe import ProbeResponse, probe_get
+from ._http_probe import ProbeResponse, is_hindsight_api_version, probe_get
 from .embed_manager import EmbedManager
 from .profile_manager import ProfileLockTimeout, ProfileManager, ProfilePaths, lock_file, unlock_file
 
@@ -73,6 +73,16 @@ def _parse_non_negative_int(value: str | None, default: int, name: str) -> int:
 # runners than POSIX.
 DAEMON_STARTUP_TIMEOUT = int(os.getenv("HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT", "180"))
 DAEMON_STARTUP_TERMINATE_TIMEOUT = 10
+# The UI is started with npx, which on a cold cache first downloads the ~80 MB
+# control-plane package and prints nothing while it does (#6531). A fixed 30 s
+# wait failed every first start, so the wait now lasts while the process is
+# alive; this cap only stops a UI that hangs for good.
+UI_STARTUP_TIMEOUT = _parse_non_negative_int(
+    os.getenv("HINDSIGHT_EMBED_UI_STARTUP_TIMEOUT"), 600, "HINDSIGHT_EMBED_UI_STARTUP_TIMEOUT"
+)
+# After this long without an answer, say that a first start is downloading.
+UI_DOWNLOAD_HINT_AFTER = 10
+UI_LOG_TAIL_LINES = 20
 # How long a start waits for the daemon it replaces to finish exiting. A stopping
 # daemon frees its port first, then drains in-flight work (up to
 # HINDSIGHT_API_WORKER_SHUTDOWN_DRAIN_SECONDS, 20s by default), and only then stops
@@ -301,7 +311,7 @@ def _kill_process_tree(pid: int) -> None:
 
 
 def _terminate_startup_process(process: subprocess.Popen) -> None:
-    """Stop the daemon child owned by a failed startup attempt, escalating to kill."""
+    """Stop the daemon or UI child owned by a failed startup attempt, escalating to kill."""
     if process.poll() is not None:
         return
     try:
@@ -313,6 +323,22 @@ def _terminate_startup_process(process: subprocess.Popen) -> None:
             process.wait(timeout=DAEMON_STARTUP_TERMINATE_TIMEOUT)
     except ProcessLookupError:
         return
+
+
+def _terminate_ui_process(process: subprocess.Popen) -> None:
+    """Stop a UI we started, child processes included."""
+    if platform.system() == "Windows":
+        # npx is a .cmd shim there: kill() would stop cmd.exe and leave node
+        # (the actual UI) running, so take down the whole tree.
+        _kill_process_tree(process.pid)
+    _terminate_startup_process(process)
+
+
+def _log_tail(path: Path, lines: int = UI_LOG_TAIL_LINES) -> str:
+    try:
+        return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+    except OSError:
+        return ""
 
 
 # Runs hindsight_api.main on a base interpreter after adding a venv's site-packages (argv[1])
@@ -427,7 +453,11 @@ class DaemonEmbedManager(EmbedManager):
         """
         daemon_url = self.get_url(profile)
         response = _probe(f"{daemon_url}/health", LIVENESS_PROBE_TIMEOUT)
-        return response is not None and response.status_code == 200
+        if response is None or response.status_code != 200:
+            return False
+        # Anything else answering /health on the port (a hindsight-worker, say)
+        # is not the daemon; adopting it loses every write (issue #7466).
+        return is_hindsight_api_version(_probe(f"{daemon_url}/version", LIVENESS_PROBE_TIMEOUT))
 
     def _dev_api_command(self) -> list[str] | None:
         """Return the dev-mode launch command when running inside the monorepo."""
@@ -1030,6 +1060,10 @@ class DaemonEmbedManager(EmbedManager):
             The caller's "start" is effectively a no-op: the daemon is already up.
             Killing it would race concurrent starts (one process kills the other's
             freshly-started daemon, both rush to rebind the port).
+          * Port occupied by something that answers /health as healthy but is
+            not the Hindsight API (no `api_version` on /version — e.g. a
+            hindsight-worker) → False, neither reused nor killed (issue #7466).
+            Reusing it sent every retain to a server with no memory routes.
           * Port occupied but /health is unreachable, non-200, or does not return
             Hindsight's initialized health payload → treat as a stale daemon and
             attempt to reclaim it, but only after the listener's command line
@@ -1045,8 +1079,16 @@ class DaemonEmbedManager(EmbedManager):
         # concurrent startup races the socket can bind before /health returns
         # 200, so wait briefly before deciding the listener is stale/foreign.
         if self._wait_for_port_health(port):
-            logger.debug(f"Port {port} already serving a healthy hindsight daemon; reusing it")
-            return True
+            if is_hindsight_api_version(_probe(f"http://127.0.0.1:{port}/version", HEALTH_PROBE_TIMEOUT)):
+                logger.debug(f"Port {port} already serving a healthy hindsight daemon; reusing it")
+                return True
+            # Healthy, but not the API: e.g. a hindsight-worker bound to the
+            # profile port (issue #7466). Neither adopt it nor kill it.
+            logger.error(
+                f"Port {port} answers /health but is not a Hindsight API server (no /version); "
+                "check the port configured for this profile"
+            )
+            return False
 
         # Unhealthy after grace window — attempt to reclaim by killing the listener.
         if not self._is_port_in_use(port):
@@ -1115,7 +1157,7 @@ class DaemonEmbedManager(EmbedManager):
 
         # Ensure port is free before starting (handles stale daemons from version upgrades)
         if not self._clear_port(port):
-            logger.error(f"Cannot start daemon: port {port} is in use by a non-hindsight process")
+            logger.error(f"Cannot start daemon: port {port} is in use by a process that is not a Hindsight API daemon")
             return False
 
         # _clear_port returns True without killing when a healthy hindsight daemon
@@ -1517,7 +1559,7 @@ class DaemonEmbedManager(EmbedManager):
 
         try:
             with open(ui_log, "wb") as log_file:
-                subprocess.Popen(cmd, env=env, **_detach_popen_kwargs(log_file))
+                ui_process = subprocess.Popen(cmd, env=env, **_detach_popen_kwargs(log_file))
 
             # Wait for UI to be ready
             start_time = time.time()
@@ -1530,7 +1572,8 @@ class DaemonEmbedManager(EmbedManager):
                 live.update(panel)
                 live.refresh()
 
-                while time.time() - start_time < 30:
+                failure = ""
+                while True:
                     if self._reachable_ui_host(profile, ui_port) is not None:
                         self._record_ui_port(paths, ui_port)
                         # "localhost" rather than a loopback literal: the UI may
@@ -1548,24 +1591,37 @@ class DaemonEmbedManager(EmbedManager):
                         console.print()
                         return True
 
-                    elapsed = int(time.time() - start_time)
-                    status_msg = f"⏳ Waiting for UI... ({elapsed}s elapsed)"
-                    if log_lines and log_lines[-1].startswith("⏳"):
-                        log_lines[-1] = status_msg
-                    else:
-                        log_lines.append(status_msg)
+                    # The control plane runs in the foreground of the process we
+                    # started, so its exit means the start failed: report it now
+                    # instead of waiting out the cap.
+                    exit_code = ui_process.poll()
+                    if exit_code is not None:
+                        failure = f"exited with code {exit_code}"
+                        break
 
-                    content = Text("\n".join(log_lines), style="dim")
+                    elapsed = time.time() - start_time
+                    if elapsed >= UI_STARTUP_TIMEOUT:
+                        _terminate_ui_process(ui_process)
+                        failure = f"no answer after {UI_STARTUP_TIMEOUT}s"
+                        break
+
+                    status = [f"⏳ Waiting for UI... ({int(elapsed)}s elapsed)"]
+                    if elapsed >= UI_DOWNLOAD_HINT_AFTER:
+                        status.append("First start downloads the UI package (~80 MB). This can take a few minutes.")
+                    content = Text("\n".join(log_lines + status), style="dim")
                     panel = Panel(content, title=title, border_style="cyan", padding=(1, 2))
                     live.update(panel)
                     live.refresh()
                     time.sleep(0.5)
 
-            # Timeout
+            tail = _log_tail(ui_log)
+            message = f"UI failed to start ({failure})"
+            if tail:
+                message += f"\n\nLast lines of the log:\n{tail}"
             console.print(
                 Panel(
-                    Text(f"UI failed to start (timeout)\n\nSee full log: {ui_log}", style="dim"),
-                    title=f"[bold red]✗ UI Failed (Timeout)[/bold red] [dim](:{ui_port})[/dim]",
+                    Text(f"{message}\n\nSee full log: {ui_log}", style="dim"),
+                    title=f"[bold red]✗ UI Failed[/bold red] [dim](:{ui_port})[/dim]",
                     border_style="red",
                     padding=(1, 2),
                 )

@@ -10,7 +10,7 @@ import logging
 import time
 from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, get_args
 
 from fastmcp import FastMCP
@@ -31,17 +31,21 @@ from hindsight_api.engine.memory_engine import KEEP_PARENT
 from hindsight_api.engine.response_models import (
     VALID_RECALL_FACT_TYPES,
     Budget,
+    EntityState,
+    MemoryFact,
     MinScores,
+    RecallResult,
     RerankOptions,
     TemporalWindow,
 )
 from hindsight_api.engine.search.tags import TagGroup, TagsMatch
-from hindsight_api.engine.stored_dates import is_placeholder_date
+from hindsight_api.engine.stored_dates import bank_timezone, finite_utc, is_placeholder_date
 from hindsight_api.extensions import OperationValidationError
 from hindsight_api.models import RequestContext
 from hindsight_api.pagination import TRIM_TO_PAGE, trim_to
 
 if TYPE_CHECKING:
+    from hindsight_api.engine.sessions.models import SessionTurn
     from hindsight_api.knowledge.service import KnowledgeService
 
 _TAG_GROUP_LIST_ADAPTER = TypeAdapter(list[TagGroup])
@@ -84,6 +88,7 @@ _ALL_TOOLS: frozenset[str] = frozenset(
         "list_banks",
         "create_bank",
         "list_mental_models",
+        "search_mental_models",
         "get_mental_model",
         "create_mental_model",
         "update_mental_model",
@@ -99,6 +104,7 @@ _ALL_TOOLS: frozenset[str] = frozenset(
         "invalidate_memory",
         "list_documents",
         "get_document",
+        "update_document",
         "delete_document",
         "list_operations",
         "get_operation",
@@ -116,6 +122,9 @@ _ALL_TOOLS: frozenset[str] = frozenset(
         "create_page",
         "update_page_node",
         "delete_page_node",
+        "list_sessions",
+        "search_sessions",
+        "get_session",
     }
 )
 
@@ -136,6 +145,14 @@ _KNOWLEDGE_TOOLS: frozenset[str] = frozenset(
     }
 )
 _ALL_TOOLS = _ALL_TOOLS | _KNOWLEDGE_TOOLS
+# Live session tools, hidden and refused while live sessions are turned off (HINDSIGHT_API_ENABLE_SESSIONS).
+_SESSION_TOOLS: frozenset[str] = frozenset({"list_sessions", "search_sessions", "get_session"})
+
+
+def _require_sessions() -> None:
+    if not get_config().enable_sessions:
+        raise _ToolError("Sessions are not enabled on this server")
+
 
 logger = logging.getLogger(__name__)
 
@@ -576,6 +593,10 @@ def parse_timestamp(timestamp: str) -> datetime | None:
     return parsed
 
 
+# Same values the HTTP retain and update_document routes accept.
+ObservationScopes = Literal["per_tag", "combined", "all_combinations", "shared"] | list[list[str]]
+
+
 def build_content_dict(
     content: str,
     context: str,
@@ -585,6 +606,7 @@ def build_content_dict(
     document_id: str | None = None,
     strategy: str | None = None,
     update_mode: str | None = None,
+    observation_scopes: ObservationScopes | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Build a content dict for retain operations.
 
@@ -597,6 +619,7 @@ def build_content_dict(
         document_id: Optional document ID to associate the memory with
         strategy: Optional named retain strategy override (e.g., 'exact', 'verbose')
         update_mode: How to handle existing documents ('replace' or 'append')
+        observation_scopes: Optional observation scoping; omitted keeps the bank default
 
     Returns:
         Tuple of (content_dict, error_message). error_message is None if successful.
@@ -639,6 +662,9 @@ def build_content_dict(
         content_dict["strategy"] = strategy
     if update_mode is not None:
         content_dict["update_mode"] = update_mode
+    # Only when given: an absent key lets the bank's default_observation_scopes apply.
+    if observation_scopes is not None:
+        content_dict["observation_scopes"] = observation_scopes
 
     return content_dict, None
 
@@ -647,12 +673,16 @@ def build_content_dict(
 # access), so openWorldHint=False throughout. readOnlyHint lets clients group and
 # auto-approve safe reads; destructiveHint flags tools that delete or clear memory.
 _READ_ONLY_TOOLS = {
+    "list_sessions",
+    "search_sessions",
+    "get_session",
     "recall",
     "reflect",
     "list_banks",
     "get_bank",
     "get_bank_stats",
     "list_mental_models",
+    "search_mental_models",
     "get_mental_model",
     "list_directives",
     "list_memories",
@@ -679,6 +709,8 @@ _DESTRUCTIVE_TOOLS = {
     "delete_mental_model",
     "delete_directive",
     "delete_document",
+    # A tag or scope change deletes the observations it moves, and `tags: []` clears every tag.
+    "update_document",
     "invalidate_memory",
     "delete_page_node",
     "delete_knowledge_bank",
@@ -748,6 +780,9 @@ def register_mcp_tools(
     if "list_mental_models" in tools_to_register:
         _register_list_mental_models(mcp, memory, config)
 
+    if "search_mental_models" in tools_to_register:
+        _register_search_mental_models(mcp, memory, config)
+
     if "get_mental_model" in tools_to_register:
         _register_get_mental_model(mcp, memory, config)
 
@@ -795,6 +830,9 @@ def register_mcp_tools(
 
     if "get_document" in tools_to_register:
         _register_get_document(mcp, memory, config)
+
+    if "update_document" in tools_to_register:
+        _register_update_document(mcp, memory, config)
 
     if "delete_document" in tools_to_register:
         _register_delete_document(mcp, memory, config)
@@ -851,6 +889,7 @@ def register_mcp_tools(
         _register_delete_page_node(mcp, memory, config)
 
     _register_knowledge_tools(mcp, memory, config, tools_to_register)
+    _register_session_tools(mcp, memory, config, tools_to_register)
 
     _apply_bank_tool_filtering(mcp, memory, config)
     _apply_audit_logging(mcp, memory, config)
@@ -861,17 +900,18 @@ def register_mcp_tools(
 
 
 class BankServerInstructionsMiddleware(Middleware):
-    """Send the bank's ``mcp_server_instructions`` as the initialize response's instructions.
+    """Send the bank's ``mcp_server_instructions`` in the handshake response.
 
-    The MCP SDK builds a session's initialization options, instructions included,
-    when the session starts, and the initialize response is sent from them before
-    any middleware sees it. So the bank's text is written onto the session's options
-    here, before the handler runs. ``_init_options`` is private to the SDK's
-    ``ServerSession``; ``test_mcp_server_instructions.py`` drives a real initialize
-    so an SDK change that moves it fails there rather than silently sending nothing.
+    MCP SDK 2.x (FastMCP 4.x) sends whatever the middleware returns, for both
+    handshakes: ``initialize`` and the newer ``server/discover``. So the bank's text
+    is written onto the returned result.
 
-    The options are copied, not mutated: they may be shared, and one bank's text must
-    never reach another bank's session.
+    MCP SDK 1.x (FastMCP 3.x) sends the initialize response from the session's
+    options before the middleware gets the result back, so there the text is also
+    written onto a copy of those options (``_init_options``, private to the SDK).
+    Copied, not mutated: they may be shared, and one bank's text must never reach
+    another bank's session. ``test_mcp_server_instructions.py`` drives a real
+    handshake so an SDK change that breaks either path fails there.
     """
 
     def __init__(self, memory: MemoryEngine, config: MCPToolsConfig) -> None:
@@ -888,7 +928,20 @@ class BankServerInstructionsMiddleware(Middleware):
         options = getattr(session, "_init_options", None)
         if instructions and options is not None:
             session._init_options = options.model_copy(update={"instructions": instructions})
-        return await call_next(context)
+        result = await call_next(context)
+        if instructions and result is not None:
+            result = result.model_copy(update={"instructions": instructions})
+        return result
+
+    async def on_discover(self, context: MiddlewareContext[Any], call_next: CallNext[Any, Any]) -> Any:
+        # SDK 2.x only. The result may be a model or its serialized dict.
+        result = await call_next(context)
+        instructions = await self._bank_instructions()
+        if not instructions:
+            return result
+        if isinstance(result, dict):
+            return {**result, "instructions": instructions}
+        return result.model_copy(update={"instructions": instructions})
 
     async def _bank_instructions(self) -> str | None:
         bank_id = self._config.bank_id_resolver()
@@ -919,12 +972,16 @@ def _apply_bank_tool_filtering(mcp: FastMCP, memory: MemoryEngine, config: MCPTo
         # tool called on one is still refused when it resolves its bank.
         bank_id = await _resolve_bank(config, None, knowledge=True)
         if not bank_id:
-            return lambda name: True
+            # No bank to read a filter from: everything, less the session tools while sessions are off.
+            return lambda name: get_config().enable_sessions or name not in _SESSION_TOOLS
         request_context = _get_request_context(config)
 
         # Knowledge tools are hidden when knowledge banks are off (checked per request, as the
         # HTTP routes do, so the flag can flip without a restart).
         hidden = _KNOWLEDGE_TOOLS if not get_config().enable_kb else frozenset()
+        # Session tools likewise, while live sessions are turned off (HINDSIGHT_API_ENABLE_SESSIONS).
+        if not get_config().enable_sessions:
+            hidden = hidden | _SESSION_TOOLS
 
         # Layer 1: bank config filter (existing)
         bank_cfg = await memory._config_resolver.get_bank_config(bank_id, request_context)
@@ -1005,6 +1062,9 @@ def _apply_bank_tool_filtering(mcp: FastMCP, memory: MemoryEngine, config: MCPTo
 # A deny-list, so a new write tool is audited without anyone remembering to add it.
 _UNAUDITED_MCP_TOOLS: frozenset[str] = frozenset(
     {
+        "list_sessions",
+        "search_sessions",
+        "get_session",
         "get_bank",
         "get_bank_stats",
         "get_document",
@@ -1018,6 +1078,7 @@ _UNAUDITED_MCP_TOOLS: frozenset[str] = frozenset(
         "list_documents",
         "list_memories",
         "list_mental_models",
+        "search_mental_models",
         "list_operations",
         "list_tags",
         "search_pages",
@@ -1107,6 +1168,7 @@ def _register_retain(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
             bank_id: str | None = None,
             strategy: str | None = None,
             update_mode: str | None = None,
+            observation_scopes: ObservationScopes | None = None,
         ) -> dict:
             """
             Args:
@@ -1119,13 +1181,17 @@ def _register_retain(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
                 bank_id: Optional bank to store in (defaults to session bank). Use for cross-bank operations.
                 strategy: Optional named retain strategy (e.g., 'exact' for verbatim storage). Strategies are defined in the bank config.
                 update_mode: How to handle existing documents with the same document_id. 'replace' (default) or 'append' (concatenates new content to existing).
+                observation_scopes: How this memory's observations are grouped during consolidation:
+                    'per_tag', 'combined', 'all_combinations', 'shared', or a list of tag lists (e.g.
+                    [['project:alpha']] to consolidate by project while keeping per-session tags on the
+                    facts). Default: the bank's default_observation_scopes.
             """
             target_bank = await _resolve_bank(config, bank_id)
             if target_bank is None:
                 return {"status": "error", "message": "No bank_id configured"}
 
             content_dict, error = build_content_dict(
-                content, context, timestamp, tags, metadata, document_id, strategy, update_mode
+                content, context, timestamp, tags, metadata, document_id, strategy, update_mode, observation_scopes
             )
             if error:
                 return {"status": "error", "message": error}
@@ -1167,6 +1233,7 @@ def _register_retain(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
             document_id: str | None = None,
             strategy: str | None = None,
             update_mode: str | None = None,
+            observation_scopes: ObservationScopes | None = None,
         ) -> dict:
             """
             Args:
@@ -1178,13 +1245,17 @@ def _register_retain(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
                 document_id: Optional document ID to associate this memory with
                 strategy: Optional named retain strategy (e.g., 'exact' for verbatim storage). Strategies are defined in the bank config.
                 update_mode: How to handle existing documents with the same document_id. 'replace' (default) or 'append' (concatenates new content to existing).
+                observation_scopes: How this memory's observations are grouped during consolidation:
+                    'per_tag', 'combined', 'all_combinations', 'shared', or a list of tag lists (e.g.
+                    [['project:alpha']] to consolidate by project while keeping per-session tags on the
+                    facts). Default: the bank's default_observation_scopes.
             """
             target_bank = await _resolve_bank(config, None)
             if target_bank is None:
                 return {"status": "error", "message": "No bank_id configured"}
 
             content_dict, error = build_content_dict(
-                content, context, timestamp, tags, metadata, document_id, strategy, update_mode
+                content, context, timestamp, tags, metadata, document_id, strategy, update_mode, observation_scopes
             )
             if error:
                 return {"status": "error", "message": error}
@@ -1230,6 +1301,7 @@ def _register_sync_retain(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsCo
             document_id: str | None = None,
             bank_id: str | None = None,
             strategy: str | None = None,
+            observation_scopes: ObservationScopes | None = None,
         ) -> dict:
             """Store information to long-term memory and wait for completion.
 
@@ -1245,12 +1317,25 @@ def _register_sync_retain(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsCo
                 document_id: Optional document ID to associate this memory with
                 bank_id: Optional bank to store in (defaults to session bank). Use for cross-bank operations.
                 strategy: Optional named retain strategy (e.g., 'exact' for verbatim storage). Strategies are defined in the bank config.
+                observation_scopes: How this memory's observations are grouped during consolidation:
+                    'per_tag', 'combined', 'all_combinations', 'shared', or a list of tag lists (e.g.
+                    [['project:alpha']] to consolidate by project while keeping per-session tags on the
+                    facts). Default: the bank's default_observation_scopes.
             """
             target_bank = await _resolve_bank(config, bank_id)
             if target_bank is None:
                 return {"status": "error", "message": "No bank_id configured"}
 
-            content_dict, error = build_content_dict(content, context, timestamp, tags, metadata, document_id, strategy)
+            content_dict, error = build_content_dict(
+                content,
+                context,
+                timestamp,
+                tags,
+                metadata,
+                document_id,
+                strategy,
+                observation_scopes=observation_scopes,
+            )
             if error:
                 return {"status": "error", "message": error}
 
@@ -1291,6 +1376,7 @@ def _register_sync_retain(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsCo
             metadata: dict[str, str] | None = None,
             document_id: str | None = None,
             strategy: str | None = None,
+            observation_scopes: ObservationScopes | None = None,
         ) -> dict:
             """Store information to long-term memory and wait for completion.
 
@@ -1305,12 +1391,25 @@ def _register_sync_retain(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsCo
                 metadata: Optional key-value metadata to attach (e.g., {'source': 'slack', 'channel': 'general'})
                 document_id: Optional document ID to associate this memory with
                 strategy: Optional named retain strategy (e.g., 'exact' for verbatim storage). Strategies are defined in the bank config.
+                observation_scopes: How this memory's observations are grouped during consolidation:
+                    'per_tag', 'combined', 'all_combinations', 'shared', or a list of tag lists (e.g.
+                    [['project:alpha']] to consolidate by project while keeping per-session tags on the
+                    facts). Default: the bank's default_observation_scopes.
             """
             target_bank = await _resolve_bank(config, None)
             if target_bank is None:
                 return {"status": "error", "message": "No bank_id configured"}
 
-            content_dict, error = build_content_dict(content, context, timestamp, tags, metadata, document_id, strategy)
+            content_dict, error = build_content_dict(
+                content,
+                context,
+                timestamp,
+                tags,
+                metadata,
+                document_id,
+                strategy,
+                observation_scopes=observation_scopes,
+            )
             if error:
                 return {"status": "error", "message": error}
 
@@ -1339,6 +1438,81 @@ def _register_sync_retain(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsCo
             except Exception as e:
                 logger.error(f"Error in sync retain: {e}", exc_info=True)
                 return {"status": "error", "message": str(e)}
+
+
+def _in_zone(value: str | None, tz: tzinfo) -> str | None:
+    """An ISO date shown in ``tz``. A value that does not parse, or a placeholder, is left as is."""
+    if not value:
+        return value
+    try:
+        parsed = finite_utc(datetime.fromisoformat(value))
+    except ValueError:
+        return value
+    return parsed.astimezone(tz).isoformat() if parsed is not None else value
+
+
+class McpRecallFact(MemoryFact):
+    """A recall result as MCP sends it: its context named by ``context_ref``, not inlined."""
+
+    context: str | None = Field(None, exclude=True)
+    context_ref: str | None = Field(None, description="Key of this fact's context in the response's 'contexts'")
+
+
+class McpRecallResult(RecallResult):
+    """Recall as the agent receives it, with each distinct ``context`` sent once.
+
+    MCP recall deliberately has a different shape from HTTP recall. The MCP response
+    lands whole in an agent's context window, so it is shaped to use few tokens. The
+    HTTP response is read by programs through generated SDKs, so it keeps a plain,
+    typed JSON shape with ``context`` on every result.
+
+    Facts from one document share its context, often a long header, and repeating it
+    on every fact made the response many times larger than its fact text (#5469). Each
+    distinct string goes once into ``contexts``; a fact names its own by ``context_ref``.
+    Only identical strings are merged, and the text is never changed.
+    """
+
+    results: list[McpRecallFact]
+    source_facts: dict[str, McpRecallFact] | None = None
+    contexts: dict[str, str] = Field(default_factory=dict, description="Each distinct context, by key")
+
+    @classmethod
+    def from_recall(cls, result: RecallResult, tz: tzinfo) -> "McpRecallResult":
+        """Compact ``result`` and show its dates in ``tz``, the bank's ``default_timezone``.
+
+        The calling agent reads these dates as they are, and a model handed UTC often gets
+        the local day wrong (#7431), so MCP shows them in the bank's zone, offset kept
+        explicit. HTTP recall stays UTC: programs read it through the generated SDKs.
+        """
+        refs: dict[str, str] = {}
+
+        def compact(fact: MemoryFact) -> McpRecallFact:
+            ref = refs.setdefault(fact.context, f"c{len(refs) + 1}") if fact.context else None
+            local = fact.model_copy(
+                update={
+                    name: _in_zone(getattr(fact, name), tz)
+                    for name in ("occurred_start", "occurred_end", "mentioned_at")
+                }
+            )
+            return McpRecallFact(**local.model_dump(), context_ref=ref)
+
+        results = [compact(fact) for fact in result.results]
+        source_facts = (
+            {fact_id: compact(fact) for fact_id, fact in result.source_facts.items()}
+            if result.source_facts is not None
+            else None
+        )
+        return cls(
+            **result.model_dump(exclude={"results", "source_facts"}),
+            results=results,
+            source_facts=source_facts,
+            contexts={ref: context for context, ref in refs.items()},
+        )
+
+
+# RecallResult names EntityState as a forward reference, resolved in its own module;
+# the subclass is built here, so it has to be told where that name lives.
+McpRecallResult.model_rebuild(_types_namespace={"EntityState": EntityState})
 
 
 def _register_recall(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig) -> None:
@@ -1374,7 +1548,8 @@ def _register_recall(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
                 query: Natural language search query (e.g., "user's food preferences", "what projects is user working on")
                 max_tokens: Token budget for the facts' text (default: 4096). Only each result's
                     'text' counts; the id, tags, scores and dates sent with every result do not,
-                    so the response is several times larger than this.
+                    so the response is several times larger than this. Each distinct 'context' is
+                    sent once, in the top-level 'contexts' map; a result names its own by 'context_ref'.
                 budget: Search budget - 'low', 'mid', or 'high' (default: 'high'). Higher budgets search more thoroughly.
                 types: Fact types to include (e.g., ['world', 'experience']). Default: all types.
                 prefer_observations: When recalling raw facts together with 'observation', drop any raw fact
@@ -1469,11 +1644,14 @@ def _register_recall(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
                     recall_kwargs["dedup"] = rerank_options.dedup
 
                 recall_result = await memory.recall_async(**recall_kwargs)
+                bank_config = await memory._config_resolver.resolve_full_config(
+                    target_bank, recall_kwargs["request_context"]
+                )
 
                 # Compact, as FastMCP already sends the session-bank copy's dict. This
                 # used indent=2, which was about a fifth of a recall response that
                 # lands whole in the calling agent's context.
-                return recall_result.model_dump_json()
+                return McpRecallResult.from_recall(recall_result, bank_timezone(bank_config)).model_dump_json()
             except OperationValidationError as e:
                 logger.warning(f"Recall rejected: {e}")
                 return json.dumps({"error": str(e), "results": []})
@@ -1511,7 +1689,8 @@ def _register_recall(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
                 query: Natural language search query (e.g., "user's food preferences", "what projects is user working on")
                 max_tokens: Token budget for the facts' text (default: 4096). Only each result's
                     'text' counts; the id, tags, scores and dates sent with every result do not,
-                    so the response is several times larger than this.
+                    so the response is several times larger than this. Each distinct 'context' is
+                    sent once, in the top-level 'contexts' map; a result names its own by 'context_ref'.
                 budget: Search budget - 'low', 'mid', or 'high' (default: 'high'). Higher budgets search more thoroughly.
                 types: Fact types to include (e.g., ['world', 'experience']). Default: all types.
                 prefer_observations: When recalling raw facts together with 'observation', drop any raw fact
@@ -1605,8 +1784,11 @@ def _register_recall(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
                     recall_kwargs["dedup"] = rerank_options.dedup
 
                 recall_result = await memory.recall_async(**recall_kwargs)
+                bank_config = await memory._config_resolver.resolve_full_config(
+                    target_bank, recall_kwargs["request_context"]
+                )
 
-                return recall_result.model_dump()
+                return McpRecallResult.from_recall(recall_result, bank_timezone(bank_config)).model_dump()
             except OperationValidationError as e:
                 logger.warning(f"Recall rejected: {e}")
                 return {"error": str(e), "results": []}
@@ -2675,7 +2857,13 @@ async def _do_get_page_tree(memory: MemoryEngine, target_bank: str, request_cont
 
 
 async def _do_search_pages(
-    memory: MemoryEngine, target_bank: str, request_context: RequestContext, *, query: str, limit: int
+    memory: MemoryEngine,
+    target_bank: str,
+    request_context: RequestContext,
+    *,
+    query: str,
+    limit: int,
+    min_scores: dict | None = None,
 ) -> dict[str, Any]:
     """Shared implementation for the search_pages MCP tool variants.
 
@@ -2684,7 +2872,32 @@ async def _do_search_pages(
     results, not a validation round trip.
     """
     results = await memory.search_pages(
-        bank_id=target_bank, query=query, limit=max(1, min(limit, 50)), request_context=request_context
+        bank_id=target_bank,
+        query=query,
+        limit=max(1, min(limit, 50)),
+        min_scores=MinScores.model_validate(min_scores) if min_scores is not None else None,
+        request_context=request_context,
+    )
+    return {"results": results, "total": len(results)}
+
+
+async def _do_search_mental_models(
+    memory: MemoryEngine,
+    target_bank: str,
+    request_context: RequestContext,
+    *,
+    query: str,
+    limit: int,
+    min_scores: dict | None = None,
+) -> dict[str, Any]:
+    """Shared implementation for the search_mental_models MCP tool variants. ``limit`` is clamped
+    like search_pages'."""
+    results = await memory.search_mental_models(
+        bank_id=target_bank,
+        query=query,
+        limit=max(1, min(limit, 50)),
+        min_scores=MinScores.model_validate(min_scores) if min_scores is not None else None,
+        request_context=request_context,
     )
     return {"results": results, "total": len(results)}
 
@@ -2892,8 +3105,10 @@ def _register_get_page_tree(mcp: FastMCP, memory: MemoryEngine, config: MCPTools
 def _register_search_pages(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig) -> None:
     """Register the search_pages tool."""
 
-    async def _run(target_bank: str, query: str, limit: int) -> Any:
-        return await _do_search_pages(memory, target_bank, _get_request_context(config), query=query, limit=limit)
+    async def _run(target_bank: str, query: str, limit: int, min_scores: dict | None) -> Any:
+        return await _do_search_pages(
+            memory, target_bank, _get_request_context(config), query=query, limit=limit, min_scores=min_scores
+        )
 
     if config.include_bank_id_param:
 
@@ -2901,6 +3116,7 @@ def _register_search_pages(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsC
         async def search_pages(
             query: str,
             limit: int = 10,
+            min_scores: dict | None = None,
             bank_id: str | None = None,
         ) -> str:
             """
@@ -2913,6 +3129,9 @@ def _register_search_pages(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsC
             Args:
                 query: What to search for
                 limit: Maximum pages to return (1-50, default: 10)
+                min_scores: Optional score floors as an object with "semantic" (minimum vector similarity,
+                    0-1) and/or "keyword" (minimum BM25 score), e.g. {"semantic": 0.5}. Each prunes only its
+                    own search arm. Omit for no filtering; "reranker"/"final" are not supported here.
                 bank_id: Optional bank (defaults to session bank). Use for cross-bank operations.
             """
             return await _run_tool(
@@ -2920,7 +3139,7 @@ def _register_search_pages(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsC
                 bank_id=bank_id,
                 as_json=True,
                 action="searching pages",
-                run=lambda target_bank: _run(target_bank, query, limit),
+                run=lambda target_bank: _run(target_bank, query, limit, min_scores),
             )
 
     else:
@@ -2929,6 +3148,7 @@ def _register_search_pages(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsC
         async def search_pages(
             query: str,
             limit: int = 10,
+            min_scores: dict | None = None,
         ) -> dict:
             """
             Find pages by relevance (hybrid keyword + semantic search).
@@ -2940,13 +3160,87 @@ def _register_search_pages(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsC
             Args:
                 query: What to search for
                 limit: Maximum pages to return (1-50, default: 10)
+                min_scores: Optional score floors as an object with "semantic" (minimum vector similarity,
+                    0-1) and/or "keyword" (minimum BM25 score), e.g. {"semantic": 0.5}. Each prunes only its
+                    own search arm. Omit for no filtering; "reranker"/"final" are not supported here.
             """
             return await _run_tool(
                 config,
                 bank_id=None,
                 as_json=False,
                 action="searching pages",
-                run=lambda target_bank: _run(target_bank, query, limit),
+                run=lambda target_bank: _run(target_bank, query, limit, min_scores),
+            )
+
+
+def _register_search_mental_models(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig) -> None:
+    """Register the search_mental_models tool."""
+
+    async def _run(target_bank: str, query: str, limit: int, min_scores: dict | None) -> Any:
+        return await _do_search_mental_models(
+            memory, target_bank, _get_request_context(config), query=query, limit=limit, min_scores=min_scores
+        )
+
+    if config.include_bank_id_param:
+
+        @mcp.tool(annotations=_tool_annotations("search_mental_models"), output_schema=None)
+        async def search_mental_models(
+            query: str,
+            limit: int = 10,
+            min_scores: dict | None = None,
+            bank_id: str | None = None,
+        ) -> str:
+            """
+            Find mental models by relevance (hybrid keyword + semantic search).
+
+            Searches the names and content of every mental model in the bank, including
+            the ones behind pages, returning ranked models with a short snippet each.
+            Read a hit in full with get_mental_model. Use recall to search raw memories.
+
+            Args:
+                query: What to search for
+                limit: Maximum mental models to return (1-50, default: 10)
+                min_scores: Optional score floors as an object with "semantic" (minimum vector similarity,
+                    0-1) and/or "keyword" (minimum BM25 score), e.g. {"semantic": 0.5}. Each prunes only its
+                    own search arm. Omit for no filtering; "reranker"/"final" are not supported here.
+                bank_id: Optional bank (defaults to session bank). Use for cross-bank operations.
+            """
+            return await _run_tool(
+                config,
+                bank_id=bank_id,
+                as_json=True,
+                action="searching mental models",
+                run=lambda target_bank: _run(target_bank, query, limit, min_scores),
+            )
+
+    else:
+
+        @mcp.tool(annotations=_tool_annotations("search_mental_models"))
+        async def search_mental_models(
+            query: str,
+            limit: int = 10,
+            min_scores: dict | None = None,
+        ) -> dict:
+            """
+            Find mental models by relevance (hybrid keyword + semantic search).
+
+            Searches the names and content of every mental model in the bank, including
+            the ones behind pages, returning ranked models with a short snippet each.
+            Read a hit in full with get_mental_model. Use recall to search raw memories.
+
+            Args:
+                query: What to search for
+                limit: Maximum mental models to return (1-50, default: 10)
+                min_scores: Optional score floors as an object with "semantic" (minimum vector similarity,
+                    0-1) and/or "keyword" (minimum BM25 score), e.g. {"semantic": 0.5}. Each prunes only its
+                    own search arm. Omit for no filtering; "reranker"/"final" are not supported here.
+            """
+            return await _run_tool(
+                config,
+                bank_id=None,
+                as_json=False,
+                action="searching mental models",
+                run=lambda target_bank: _run(target_bank, query, limit, min_scores),
             )
 
 
@@ -4125,6 +4419,105 @@ def _register_get_document(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsC
                 as_json=False,
                 action="getting document",
                 run=lambda target_bank: _run(target_bank, document_id),
+            )
+
+
+def _register_update_document(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig) -> None:
+    """Register the update_document tool (the MCP side of PATCH .../documents/{document_id})."""
+
+    # Every field defaults to None, never []: an omitted `tags` must leave the tags alone, while an
+    # explicit `tags: []` clears them, exactly as on the REST route.
+    async def _run(
+        target_bank: str,
+        document_id: str,
+        tags: list[str] | None,
+        add_tags: list[str] | None,
+        remove_tags: list[str] | None,
+        observation_scopes: ObservationScopes | None,
+    ) -> Any:
+        if tags is None and add_tags is None and remove_tags is None and observation_scopes is None:
+            raise _ToolError("At least one field (tags, add_tags, remove_tags, observation_scopes) must be provided")
+        updated = await memory.update_document(
+            document_id,
+            target_bank,
+            tags=tags,
+            add_tags=add_tags,
+            remove_tags=remove_tags,
+            observation_scopes=observation_scopes,
+            request_context=_get_request_context(config),
+        )
+        if not updated:
+            raise _ToolError(f"Document '{document_id}' not found in bank '{target_bank}'")
+        return {"status": "updated", "document_id": document_id}
+
+    if config.include_bank_id_param:
+
+        @mcp.tool(annotations=_tool_annotations("update_document"), output_schema=None)
+        async def update_document(
+            document_id: str,
+            tags: list[str] | None = None,
+            add_tags: list[str] | None = None,
+            remove_tags: list[str] | None = None,
+            observation_scopes: ObservationScopes | None = None,
+            bank_id: str | None = None,
+        ) -> str:
+            """
+            Change a document's tags or observation scopes without re-processing its content.
+
+            Give at least one field; any field left out stays as it is. The new tags reach every
+            memory of the document, and memories whose observation scopes change are re-consolidated.
+
+            Args:
+                document_id: The ID of the document to update
+                tags: The complete new tag set; REPLACES the document's tags ([] clears them all).
+                    Cannot be combined with add_tags/remove_tags.
+                add_tags: Tags to add, keeping the ones the document has
+                remove_tags: Tags to remove, keeping the rest (applied before add_tags)
+                observation_scopes: New observation scoping, with the values retain accepts:
+                    'per_tag', 'combined', 'all_combinations', 'shared', or a list of tag lists
+                bank_id: Optional bank (defaults to session bank). Use for cross-bank operations.
+            """
+            return await _run_tool(
+                config,
+                bank_id=bank_id,
+                as_json=True,
+                action="updating document",
+                run=lambda target_bank: _run(target_bank, document_id, tags, add_tags, remove_tags, observation_scopes),
+                indent=None,
+            )
+
+    else:
+
+        @mcp.tool(annotations=_tool_annotations("update_document"))
+        async def update_document(
+            document_id: str,
+            tags: list[str] | None = None,
+            add_tags: list[str] | None = None,
+            remove_tags: list[str] | None = None,
+            observation_scopes: ObservationScopes | None = None,
+        ) -> dict:
+            """
+            Change a document's tags or observation scopes without re-processing its content.
+
+            Give at least one field; any field left out stays as it is. The new tags reach every
+            memory of the document, and memories whose observation scopes change are re-consolidated.
+
+            Args:
+                document_id: The ID of the document to update
+                tags: The complete new tag set; REPLACES the document's tags ([] clears them all).
+                    Cannot be combined with add_tags/remove_tags.
+                add_tags: Tags to add, keeping the ones the document has
+                remove_tags: Tags to remove, keeping the rest (applied before add_tags)
+                observation_scopes: New observation scoping, with the values retain accepts:
+                    'per_tag', 'combined', 'all_combinations', 'shared', or a list of tag lists
+            """
+            return await _run_tool(
+                config,
+                bank_id=None,
+                as_json=False,
+                action="updating document",
+                run=lambda target_bank: _run(target_bank, document_id, tags, add_tags, remove_tags, observation_scopes),
+                indent=None,
             )
 
 
@@ -5494,3 +5887,309 @@ def _register_list_knowledge_tags(mcp: FastMCP, memory: MemoryEngine, config: MC
                 run=lambda target_bank: _run(target_bank, q, limit, offset),
                 error_extra={"items": []},
             )
+
+
+# Session tools: read-only, with Hatchery's limits so one call stays a reasonable size for an agent.
+_SESSIONS_LIST_MAX = 50
+_SESSIONS_SEARCH_MAX = 25
+_SESSIONS_READ_MAX = 60
+# A get_session answer carries at most this much turn text; each turn keeps at least
+# _SESSIONS_READ_MIN_TURN of it, so a long tool output cannot crowd out the turns after it.
+_SESSIONS_READ_BUDGET = 32768
+_SESSIONS_READ_MIN_TURN = 256
+
+
+def _aware(name: str, value: str | None) -> datetime | None:
+    """An ISO 8601 date argument, UTC when it names no zone. A bad one is the caller's mistake: it
+    comes back as an error naming the argument, never ignored."""
+    if not value:
+        return None
+    try:
+        parsed = parse_timestamp(value)
+    except ValueError as e:
+        raise _ToolError(f"{name}: {e}") from None
+    if parsed is not None and parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+@dataclass
+class _ClippedTurn:
+    turn: "SessionTurn"
+    kept: int  # characters of text it keeps
+    truncated: bool
+
+
+def _clip_turn(turn: "SessionTurn", allowed: int) -> _ClippedTurn:
+    """Cut the turn's text (its content, then each tool call's arguments) to ``allowed`` characters in all."""
+    from .engine.sessions.models import AssistantTurn
+
+    kept = 0
+
+    def cut(value: str) -> str:
+        nonlocal kept
+        value = value[: max(allowed - kept, 0)]
+        kept += len(value)
+        return value
+
+    content = cut(turn.content)
+    truncated = content != turn.content
+    clipped = turn.model_copy(update={"content": content})
+    if isinstance(turn, AssistantTurn):
+        calls = []
+        for c in turn.tool_calls:
+            args = c.function.arguments
+            text = args if isinstance(args, str) else json.dumps(args)
+            short = cut(text)
+            if short != text:
+                truncated = True
+                c = c.model_copy(update={"function": c.function.model_copy(update={"arguments": short})})
+            calls.append(c)
+        clipped = clipped.model_copy(update={"tool_calls": calls})
+    return _ClippedTurn(turn=clipped, kept=kept, truncated=truncated)
+
+
+async def _list_sessions(
+    memory: MemoryEngine,
+    config: MCPToolsConfig,
+    bank: str,
+    start_date: str | None,
+    end_date: str | None,
+    cursor: str | None,
+    limit: int,
+) -> dict[str, Any]:
+    _require_sessions()
+    limit = max(1, min(limit, _SESSIONS_LIST_MAX))
+    if cursor and not cursor.isdigit():
+        raise _ToolError(f"cursor: {cursor!r} is not a cursor; pass the next_cursor of the previous page")
+    offset = int(cursor) if cursor else 0
+    page = await memory.sessions.list(
+        bank,
+        limit=limit,
+        offset=offset,
+        start=_aware("start_date", start_date),
+        end=_aware("end_date", end_date),
+        request_context=_get_request_context(config),
+    )
+    following = offset + len(page.items)
+    return {
+        "sessions": [s.model_dump(mode="json") for s in page.items],
+        "next_cursor": str(following) if following < page.total else None,
+    }
+
+
+async def _search_sessions(
+    memory: MemoryEngine,
+    config: MCPToolsConfig,
+    bank: str,
+    query: str,
+    session_ids: list[str] | None,
+    start_date: str | None,
+    end_date: str | None,
+    role: Literal["user", "assistant"] | None,
+    limit: int,
+) -> dict[str, Any]:
+    _require_sessions()
+    from .engine.sessions.turns import TurnSearch
+
+    found = await memory.sessions.search(
+        bank,
+        TurnSearch(
+            query=query,
+            limit=max(1, min(limit, _SESSIONS_SEARCH_MAX)),
+            session_ids=session_ids,
+            start=_aware("start_date", start_date),
+            end=_aware("end_date", end_date),
+            role=role,
+        ),
+        request_context=_get_request_context(config),
+    )
+    return found.model_dump(mode="json")
+
+
+async def _get_session(
+    memory: MemoryEngine,
+    config: MCPToolsConfig,
+    bank: str,
+    session_id: str,
+    from_seq: int,
+    to_seq: int | None,
+    limit: int,
+) -> dict[str, Any]:
+    _require_sessions()
+    from .engine.sessions import SessionNotFoundError
+
+    try:
+        page = await memory.sessions.read_turns(
+            bank,
+            session_id,
+            from_seq=max(1, from_seq),
+            to_seq=to_seq,
+            limit=max(1, min(limit, _SESSIONS_READ_MAX)),
+            request_context=_get_request_context(config),
+        )
+    except SessionNotFoundError:
+        raise _ToolError(f"Session '{session_id}' not found") from None
+    turns: list[dict[str, Any]] = []
+    left = _SESSIONS_READ_BUDGET
+    for t in page.items:
+        clipped = _clip_turn(t, max(left, _SESSIONS_READ_MIN_TURN))
+        left -= clipped.kept
+        turns.append({**clipped.turn.model_dump(mode="json"), **({"truncated": True} if clipped.truncated else {})})
+    return {"turns": turns, "more": page.more, "truncated": any("truncated" in t for t in turns)}
+
+
+_SESSIONS_LIST_DOC = """
+            List the bank's sessions (conversations an agent streamed in), most recently active first.
+
+            Args:
+                start_date: Only sessions active from this time on (ISO 8601).
+                end_date: Only sessions active before this time (ISO 8601).
+                cursor: The `next_cursor` of the previous page.
+                limit: Max sessions to return (default and max 50).
+"""
+_SESSIONS_SEARCH_DOC = """
+            Search what was said in the bank's sessions: the turns whose words match, best first, each with
+            the words around the match. Read the turns around a hit with get_session (its `seq`).
+
+            Args:
+                query: The words to find.
+                session_ids: Only these sessions.
+                start_date: Only turns from this time on (ISO 8601).
+                end_date: Only turns before this time (ISO 8601).
+                role: "user" or "assistant": only what that side said.
+                limit: Max hits (default and max 25).
+"""
+_SESSIONS_READ_DOC = """
+            Read a session's turns in order: what the user said, what the assistant said and the tools it
+            called, and each tool's output. At most 32768 characters of text per call: a long turn is cut
+            (`truncated`); read on from the last `seq` + 1 while `more` is true.
+
+            Args:
+                session_id: The session.
+                from_seq: The first turn to read (default 1).
+                to_seq: The last turn to read.
+                limit: Max turns (default and max 60).
+"""
+_BANK_ID_DOC = """                bank_id: Optional bank (defaults to session bank). Use for cross-bank operations.
+"""
+
+
+def _register_session_tools(
+    mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig, tools_to_register: set[str]
+) -> None:
+    """list_sessions, search_sessions and get_session, each in the two shapes every tool has (see
+    _run_tool): with an explicit ``bank_id`` returning JSON text, and on the session bank returning a
+    dict, with no ``bank_id`` to reach another bank through."""
+
+    def run(bank_id: str | None, action: str, call: Callable[[str], Awaitable[Any]]) -> Any:
+        return _run_tool(config, bank_id=bank_id, as_json=config.include_bank_id_param, action=action, run=call)
+
+    def register(name: str, doc: str, fn: Callable[..., Any]) -> None:
+        fn.__doc__ = doc
+        if config.include_bank_id_param:
+            mcp.tool(name=name, annotations=_tool_annotations(name), output_schema=None)(fn)
+        else:
+            mcp.tool(name=name, annotations=_tool_annotations(name))(fn)
+
+    if "list_sessions" in tools_to_register:
+
+        def list_call(start_date: str | None, end_date: str | None, cursor: str | None, limit: int):
+            return lambda bank: _list_sessions(memory, config, bank, start_date, end_date, cursor, limit)
+
+        if config.include_bank_id_param:
+
+            async def list_sessions(
+                start_date: str | None = None,
+                end_date: str | None = None,
+                cursor: str | None = None,
+                limit: int = _SESSIONS_LIST_MAX,
+                bank_id: str | None = None,
+            ) -> str:
+                return await run(bank_id, "listing sessions", list_call(start_date, end_date, cursor, limit))
+
+            register("list_sessions", _SESSIONS_LIST_DOC + _BANK_ID_DOC, list_sessions)
+        else:
+
+            async def list_sessions_here(
+                start_date: str | None = None,
+                end_date: str | None = None,
+                cursor: str | None = None,
+                limit: int = _SESSIONS_LIST_MAX,
+            ) -> dict:
+                return await run(None, "listing sessions", list_call(start_date, end_date, cursor, limit))
+
+            register("list_sessions", _SESSIONS_LIST_DOC, list_sessions_here)
+
+    if "search_sessions" in tools_to_register:
+
+        def search_call(
+            query: str,
+            session_ids: list[str] | None,
+            start_date: str | None,
+            end_date: str | None,
+            role: Literal["user", "assistant"] | None,
+            limit: int,
+        ):
+            return lambda bank: _search_sessions(
+                memory, config, bank, query, session_ids, start_date, end_date, role, limit
+            )
+
+        if config.include_bank_id_param:
+
+            async def search_sessions(
+                query: str,
+                session_ids: list[str] | None = None,
+                start_date: str | None = None,
+                end_date: str | None = None,
+                role: Literal["user", "assistant"] | None = None,
+                limit: int = _SESSIONS_SEARCH_MAX,
+                bank_id: str | None = None,
+            ) -> str:
+                call = search_call(query, session_ids, start_date, end_date, role, limit)
+                return await run(bank_id, "searching sessions", call)
+
+            register("search_sessions", _SESSIONS_SEARCH_DOC + _BANK_ID_DOC, search_sessions)
+        else:
+
+            async def search_sessions_here(
+                query: str,
+                session_ids: list[str] | None = None,
+                start_date: str | None = None,
+                end_date: str | None = None,
+                role: Literal["user", "assistant"] | None = None,
+                limit: int = _SESSIONS_SEARCH_MAX,
+            ) -> dict:
+                call = search_call(query, session_ids, start_date, end_date, role, limit)
+                return await run(None, "searching sessions", call)
+
+            register("search_sessions", _SESSIONS_SEARCH_DOC, search_sessions_here)
+
+    if "get_session" in tools_to_register:
+
+        def read_call(session_id: str, from_seq: int, to_seq: int | None, limit: int):
+            return lambda bank: _get_session(memory, config, bank, session_id, from_seq, to_seq, limit)
+
+        if config.include_bank_id_param:
+
+            async def get_session(
+                session_id: str,
+                from_seq: int = 1,
+                to_seq: int | None = None,
+                limit: int = _SESSIONS_READ_MAX,
+                bank_id: str | None = None,
+            ) -> str:
+                return await run(bank_id, "reading a session", read_call(session_id, from_seq, to_seq, limit))
+
+            register("get_session", _SESSIONS_READ_DOC + _BANK_ID_DOC, get_session)
+        else:
+
+            async def get_session_here(
+                session_id: str,
+                from_seq: int = 1,
+                to_seq: int | None = None,
+                limit: int = _SESSIONS_READ_MAX,
+            ) -> dict:
+                return await run(None, "reading a session", read_call(session_id, from_seq, to_seq, limit))
+
+            register("get_session", _SESSIONS_READ_DOC, get_session_here)

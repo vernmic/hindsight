@@ -131,6 +131,39 @@ Maximum number of characters for a single JSONL line or conversation turn to kee
 
 Default: unset, which uses `retain_chunk_size`
 
+### retain_chunking {#retain-chunking}
+
+How retain cuts a document into pieces before fact extraction. *Experimental.*
+
+| Value | What it does |
+|-------|--------------|
+| `fixed` *(default)* | Cuts every `retain_chunk_size` characters, wherever that lands |
+| `scan` | Cuts a **conversation** where one task or topic ends and the next begins, so each piece is extracted whole. Anything else is cut as `fixed` |
+
+**Figure: Scan chunking: cut a conversation by task, not by size.** An animated diagram on the docs site; its narration, step by step:
+
+- **fixed**
+  1. With fixed chunking, retain cuts the text every ~3,000 characters, wherever that lands.
+  2. The cuts fall in the middle of tasks: the fix and the user's verdict on it end up in different chunks.
+  3. Each chunk is extracted on its own, so no call sees a whole task.
+  4. The memories hold pieces of each thread. Which fix was right? Which change was shipped?
+- **scan**
+  1. With scan, Hindsight first writes a short outline: one line per turn.
+  2. One LLM call reads the outline and says where each task starts.
+  3. The conversation becomes one piece per task. Tiny pieces join a neighbour; huge ones are capped at 40k characters.
+  4. Each piece goes through normal fact extraction as one chunk.
+  5. Fewer memories, each holding a whole thread: what was tried, what worked, and the verdict.
+
+With `scan`, one LLM call reads a one-line-per-turn outline of the conversation (who, when, size, the first 160 characters of each turn) and returns the turn where each task starts. Hindsight cuts there: a piece under 3 turns joins its neighbour, and no piece is over 40,000 characters. Each piece then goes through normal fact extraction as one chunk, so the attempt, its result and the verdict on it land in the same memory. On a long coding session that also means far fewer extraction calls: a 925k-character session took about a minute instead of about twenty.
+
+A conversation is JSON lines, or one JSON array, of `{"content", "role"?, "timestamp"?}` turns. Prose, markdown and a single JSON object are cut as `fixed`. The `chunks` extraction mode and batch extraction always cut as `fixed`.
+
+Appending to a conversation (`update_mode: "append"`, or a [session](../sessions.md) saving its turns) does not read the stored conversation again. New turns join the conversation's last chunk while it is under 4,000 characters, then start a chunk of their own, and only that chunk is extracted. New turns often go back to an earlier topic without naming it ("the earlier thing"), so one more LLM call reads the outline of the last 80 earlier turns and picks the ones they refer to, wherever they are; extraction sees those turns as context only and stores nothing from them.
+
+Set it per bank here, per [retain strategy](../configuration.md#retain), or server-wide with [`HINDSIGHT_API_RETAIN_CHUNKING`](../configuration.md#retain). In the control plane it is the **Chunking** selector in the bank's retain settings.
+
+Default: `fixed`
+
 See [Retain configuration](../configuration.md#retain) for environment variable names and defaults.
 
 ### entity_labels {#entity-labels}
@@ -371,7 +404,7 @@ An allowlist of MCP tool names that are enabled for this bank. When set, only th
 ["recall", "reflect"]
 ```
 
-Available tool names: `retain`, `recall`, `reflect`, `list_banks`, `create_bank`, `list_mental_models`, `get_mental_model`, `create_mental_model`, `update_mental_model`, `delete_mental_model`, `refresh_mental_model`, `list_directives`, `create_directive`, `delete_directive`, `list_memories`, `get_memory`, `list_documents`, `get_document`, `delete_document`, `list_operations`, `get_operation`, `cancel_operation`, `list_tags`, `get_bank`, `get_bank_stats`, `update_bank`, `delete_bank`, `clear_memories`, `get_page_tree`, `search_pages`, `get_page`, `create_page_folder`, `create_page`, `update_page_node`, `delete_page_node`.
+Available tool names: `retain`, `recall`, `reflect`, `list_banks`, `create_bank`, `list_mental_models`, `search_mental_models`, `get_mental_model`, `create_mental_model`, `update_mental_model`, `delete_mental_model`, `refresh_mental_model`, `list_directives`, `create_directive`, `delete_directive`, `list_memories`, `get_memory`, `list_documents`, `get_document`, `update_document`, `delete_document`, `list_operations`, `get_operation`, `cancel_operation`, `list_tags`, `get_bank`, `get_bank_stats`, `update_bank`, `delete_bank`, `clear_memories`, `get_page_tree`, `search_pages`, `get_page`, `create_page_folder`, `create_page`, `update_page_node`, `delete_page_node`, `list_sessions`, `search_sessions`, `get_session`.
 
 ### mcp_server_instructions
 
@@ -941,7 +974,7 @@ Webhooks travel with `include_bank_config`. When copying a bank whose webhooks p
 
 ### Export
 
-`POST /v1/default/banks/{bank_id}/transfer/export` — runs as a **background operation** (a whole-bank export loads every unit and compresses a large archive). Returns `202` with an `operation_id`; poll the bank's operations endpoint, then download the archive from the `download_url` in `result_metadata`.
+`POST /v1/default/banks/{bank_id}/transfer/export` — runs as a **background operation** (a whole-bank export loads every unit and compresses a large archive). Returns `202` with an `operation_id`; poll the bank's operations endpoint, then download the archive from `GET /v1/default/files/download/{storage_key}`, with `storage_key` from `result_metadata` (URL-encoded). `result_metadata.download_url` is that same path on local storage, but a direct presigned link (valid 1 hour) when file storage is S3, GCS or Azure.
 
 ### Python
 
@@ -1355,7 +1388,7 @@ Move documents — and the facts already extracted from them — between banks *
 
 ### Export documents
 
-`POST /v1/default/banks/{bank_id}/document-transfer/export` — runs as a **background operation** (a whole-bank export loads every unit and compresses a large archive, which on a big bank could exhaust memory and pin a connection). It returns `202` with an `operation_id`; poll the bank's operations endpoint, then download the archive from the `download_url` in `result_metadata`.
+`POST /v1/default/banks/{bank_id}/document-transfer/export` — runs as a **background operation** (a whole-bank export loads every unit and compresses a large archive, which on a big bank could exhaust memory and pin a connection). It returns `202` with an `operation_id`; poll the bank's operations endpoint, then download the archive from `GET /v1/default/files/download/{storage_key}`, with `storage_key` from `result_metadata` (URL-encoded). `result_metadata.download_url` is that same path on local storage, but a direct presigned link (valid 1 hour) when file storage is S3, GCS or Azure.
 
 ### Python
 
@@ -1389,15 +1422,16 @@ until [ "$(curl -s -H "Authorization: Bearer $API_KEY" \
   "$HINDSIGHT_URL/v1/default/banks/transfer-bank/operations/$OPERATION_ID" | jq -r .status)" = completed ]; do
   sleep 1
 done
-DOWNLOAD_URL=$(curl -s -H "Authorization: Bearer $API_KEY" \
-  "$HINDSIGHT_URL/v1/default/banks/transfer-bank/operations/$OPERATION_ID" | jq -r .result_metadata.download_url)
+STORAGE_KEY=$(curl -s -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/banks/transfer-bank/operations/$OPERATION_ID" | jq -r '.result_metadata.storage_key | @uri')
 # -> {"status":"completed","result_metadata":{
 #      "download_url":"/v1/default/files/download/banks/transfer-bank/exports/…/transfer.zip",
 #      "storage_key":"banks/transfer-bank/exports/…/transfer.zip","byte_size":12345,"filename":"transfer-bank-documents.zip"}}
 
-# 3. Download the archive
+# 3. Download the archive through the API (works with any file storage backend;
+#    download_url is a direct presigned link instead when storage is S3/GCS/Azure)
 curl -sf -H "Authorization: Bearer $API_KEY" \
-  "$HINDSIGHT_URL$DOWNLOAD_URL" -o transfer-bank-documents.zip
+  "$HINDSIGHT_URL/v1/default/files/download/$STORAGE_KEY" -o transfer-bank-documents.zip
 ```
 
 ### Go
@@ -1608,17 +1642,18 @@ OPERATION_ID=$(curl -s -X POST -H "Authorization: Bearer $API_KEY" \
   "$HINDSIGHT_URL/v1/default/banks/$SOURCE/transfer/export?$ARGS" | jq -r .operation_id)
 ```
 
-The export is a background operation. Poll it, then download the archive from the
-`download_url` in its `result_metadata`:
+The export is a background operation. Poll it, then download the archive by the
+`storage_key` in its `result_metadata`:
 
 ```bash
 curl -s -H "Authorization: Bearer $API_KEY" \
   "$HINDSIGHT_URL/v1/default/banks/$SOURCE/operations/$OPERATION_ID" | jq .status
 
-DOWNLOAD_URL=$(curl -s -H "Authorization: Bearer $API_KEY" \
+STORAGE_KEY=$(curl -s -H "Authorization: Bearer $API_KEY" \
   "$HINDSIGHT_URL/v1/default/banks/$SOURCE/operations/$OPERATION_ID" \
-  | jq -r .result_metadata.download_url)
-curl -sf -H "Authorization: Bearer $API_KEY" "$HINDSIGHT_URL$DOWNLOAD_URL" -o split.zip
+  | jq -r '.result_metadata.storage_key | @uri')
+curl -sf -H "Authorization: Bearer $API_KEY" \
+  "$HINDSIGHT_URL/v1/default/files/download/$STORAGE_KEY" -o split.zip
 ```
 
 Read-only on the source: nothing has changed yet.

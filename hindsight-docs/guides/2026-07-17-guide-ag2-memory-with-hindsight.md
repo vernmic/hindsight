@@ -14,7 +14,7 @@ If you want **AG2 memory with Hindsight**, the cleanest setup is the `hindsight-
 
 This is a good fit for AG2 (the community AutoGen fork) because AG2 already has a tool-calling pattern built in. The tools are plain Python functions with `Annotated` type hints, so AG2 uses those hints to generate the schema the LLM sees. The agent decides when to store a fact, search past memory, or reason over everything it knows.
 
-This guide walks through installing the package, registering the tools, sharing a memory bank across a GroupChat, and a quick verification flow so you can confirm memory is actually being used. Keep the [docs home](https://hindsight.vectorize.io/docs) and the [quickstart guide](https://hindsight.vectorize.io/docs/quickstart) nearby while you work.
+This guide walks through installing the package, registering the tools, sharing a memory bank across a GroupChat, and a quick verification flow so you can confirm memory is actually being used. Keep the [docs home](https://hindsight.ai/oss/docs) and the [quickstart guide](https://hindsight.ai/oss/docs/quickstart) nearby while you work.
 
 <!-- truncate -->
 
@@ -32,7 +32,7 @@ Before you start, make sure you have:
 
 - Python 3.10 or newer
 - AG2 installed (`ag2 >= 0.9.0`)
-- A running Hindsight backend, [Hindsight Cloud](https://hindsight.vectorize.io) or a self-hosted server
+- A running Hindsight backend, [Hindsight Cloud](https://hindsight.ai) or a self-hosted server
 
 ## Step 1: Install the package
 
@@ -52,7 +52,7 @@ Register the Hindsight tools on both the assistant and the executing agent in on
 from autogen import AssistantAgent, UserProxyAgent, LLMConfig
 from hindsight_ag2 import register_hindsight_tools
 
-llm_config = LLMConfig(api_type="openai", model="gpt-4o-mini")
+llm_config = LLMConfig(api_type="openai", model="gpt-6-luna")
 
 with llm_config:
     assistant = AssistantAgent(
@@ -107,7 +107,7 @@ The integration provides three AG2-compatible tool functions backed by Hindsight
 
 Because these are plain Python functions with `Annotated` type hints, AG2 generates the tool schema the LLM sees automatically. The agent chooses when to call each one.
 
-For lower-level behavior, read [Hindsight's recall API](https://hindsight.vectorize.io/docs/api/recall) and [Hindsight's retain API](https://hindsight.vectorize.io/docs/api/retain).
+For lower-level behavior, read [Hindsight's recall API](https://hindsight.ai/oss/docs/api/recall) and [Hindsight's retain API](https://hindsight.ai/oss/docs/api/retain).
 
 ## Shared memory in a GroupChat
 
@@ -117,7 +117,7 @@ Multiple agents can share a single memory bank by registering the tools with the
 from autogen import AssistantAgent, UserProxyAgent, GroupChat, GroupChatManager, LLMConfig
 from hindsight_ag2 import register_hindsight_tools
 
-llm_config = LLMConfig(api_type="openai", model="gpt-4o-mini")
+llm_config = LLMConfig(api_type="openai", model="gpt-6-luna")
 
 with llm_config:
     researcher = AssistantAgent(name="researcher", system_message="You research topics.")
@@ -189,9 +189,9 @@ Set `budget` (low / mid / high) and `max_tokens`, either globally via `configure
 
 ## Next Steps
 
-- Start with [Hindsight Cloud](https://hindsight.vectorize.io) if you want a hosted backend
-- Read the [full Hindsight docs](https://hindsight.vectorize.io/docs)
-- Follow the [quickstart guide](https://hindsight.vectorize.io/docs/quickstart)
-- Review [Hindsight's recall API](https://hindsight.vectorize.io/docs/api/recall)
-- Review [Hindsight's retain API](https://hindsight.vectorize.io/docs/api/retain)
-- Read the [AG2 integration docs](https://hindsight.vectorize.io/docs/integrations/ag2)
+- Start with [Hindsight Cloud](https://hindsight.ai) if you want a hosted backend
+- Read the [full Hindsight docs](https://hindsight.ai/oss/docs)
+- Follow the [quickstart guide](https://hindsight.ai/oss/docs/quickstart)
+- Review [Hindsight's recall API](https://hindsight.ai/oss/docs/api/recall)
+- Review [Hindsight's retain API](https://hindsight.ai/oss/docs/api/retain)
+- Read the [AG2 integration docs](https://hindsight.ai/oss/docs/integrations/ag2)

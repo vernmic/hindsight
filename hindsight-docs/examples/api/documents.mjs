@@ -45,44 +45,37 @@ await client.retain('my-bank', 'Project deadline: April 15 (extended)', {
 
 
 // [docs:document-list]
-const apiClient = createClient(createConfig({ baseUrl: 'http://localhost:8888' }));
-
 // List all documents
-const { data: allDocs } = await sdk.listDocuments({
-    client: apiClient,
-    path: { bank_id: 'my-bank' }
-});
+const allDocs = await client.listDocuments('my-bank');
 console.log(`Total documents: ${allDocs.total}`);
 
 // Filter by document ID substring
-const { data: reportDocs } = await sdk.listDocuments({
-    client: apiClient,
-    path: { bank_id: 'my-bank' },
-    query: { q: 'report' }
-});
+const reportDocs = await client.listDocuments('my-bank', { q: 'report' });
 
 // Filter by tags — only docs tagged with "team-a" (untagged excluded)
-const { data: taggedDocs } = await sdk.listDocuments({
-    client: apiClient,
-    path: { bank_id: 'my-bank' },
-    query: { tags: ['team-a'], tags_match: 'any_strict' }
-});
+const taggedDocs = await client.listDocuments('my-bank', { tags: ['team-a'], tagsMatch: 'any_strict' });
 
 // Combine ID search and tags
-const { data: filtered } = await sdk.listDocuments({
-    client: apiClient,
-    path: { bank_id: 'my-bank' },
-    query: { q: 'meeting', tags: ['team-a', 'team-b'], tags_match: 'all_strict' }
+const filtered = await client.listDocuments('my-bank', {
+    q: 'meeting',
+    tags: ['team-a', 'team-b'],
+    tagsMatch: 'all_strict', // must have both tags
+});
+
+// Compound filter: tagged "team-a" OR "team-b", and NOT "archived"
+const grouped = await client.listDocuments('my-bank', {
+    tagGroups: [
+        { or: [{ tags: ['team-a'] }, { tags: ['team-b'] }] },
+        { not: { tags: ['archived'] } },
+    ],
 });
 
 // Paginate
-const { data: page } = await sdk.listDocuments({
-    client: apiClient,
-    path: { bank_id: 'my-bank' },
-    query: { limit: 20, offset: 40 }
-});
+const page = await client.listDocuments('my-bank', { limit: 20, offset: 40 });
 console.log(`Page items: ${page.items.length}`);
 // [/docs:document-list]
+
+const apiClient = createClient(createConfig({ baseUrl: HINDSIGHT_URL }));
 
 
 // [docs:document-get]
@@ -181,6 +174,29 @@ const { data: deleteResult } = await sdk.deleteDocument({
 
 console.log(`Deleted ${deleteResult.memory_units_deleted} memories`);
 // [/docs:document-delete]
+
+
+// [docs:document-bulk-delete]
+// Preview: what deleting every "meeting-2024-03-15-section-*" document would remove
+const { data: preview } = await sdk.deleteDocuments({
+    client: apiClient,
+    path: { bank_id: 'my-bank' },
+    body: { id_prefix: 'meeting-2024-03-15-section-', dry_run: true }
+});
+console.log(`Would delete ${preview.counts.documents} documents, ${preview.counts.memory_units} memories`);
+
+// Run it as one background operation
+const { data: bulk } = await sdk.deleteDocuments({
+    client: apiClient,
+    path: { bank_id: 'my-bank' },
+    body: { id_prefix: 'meeting-2024-03-15-section-' }
+});
+console.log(`Deleting in operation ${bulk.operation_id}`);
+// [/docs:document-bulk-delete]
+
+if (preview.counts.documents !== 2) {
+    throw new Error(`expected 2 documents, got ${preview.counts.documents}`);
+}
 
 
 // =============================================================================

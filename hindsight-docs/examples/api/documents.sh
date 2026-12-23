@@ -73,11 +73,26 @@ hindsight document list "$BANK_ID"
 
 # Filter by ID substring
 hindsight document list "$BANK_ID" --query notes
+
+# Filter by tags (untagged documents are left out)
+hindsight document list "$BANK_ID" --tags team-a
+
+# Compound filter: tagged team-a OR team-b, and NOT archived
+hindsight document list "$BANK_ID" \
+  --tag-groups '[{"or":[{"tags":["team-a"]},{"tags":["team-b"]}]},{"not":{"tags":["archived"]}}]'
 # [/docs:document-list]
 
 # [docs:document-delete]
 hindsight document delete "$BANK_ID" notes-2024-03-15
 # [/docs:document-delete]
+
+# [docs:document-bulk-delete]
+# Preview what deleting every "notes-" document would remove
+hindsight document delete-many "$BANK_ID" --id-prefix notes- --dry-run
+
+# Run it as one background operation
+hindsight document delete-many "$BANK_ID" --id-prefix notes-
+# [/docs:document-bulk-delete]
 
 # =============================================================================
 # Cleanup (not shown in docs)

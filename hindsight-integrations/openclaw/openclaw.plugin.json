@@ -120,7 +120,7 @@
       },
       "llmModel": {
         "type": "string",
-        "description": "LLM model to use (e.g. 'gpt-4o-mini', 'claude-3-5-haiku-20241022'). Used with llmProvider."
+        "description": "LLM model to use (e.g. 'gpt-6-luna', 'claude-haiku-5-5'). Used with llmProvider."
       },
       "llmApiKey": {
         "type": [
@@ -524,7 +524,7 @@
       "recallTimeoutMs": {
         "type": "integer",
         "minimum": 1000,
-        "description": "Timeout for auto-recall in milliseconds. Increase if recall times out with high budget.",
+        "description": "Timeout for auto-recall in milliseconds. Increase if recall times out with high budget. The plugin raises OpenClaw's before_prompt_build hook timeout to this value plus 5 s; a hooks.timeouts.before_prompt_build override for this plugin still takes precedence.",
         "default": 10000
       },
       "recallInjectionPosition": {
@@ -993,7 +993,7 @@
     },
     "llmModel": {
       "label": "LLM Model",
-      "placeholder": "e.g. gpt-4o-mini, claude-3-5-haiku-20241022"
+      "placeholder": "e.g. gpt-6-luna, claude-haiku-5-5"
     },
     "llmApiKey": {
       "label": "LLM API Key",

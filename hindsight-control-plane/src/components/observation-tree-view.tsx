@@ -1,17 +1,19 @@
 "use client";
 
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useLocale, useTranslations } from "next-intl";
 import {
-  CalendarDays,
   ChevronDown,
   ChevronRight,
-  FileText,
   Folder,
   FolderOpen,
   Download,
+  RefreshCw,
   Search,
   X,
+  Calendar,
+  File,
 } from "lucide-react";
 import {
   client,
@@ -21,7 +23,7 @@ import {
 } from "@/lib/api";
 import { useBank } from "@/lib/bank-context";
 import { Spinner } from "@/components/ui/spinner";
-import { formatAbsoluteDateTime, formatRelativeTime } from "@/lib/relative-time";
+import { formatAbsoluteDateTime, formatLocalDate, formatRelativeTime } from "@/lib/relative-time";
 import { MemoryDetailModal } from "./memory-detail-modal";
 import { Constellation } from "./constellation";
 import { TagFilterInput } from "./tag-filter-input";
@@ -246,7 +248,7 @@ function TreeItems({ folder, depth, open, close, selected, select, hits }: TreeP
         title={f.title}
       >
         <span className="w-3.5 flex-shrink-0" />
-        <FileText className="w-4 h-4 flex-shrink-0 text-muted-foreground" />
+        <File className="w-4 h-4 flex-shrink-0 text-muted-foreground" />
         <span className="text-sm truncate">{f.name}</span>
         {f.kind === "topic" && (
           <Count n={hits?.get(f.path) ?? f.observation_count} hit={hits !== null} />
@@ -330,7 +332,7 @@ function ObservationRow({
       <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         {date && (
           <span className="inline-flex items-center gap-1">
-            <CalendarDays className="w-3 h-3" />
+            <Calendar className="w-3 h-3" />
             {date}
           </span>
         )}
@@ -353,10 +355,22 @@ function ObservationRow({
   );
 }
 
+// The last tree shown, so leaving the tab and coming back shows it again instead of rebuilding
+// it: the build reads every observation of the bank, seconds on a large one (#7029). The refresh
+// button asks for a new one.
+let remembered: {
+  bankId: string;
+  tags: string[];
+  match: "any" | "all";
+  tree: ObservationTreeFolder;
+} | null = null;
+
 export function ObservationTreeView() {
   const t = useTranslations("observationTree");
   const { currentBank: bankId } = useBank();
-  const [tree, setTree] = useState<ObservationTreeFolder | null>(null);
+  const restored = remembered && remembered.bankId === bankId ? remembered : null;
+  const [tree, setTree] = useState<ObservationTreeFolder | null>(restored?.tree ?? null);
+  const [reloads, setReloads] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState(INDEX);
@@ -367,28 +381,45 @@ export function ObservationTreeView() {
 
   // Scope: the tree is rebuilt from the matching observations only, so a scope gets its own
   // topics. Strict modes, like the entities page: a tag should not pull in untagged memories.
-  const [scopeTags, setScopeTags] = useState<string[]>([]);
-  const [scopeMatch, setScopeMatch] = useState<"any" | "all">("any");
+  const [scopeTags, setScopeTags] = useState<string[]>(restored?.tags ?? []);
+  const [scopeMatch, setScopeMatch] = useState<"any" | "all">(restored?.match ?? "any");
 
   useEffect(() => {
     if (!bankId) return;
-    let stale = false;
+    const last = remembered;
+    if (
+      reloads === 0 &&
+      last?.bankId === bankId &&
+      last.match === scopeMatch &&
+      last.tags.join("\n") === scopeTags.join("\n")
+    ) {
+      setTree(last.tree);
+      return;
+    }
+    const controller = new AbortController();
     setTree(null);
     setError(null);
     // Topic paths differ per scope; start each scope at its root index.md.
     setSelected(INDEX);
     setOpen(new Set());
     client
-      .getObservationTree(bankId, {
-        tags: scopeTags,
-        tags_match: scopeMatch === "all" ? "all_strict" : "any_strict",
+      .getObservationTree(
+        bankId,
+        { tags: scopeTags, tags_match: scopeMatch === "all" ? "all_strict" : "any_strict" },
+        controller.signal
+      )
+      .then((t) => {
+        // Answered after the scope changed or the view closed: that tree is not the one wanted.
+        if (controller.signal.aborted) return;
+        remembered = { bankId, tags: scopeTags, match: scopeMatch, tree: t };
+        setTree(t);
       })
-      .then((t) => !stale && setTree(t))
-      .catch((e) => !stale && setError(e instanceof Error ? e.message : String(e)));
-    return () => {
-      stale = true;
-    };
-  }, [bankId, scopeTags, scopeMatch]);
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+      });
+    // Leaving the tab (or changing the scope) stops the build at the dataplane.
+    return () => controller.abort();
+  }, [bankId, scopeTags, scopeMatch, reloads]);
 
   const { files, byPath, folders } = useMemo(() => {
     const all: ObservationTreeFile[] = [];
@@ -485,10 +516,22 @@ export function ObservationTreeView() {
         value={mode}
         onChange={setMode}
         tabs={[
-          { id: "files", label: t("filesMode") },
-          { id: "constellation", label: t("constellationMode") },
+          { id: "files", label: t("filesMode"), icon: FEATURE_ICONS.treeFiles },
+          {
+            id: "constellation",
+            label: t("constellationMode"),
+            icon: FEATURE_ICONS.constellation,
+          },
         ]}
       />
+      <button
+        onClick={() => setReloads((n) => n + 1)}
+        title={t("refresh")}
+        aria-label={t("refresh")}
+        className="shrink-0 inline-flex items-center rounded-md border border-border bg-background p-1.5 text-muted-foreground hover:text-foreground"
+      >
+        <RefreshCw className="w-3.5 h-3.5" />
+      </button>
       <button
         onClick={exportZip}
         className="shrink-0 inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
@@ -522,12 +565,7 @@ export function ObservationTreeView() {
           }
           heatLegendLabel={t("recencyLegend")}
           heatLegendEndpoints={
-            recency
-              ? [
-                  new Date(recency.min).toISOString().slice(0, 10),
-                  new Date(recency.max).toISOString().slice(0, 10),
-                ]
-              : undefined
+            recency ? [formatLocalDate(recency.min), formatLocalDate(recency.max)] : undefined
           }
           onNodeClick={(node) => setOpenMemory(node.id)}
         />
@@ -665,7 +703,7 @@ export function ObservationTreeView() {
                             {c.folder ? (
                               <Folder className="w-4 h-4 shrink-0 text-amber-500" />
                             ) : (
-                              <FileText className="w-4 h-4 shrink-0 text-muted-foreground" />
+                              <File className="w-4 h-4 shrink-0 text-muted-foreground" />
                             )}
                             <span className="truncate">{c.label}</span>
                             <Count n={c.n} />

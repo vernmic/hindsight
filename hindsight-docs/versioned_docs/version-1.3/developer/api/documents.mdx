@@ -169,6 +169,39 @@ Remove a document and all its associated memories:
 Deleting a document permanently removes all memories extracted from it. This action cannot be undone.
 :::
 
+## Delete Documents in Bulk
+
+`POST /v1/default/banks/{bank_id}/documents/delete` removes every document that matches a filter, with the same cascade as deleting one. Use it to clean up a whole class of documents — every `git:` document, everything tagged `archived` — in one request instead of one call per document.
+
+| Field | Description |
+|---|---|
+| `document_ids` | Only these document ids. |
+| `id_prefix` | Documents whose id starts with this (case-sensitive, taken literally). |
+| `tags` / `tags_match` | Documents matching these tags (`tags_match` defaults to `any_strict`, as in the listing). |
+| `metadata` | Documents whose retain `metadata` has every one of these key/value pairs. |
+| `dry_run` | Count what would be removed and change nothing. |
+
+All given filters must match, and at least one is required.
+
+With `dry_run: true` the response carries `counts`: `documents`, `memory_units`, `observations` removed because one of their sources goes, and `sources_requeued` — facts from other documents sent back to consolidation because an observation they fed was removed. Counts cover the whole selection: an observation built on two selected documents counts once.
+
+Without it, the delete runs as a background operation and the response carries an `operation_id`. Poll it with [`GET .../operations/{operation_id}`](./operations); its `result_metadata` reports the same counts as it progresses. The server deletes the documents in batches and queues one graph maintenance at the end rather than one per document. Sending the same request again is safe: documents already gone are skipped.
+
+<Tabs>
+<TabItem value="python" label="Python">
+<CodeSnippet code={documentsPy} section="document-bulk-delete" language="python" />
+</TabItem>
+<TabItem value="node" label="Node.js">
+<CodeSnippet code={documentsMjs} section="document-bulk-delete" language="javascript" />
+</TabItem>
+<TabItem value="cli" label="CLI">
+<CodeSnippet code={documentsSh} section="document-bulk-delete" language="bash" />
+</TabItem>
+<TabItem value="go" label="Go">
+<CodeSnippet code={documentsGo} section="document-bulk-delete" language="go" />
+</TabItem>
+</Tabs>
+
 ## List Documents
 
 List documents in a bank with optional filtering by ID, tags, and time.
@@ -199,7 +232,12 @@ Because filtering and ordering follow the same column, `total` counts only the d
 | `q` | Case-insensitive substring match on document ID or document text. `report` matches `report-2024`, `annual-report`, or any document whose text contains `report`. Not indexed: meant for browsing and inspecting a bank, not for high-volume or latency-sensitive lookups (use recall for those). |
 | `tags` | Filter by document tags. Accepts multiple values. |
 | `tags_match` | How to match tags (default: `any_strict`). See below. |
+| `tag_groups` | Compound tag filter as a JSON-encoded list, the same shape [recall](./recall) takes: OR, AND and NOT across tag groups in one call. Not combined with `tags`. |
+| `time_field` | Order (and window) by `created_at` or `updated_at` (default). Every write, a tag change included, moves a document up the `updated_at` order, so page by `created_at` or `cursor` for an order that holds still. |
 | `limit` / `offset` | Pagination. Default limit is 100. |
+| `cursor` | The previous page's `next_cursor`. Resumes right after it instead of counting `offset` rows from the start. Send the same filters with it, and no `offset`. |
+
+To read every document in a large bank, follow `next_cursor` from page to page until it is absent rather than stepping `offset`: each `offset` page makes the server sort every document before it and count the bank again. On a page fetched with a cursor, `total` is the count from the first page.
 
 When `q` is set, each returned row carries `matched_fields`: `["id"]`, `["original_text"]`, or both, so a caller can tell why a document matched.
 

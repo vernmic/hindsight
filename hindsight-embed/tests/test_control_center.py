@@ -5,14 +5,19 @@ and the HTTP server (token enforcement, routing) with the daemon lifecycle
 mocked so no real daemon is spawned.
 """
 
+import os
+import stat
+import sys
 import threading
 from http.server import ThreadingHTTPServer
 
 import httpx
 import pytest
 
+from hindsight_embed._http_probe import ProbeResponse
 from hindsight_embed.control_center import lifecycle, providers, service
 from hindsight_embed.control_center.server import ControlCenterHandler
+from hindsight_embed.profile_manager import ProfileManager
 
 
 @pytest.fixture
@@ -53,6 +58,12 @@ def stopped(monkeypatch):
 # --------------------------------------------------------------------------
 # service layer
 # --------------------------------------------------------------------------
+
+_HEALTH = ProbeResponse(200, '{"status": "healthy", "database": "connected"}')
+_API = {"health": _HEALTH, "version": ProbeResponse(200, '{"api_version": "1.3.2"}')}
+_WORKER = {"health": _HEALTH, "version": ProbeResponse(404, '{"detail": "Not Found"}')}
+
+
 class TestService:
     def test_save_and_read_default_profile(self, temp_hindsight_dir):
         view = service.save_llm_config("", "openai", "sk-abcdef123456", "gpt-4o-mini", "")
@@ -253,16 +264,20 @@ class TestService:
     def test_health_reports_healthy(self, temp_hindsight_dir, monkeypatch):
         from hindsight_embed import daemon_client
 
-        class _Resp:
-            status_code = 200
-
-            def json(self):
-                return {"status": "healthy", "database": "connected"}
-
-        monkeypatch.setattr(service, "_http_get", lambda *a, **k: _Resp())
+        monkeypatch.setattr(service, "_http_get", lambda url, **k: _API[url.rsplit("/", 1)[-1]])
         monkeypatch.setattr(daemon_client, "is_ui_running", lambda *a, **k: True)
         h = service.health("default")
         assert h.api_ok and h.ui_ok and "connected" in h.api_detail
+
+    def test_health_reports_worker_as_not_the_api(self, temp_hindsight_dir, monkeypatch):
+        """Regression for #7466: a worker's /health looks like the API's, but it has no /version."""
+        from hindsight_embed import daemon_client
+
+        monkeypatch.setattr(service, "_http_get", lambda url, **k: _WORKER[url.rsplit("/", 1)[-1]])
+        monkeypatch.setattr(daemon_client, "is_ui_running", lambda *a, **k: False)
+        h = service.health("default")
+        assert h.api_ok is False
+        assert "not a Hindsight API" in h.api_detail
 
 
 # --------------------------------------------------------------------------
@@ -291,6 +306,37 @@ class TestLifecycle:
         assert lifecycle.resolve_control_port() == 9191
         monkeypatch.setenv(lifecycle.ENV_CONTROL_PORT, "not-a-port")
         assert lifecycle.resolve_control_port() == lifecycle.CONTROL_PORT_DEFAULT
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+class TestSecretFilesOwnerOnly:
+    """The .env and the token hold secrets: they must be 0600 from creation (#7053).
+
+    A write-then-chmod leaves the file world-readable for a moment, so turn chmod
+    into a no-op: only a file created 0600 still ends up 0600.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _no_chmod(self, monkeypatch):
+        old_umask = os.umask(0o022)
+        monkeypatch.setattr(os, "chmod", lambda *a, **k: None)
+        yield
+        os.umask(old_umask)
+
+    def _mode(self, path) -> int:
+        return stat.S_IMODE(path.stat().st_mode)
+
+    def test_token_file(self, temp_hindsight_dir):
+        lifecycle.get_or_create_token()
+        assert self._mode(lifecycle.token_file()) == 0o600
+
+    def test_raw_env_edit(self, temp_hindsight_dir):
+        service.write_env_file("", "HINDSIGHT_API_LLM_API_KEY=sk-x\n")
+        assert self._mode(ProfileManager().resolve_profile_paths("").config) == 0o600
+
+    def test_structured_save(self, temp_hindsight_dir):
+        service._write_raw_env("", {"HINDSIGHT_API_LLM_API_KEY": "sk-x"})
+        assert self._mode(ProfileManager().resolve_profile_paths("").config) == 0o600
 
 
 # --------------------------------------------------------------------------

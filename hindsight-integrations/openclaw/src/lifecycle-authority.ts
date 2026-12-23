@@ -45,19 +45,22 @@ export interface LifecycleAuthority {
   clientOptions: HindsightClientOptions | null;
   initPromise: Promise<void> | null;
   isInitialized: boolean;
-  lastReinitAttempt: number;
-  isReinitInProgress: boolean;
-  /** R14.2: token of the lazy re-init that owns isReinitInProgress; a superseded one never clears it. */
-  reinitAttempt: object | null;
+  /**
+   * The lazy (re-)init in flight, shared by every concurrent caller (#7023); null when none is.
+   * start() and stop() detach it, so a superseded attempt (R14.2) is never awaited by the next
+   * lifetime.
+   */
+  reinitPromise: Promise<void> | null;
+  /** When the last lazy init failed: the cooldown holds back only a retry after a failure. */
+  lastReinitFailure: number;
   // --- endpoint identity (P3 remainder): the API this root's client talks to and what it supports ---
   /** Embedded daemon started for this root; null in external-API mode. */
   hindsightServer: HindsightServer | null;
   usingExternalApi: boolean;
   /** Probed from the active endpoint (#3686); a hook copy must not retain with its own unprobed default. */
   supportsUpdateModeAppend: boolean;
-  appendCapabilityProbed: boolean;
-  /** One guarded re-probe after the first successful retain while append is unsupported. */
-  appendProbeRecoveryAttempted: boolean;
+  /** "unanswered": every probe so far failed to reach the server (#7066). */
+  appendCapabilityState: "unprobed" | "unanswered" | "answered";
   asyncRetainOperationIdCapability: "supported" | "unsupported" | "unknown";
   /** Banks whose defaults were applied, per client (R23.1): a new client starts empty by construction. */
   banksWithDefaultsApplied: WeakMap<HindsightClient, Set<string>>;
@@ -88,14 +91,12 @@ export function newLifecycleAuthority(): LifecycleAuthority {
     clientOptions: null,
     initPromise: null,
     isInitialized: false,
-    lastReinitAttempt: 0,
-    isReinitInProgress: false,
-    reinitAttempt: null,
+    reinitPromise: null,
+    lastReinitFailure: 0,
     hindsightServer: null,
     usingExternalApi: false,
     supportsUpdateModeAppend: false,
-    appendCapabilityProbed: false,
-  appendProbeRecoveryAttempted: false,
+    appendCapabilityState: "unprobed",
     asyncRetainOperationIdCapability: "unknown",
     banksWithDefaultsApplied: new WeakMap(),
     stateRoot: null,

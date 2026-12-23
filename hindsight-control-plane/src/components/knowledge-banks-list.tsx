@@ -7,7 +7,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
-import { AlertTriangle, Library, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { AlertTriangle, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { client } from "@/lib/api";
@@ -46,6 +46,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 export function CreateKnowledgeBankDialog({
   open,
@@ -266,6 +267,7 @@ export function KnowledgeBanksList() {
   const [failed, setFailed] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const [deleting, setDeleting] = React.useState<KnowledgeBank | null>(null);
+  const [refreshing, setRefreshing] = React.useState(false);
 
   const load = React.useCallback(async () => {
     try {
@@ -280,6 +282,13 @@ export function KnowledgeBanksList() {
   React.useEffect(() => {
     load();
   }, [load]);
+
+  // Only the button spins: the 5s background poll below stays silent.
+  const refresh = async () => {
+    setRefreshing(true);
+    await load();
+    setRefreshing(false);
+  };
 
   // Ingestion runs in the background: while any bank has documents in flight, keep
   // its counts moving instead of freezing them at the moment the page opened.
@@ -302,8 +311,15 @@ export function KnowledgeBanksList() {
           <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{t("subtitle")}</p>
         </div>
         <div className="flex shrink-0 gap-2">
-          <Button variant="ghost" size="sm" onClick={load} title={t("refresh")}>
-            <RefreshCw className="h-4 w-4" />
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={refresh}
+            disabled={refreshing}
+            title={t("refresh")}
+            aria-label={t("refresh")}
+          >
+            <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
           </Button>
           <Button size="sm" onClick={() => setCreating(true)}>
             <Plus className="mr-1.5 h-4 w-4" />
@@ -316,7 +332,7 @@ export function KnowledgeBanksList() {
         <ListSkeleton />
       ) : banks.length === 0 ? (
         <div className="flex flex-col items-center rounded-xl border border-dashed border-border bg-card px-6 py-16 text-center">
-          <Library className="mb-4 h-10 w-10 text-muted-foreground" />
+          <FEATURE_ICONS.knowledgeBanks className="mb-4 h-10 w-10 text-muted-foreground" />
           <h2 className="text-lg font-semibold text-card-foreground">
             {failed ? t("loadFailed") : t("emptyTitle")}
           </h2>

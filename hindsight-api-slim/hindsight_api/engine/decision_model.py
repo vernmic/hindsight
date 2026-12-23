@@ -19,6 +19,9 @@ provider's wire format:
 - ``openai``: the Decisions API at ``<base_url>/v1/decisions``. Same three question kinds
   under other names (``predicate`` for noul, ``choices`` / ``levels`` for criteria), a list
   of named questions and answers instead of maps, and ``input`` instead of ``state``.
+- ``gemini``: Google's Decisions API at ``<base_url>/v1beta/decisions``, keyed with
+  ``x-goog-api-key``. System One's questions and answers, keyed the same way; ``input`` (text)
+  instead of ``state``, and instructions as one string.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ import dataclasses
 import io
 import json
 import logging
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from functools import lru_cache
@@ -38,12 +42,12 @@ from pydantic import BaseModel, Field
 
 from .. import config as hindsight_config
 from .._cross_loop import CrossLoopSemaphore
-from ..config import DecisionModelConfig, DecisionModelOperation
+from ..config import HINDSIGHT_INFERENCE_URL, DecisionModelConfig, DecisionModelOperation
 from ..tracing import get_span_recorder
 from .aiohttp_session import LoopLocalSession, UpstreamHTTPError, per_phase_timeout, raise_for_status
-from .bank_attribution import reranker_bank_attribution_headers
-from .decision_rerank_interface import MAX_QUERY_TOKENS, MAX_REQUEST_TOKENS, DecisionRerank, EvidenceImage
-from .remote_retry import RetryPolicy, acall_with_retry
+from .bank_attribution import decision_bank_attribution_headers
+from .decision_rerank_interface import MAX_QUERY_TOKENS, MAX_QUESTIONS, DecisionRerank, EvidenceImage
+from .remote_retry import RetryPolicy, acall_with_retry, is_transient_remote_error, status_code_of
 from .token_encoding import count_tokens, truncate_to_tokens
 
 logger = logging.getLogger(__name__)
@@ -161,8 +165,74 @@ class DecisionRefusedError(Exception):
     """The provider refused to answer a question (OpenAI's ``refusal`` answer)."""
 
 
+class DecisionModelUnavailableError(Exception):
+    """The endpoint is marked down, so the request was not sent (#7251).
+
+    The caller falls back right away instead of waiting out retries against an endpoint
+    that is down. Carries 503 so ``is_transient_remote_error`` still reads it as a provider
+    outage: a page refresh that hits it fails as temporary and does not pause (#6674).
+    """
+
+    status_code = 503
+
+
+class _EndpointDown(Exception):
+    """Raised inside the retry loop while the endpoint is marked down.
+
+    Not transient, so the loop stops at once; ``ask`` turns it into
+    DecisionModelUnavailableError for the caller.
+    """
+
+
+# Every response of hs-decide-1-flash's serving plugin carries it (hindsight_decision/identity.py).
+# vLLM's own /v1/systemone, which answers when `vllm serve` runs without the plugin, does not.
+PLUGIN_IDENTITY_HEADER = "x-hindsight-decision-model"
+
+
+class NotServedByPluginError(Exception):
+    """A self-hosted ``hindsight`` endpoint answered without hs-decide-1-flash's serving plugin.
+
+    vLLM loads an endpoint plugin only when ``VLLM_PLUGINS`` names it, so plain ``vllm serve``
+    skips it, and vLLM's own ``/v1/systemone`` answers in its place: with its own limits (64
+    questions, 10 to 26 options) and a prompt the model was not trained on. Its 400s made reflect
+    prune nothing, and its answers are not the model's. Permanent: the server has to be restarted
+    with ``hindsight-decision serve``, or run as the hs-decide-1-flash image.
+    """
+
+
 class _CloudflareEnvelope(BaseModel):
     result: DecisionResponse
+
+
+class _GeminiUsage(BaseModel):
+    total_input_tokens: int = 0
+
+
+class _GeminiPromptFeedback(BaseModel):
+    block_reason: str | None = None
+
+
+class _GeminiResponse(BaseModel):
+    answers: dict[str, DecisionAnswer] = Field(default_factory=dict)
+    usage: _GeminiUsage = Field(default_factory=_GeminiUsage)
+    prompt_feedback: _GeminiPromptFeedback | None = None
+
+
+def _gemini_question(question: DecisionQuestion) -> dict[str, Any]:
+    body = question.system_one()
+    if not isinstance(question.instructions, str):
+        # Named parts are a System One reading; Gemini takes the instructions as text.
+        body["instructions"] = json.dumps(question.instructions, ensure_ascii=False)
+    return body
+
+
+def _from_gemini(response: _GeminiResponse) -> DecisionResponse:
+    if response.prompt_feedback is not None and response.prompt_feedback.block_reason:
+        # A blocked input answers nothing; an empty answer map would read as every question unasked.
+        raise DecisionRefusedError(f"decision model blocked the input: {response.prompt_feedback.block_reason}")
+    return DecisionResponse(
+        answers=response.answers, usage=DecisionUsage(input_tokens=response.usage.total_input_tokens)
+    )
 
 
 class _OpenAIProbability(BaseModel):
@@ -308,12 +378,14 @@ _PAGE_IMPACT_OPTIONS: dict[str, str | None] = {
 _OPTION_KEY_OVERHEAD = 7  # JSON envelope overhead per choice option: '"c249": "' + comma/newline
 _LISTING_ITEM_OVERHEAD = 10  # Formatting overhead per item in cut listing: "[1] ...\n\n"
 _T = TypeVar("_T")
+# The question budget when the endpoint fits requests itself: larger than any request, so nothing is cut.
+_UNCUT = sys.maxsize
 
 
 class DecisionModel:
-    # A request holds at most decision_rerank_interface.MAX_QUESTIONS questions. The token
-    # ceiling is ``max_request_tokens``: it belongs to the model the endpoint serves, not to
-    # this client, so it is a setting. None when the endpoint fits each request to its model's
+    # A request holds at most ``max_questions`` questions, and its token ceiling is
+    # ``max_request_tokens``: both belong to the endpoint and the model it serves, not to
+    # this client, so they are settings. None when the endpoint fits each request to its model's
     # window itself (Hindsight Inference): then only the body size is bounded.
     def __init__(
         self,
@@ -327,8 +399,11 @@ class DecisionModel:
         retry_policy: RetryPolicy | None = None,
         tokenizer: str | None = None,
         vision: bool = False,
+        max_questions: int | None = None,
     ):
         self.provider = provider
+        # None: the System One default, MAX_QUESTIONS.
+        self.max_questions = MAX_QUESTIONS if max_questions is None else max_questions
         # Whether it is shown pictures (HINDSIGHT_API_DECISION_MODEL_VISION); see shown().
         self.vision = vision
         self.max_request_tokens = max_request_tokens
@@ -336,6 +411,12 @@ class DecisionModel:
         # since it is the model that refuses a request past its window.
         self.tokenizer = tokenizer
         self.retry_policy = retry_policy or RetryPolicy()
+        # Endpoint-down guard, shared by every request of this client (one per operation, cached
+        # for the process): once a request has failed through all its retries, nothing is sent
+        # for DOWN_COOLDOWN_SECONDS (see _refuse_if_down).
+        self._down_until = 0.0
+        # Logged once per client: every request to the wrong server raises NotServedByPluginError.
+        self._warned_not_plugin = False
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -345,13 +426,17 @@ class DecisionModel:
         self._semaphore = CrossLoopSemaphore(max_concurrent)
         self._session = LoopLocalSession(
             timeout=per_phase_timeout(timeout),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers={
+                **({"x-goog-api-key": api_key} if provider == "gemini" else {"Authorization": f"Bearer {api_key}"}),
+                "Content-Type": "application/json",
+            },
         )
 
     @property
     def takes_images(self) -> bool:
-        """Whether its questions can look at images: System One's ``assets``; OpenAI's Decisions API has none."""
-        return self.provider != "openai"
+        """Whether its questions can look at images: System One's ``assets``. OpenAI's Decisions API has
+        none; Gemini's takes images as input parts, not System One's placeholders, which is not wired yet."""
+        return self.provider not in ("openai", "gemini")
 
     @classmethod
     def from_config(cls, config: DecisionModelConfig) -> DecisionModel:
@@ -365,6 +450,7 @@ class DecisionModel:
             max_request_tokens=config.max_request_tokens,
             tokenizer=config.tokenizer,
             vision=config.vision,
+            max_questions=config.max_questions,
         )
 
     def shown(self, pictures: Sequence[EvidenceImage]) -> dict[str, EvidenceImage]:
@@ -386,7 +472,6 @@ class DecisionModel:
         *,
         scope: str,
         assets: dict[str, DecisionAsset] | None = None,
-        headers: Mapping[str, str] | None = None,
     ) -> DecisionResponse:
         """Ask ``questions`` (keyed by caller-chosen ids) about ``state`` in one request.
 
@@ -394,25 +479,33 @@ class DecisionModel:
         endpoint replica returns as soon as a few recalls overlap. A request the endpoint
         finds longer than its window is asked again in two halves, until one question
         alone is too long, which raises. Every attempt is traced under ``scope``, a
-        ``decision_*`` name for what the caller is deciding. ``headers`` go on this request
-        on top of the client's own (reflect's bank attribution).
+        ``decision_*`` name for what the caller is deciding. Each request carries the bank
+        attribution header when it is on (see ``_ask_once``).
         """
         try:
             return await acall_with_retry(
-                lambda: self._ask_traced(state, questions, scope, assets, headers),
+                lambda: self._ask_guarded(state, questions, scope, assets),
                 policy=self.retry_policy,
                 budget=self.retry_policy.new_budget(),
                 provider=f"decision_model:{self.provider}",
             )
+        except _EndpointDown as e:
+            raise DecisionModelUnavailableError(str(e)) from None
         except Exception as e:
+            if self._shows_endpoint_down(e):
+                self._down_until = time.monotonic() + self.DOWN_COOLDOWN_SECONDS
+                logger.warning(
+                    f"Decision model: request failed after its retries, not asking {self.base_url} "
+                    f"for {self.DOWN_COOLDOWN_SECONDS:.0f}s: {str(e)[:200]}"
+                )
             if not overflowed_window(e) or len(questions) < 2:
                 raise
         items = list(questions.items())
         half = len(items) // 2
         logger.warning(f"Decision model: {len(items)} questions overflowed the window, asking them in two halves")
         first, second = await asyncio.gather(
-            self.ask(state, dict(items[:half]), scope=scope, assets=assets, headers=headers),
-            self.ask(state, dict(items[half:]), scope=scope, assets=assets, headers=headers),
+            self.ask(state, dict(items[:half]), scope=scope, assets=assets),
+            self.ask(state, dict(items[half:]), scope=scope, assets=assets),
         )
         return DecisionResponse(
             answers={**first.answers, **second.answers},
@@ -421,6 +514,44 @@ class DecisionModel:
                 output_tokens=first.usage.output_tokens + second.usage.output_tokens,
             ),
         )
+
+    # As long as MultiCrossEncoder.MEMBER_COOLDOWN_SECONDS (cross_encoder.py), but refused
+    # outright rather than tried last: the fallback is the caller's, not this client's.
+    # An outage costs one request's retries per cooldown, not every request's.
+    # ponytail: fixed cooldown, make it a setting if operators ask to tune it
+    DOWN_COOLDOWN_SECONDS = 30.0
+
+    def _shows_endpoint_down(self, exc: BaseException) -> bool:
+        """Whether a request that failed through its retries says the endpoint is down.
+
+        A transient failure is: refused or dropped connections, timeouts (a partitioned
+        endpoint just hangs, so one timed-out request is enough), 5xx. Not a 429: the endpoint
+        is up, only busy, and refusing every request for the cooldown would fail recalls that
+        would have got through. Not a client without retries of its own (the deprecated
+        typesafe reranker, retried by its caller): one failed attempt says nothing yet.
+        """
+        return self.retry_policy.max_retries > 0 and is_transient_remote_error(exc) and status_code_of(exc) != 429
+
+    def _refuse_if_down(self) -> None:
+        if time.monotonic() < self._down_until:
+            raise _EndpointDown(
+                f"decision model {self.provider} at {self.base_url} is down, not asked until the cooldown ends"
+            )
+
+    async def _ask_guarded(
+        self,
+        state: str | dict[str, Any],
+        questions: dict[str, DecisionQuestion],
+        scope: str,
+        assets: dict[str, DecisionAsset] | None,
+    ) -> DecisionResponse:
+        """One attempt, refused at once while the endpoint is marked down.
+
+        Checked on every attempt, so requests already retrying stop too once one of them
+        marks the endpoint down, and again in _post once a request slot is free.
+        """
+        self._refuse_if_down()
+        return await self._ask_traced(state, questions, scope, assets)
 
     async def ask_all(
         self,
@@ -476,9 +607,9 @@ class DecisionModel:
         return DecisionRerank(
             count=lambda text: count_tokens(text, self.tokenizer),
             truncate=lambda text, max_tokens: truncate_to_tokens(text, max_tokens, self.tokenizer).text,
-            # With no token ceiling (the endpoint fits requests), the ceiling here only sizes the caps
-            # on the query, shared context and each memory, which keep the default's.
-            max_request_tokens=self.max_request_tokens or MAX_REQUEST_TOKENS,
+            # None when the endpoint fits requests itself: then nothing in a request is cut.
+            max_request_tokens=self.max_request_tokens,
+            max_questions=self.max_questions,
         )
 
     # --- The listwise questions (see _RANK_INSTRUCTIONS_PREFIX), counted in ``tokenizer``.
@@ -493,12 +624,13 @@ class DecisionModel:
     # no purpose; reflect raises it (see rank()).
     SHORTLIST = 12
 
-    # The question budget when the setup names no window (max_request_tokens None: Hindsight
-    # Inference, which fits requests itself), sized for Jev: a defensive margin (26k vs its 32k)
-    # absorbs JSON framing and most cross-tokenizer divergence, but not all of it: on mixed-script
-    # text Jev counts twice what we do (#5715). A request the endpoint still finds too long is
-    # rebuilt at half the budget (see _within_window), down to MIN_QUESTION_TOKENS. A configured
-    # window is taken as it is, since a smaller one refused every first request (#6659).
+    # With no window set (max_request_tokens None: Hindsight Inference, which fits each request to
+    # its model's window itself), a question goes out whole: nothing here cuts it. It used to be cut
+    # to this Jev-sized budget (26k of Jev's 32k), and reflect's "is this enough?" verdict then never
+    # read the rounds past it, so the loop ran to its iteration cap (#6555). This budget is now only
+    # where a request the endpoint still finds too long is rebuilt, then halved (see _within_window),
+    # down to MIN_QUESTION_TOKENS. A configured window is taken as it is, since a smaller one refused
+    # every first request (#6659).
     MAX_QUESTION_TOKENS = 26_000
     # Three halvings: 26k -> 3.25k covers an 8x divergence, well past the 2x measured.
     # A request still refused there will never fit, so it fails rather than retrying on.
@@ -529,8 +661,8 @@ class DecisionModel:
 
     @property
     def question_tokens(self) -> int:
-        """The budget a listwise question starts at: the configured window, else MAX_QUESTION_TOKENS."""
-        return self.max_request_tokens or self.MAX_QUESTION_TOKENS
+        """The budget a listwise question starts at: the configured window, else no cut at all."""
+        return self.max_request_tokens or _UNCUT
 
     def _count(self, text: str) -> int:
         return count_tokens(text, self.tokenizer)
@@ -569,7 +701,7 @@ class DecisionModel:
         # The query appears in both state and instructions across rank and cut. Bounded once so
         # both share the identical query, preventing overflow in the cut and drift between the two.
         query_cap = min(MAX_QUERY_TOKENS, max(50, (self.question_tokens - 200) // 2))
-        if self._count(query) > query_cap:
+        if self.max_request_tokens is not None and self._count(query) > query_cap:
             query = self._truncate(query, query_cap)
         texts = list(docs)
         indices = list(range(len(texts)))
@@ -611,8 +743,8 @@ class DecisionModel:
         async def ask(question_budget: int) -> DecisionAnswer:
             # The pictures' own tokens are the endpoint's to count: a request it finds too long is rebuilt smaller.
             budget = max(100, question_budget - overhead - self._count(prefix) - self._count(pictures_text))
-            # Keeps the head of the evidence; the agent's own results come first (pages, then
-            # observations, then facts), so the tail is raw facts.
+            # Only cut when a window is set or the endpoint refused the whole evidence: then the
+            # head is kept, and reflect puts its newest round there.
             fitted = self._truncate(evidence, budget) if self._count(evidence) > budget else evidence
             state = f"{prefix}{fitted}" + (f"\n\nPictures:{pictures_text}" if assets else "")
             return await self._ask_one(state, "sufficient", question, "decision_evidence_sufficiency", assets)
@@ -630,6 +762,26 @@ class DecisionModel:
         else:
             raise ValueError("the decision model answered the sufficiency question with no score")
         return level >= len(self.SUFFICIENCY_LEVELS) - 1
+
+    async def choose(
+        self, state: str, instructions: str, options: dict[str, str | None], scope: str
+    ) -> dict[str, float]:
+        """One Choice over the caller's own ``options``: each option's probability, by key.
+
+        For a caller whose question is its own (the session watcher's "send this note or drop it?"),
+        not one of the fixed questions above. ``state`` is cut to fit the window, keeping its head.
+        """
+        overhead = self._count(instructions) + sum(self._count(o or "") for o in options.values()) + 50
+        question = DecisionQuestion(type="choice", instructions=instructions, criteria=options)
+
+        async def ask(question_budget: int) -> DecisionAnswer:
+            budget = max(100, question_budget - overhead)
+            fitted = self._truncate(state, budget) if self._count(state) > budget else state
+            return await self._ask_one(fitted, "choice", question, scope)
+
+        answer = await self._within_window(ask)
+        # A reply with only its choice counts as that choice for certain.
+        return answer.probabilities or ({answer.choice: 1.0} if answer.choice else {})
 
     async def could_change_page(self, topic: str, page: str, memory: str) -> bool:
         """Whether ``memory`` could change a page about ``topic`` that reads ``page``: one Choice.
@@ -670,23 +822,26 @@ class DecisionModel:
         scope: str,
         assets: dict[str, DecisionAsset] | None = None,
     ) -> DecisionAnswer:
-        """One listwise question in its own request, carrying the bank attribution header."""
-        response = await self.ask(
-            state, {key: question}, scope=scope, assets=assets or None, headers=reranker_bank_attribution_headers()
-        )
+        """One listwise question in its own request."""
+        response = await self.ask(state, {key: question}, scope=scope, assets=assets or None)
         return response.answers[key]
 
     async def _within_window(self, build: Callable[[int], Awaitable[_T]]) -> _T:
         """``build(budget)`` at the full question budget, halved each time the endpoint finds the
-        request longer than its window, since only the endpoint can count its own tokens."""
+        request longer than its window, since only the endpoint can count its own tokens.
+
+        With no window set the first request is not cut at all; one the endpoint still refuses as
+        too long is rebuilt at MAX_QUESTION_TOKENS, and halved from there.
+        """
         budget = self.question_tokens
         while True:
             try:
                 return await build(budget)
             except Exception as e:
-                if not overflowed_window(e) or budget // 2 < self.MIN_QUESTION_TOKENS:
+                retry_at = self.MAX_QUESTION_TOKENS if budget == _UNCUT else budget // 2
+                if not overflowed_window(e) or retry_at < self.MIN_QUESTION_TOKENS:
                     raise
-            budget //= 2
+            budget = retry_at
             logger.warning(f"Decision model: request overflowed the window, retrying at {budget} tokens")
 
     async def _rank_once(self, query: str, docs: list[str], indices: list[int]) -> list[int]:
@@ -813,43 +968,47 @@ class DecisionModel:
         questions: dict[str, DecisionQuestion],
         scope: str,
         assets: dict[str, DecisionAsset] | None = None,
-        headers: Mapping[str, str] | None = None,
     ) -> DecisionResponse:
         started = time.monotonic()
         answer: DecisionResponse | None = None
         error: BaseException | None = None
         try:
-            answer = await self._ask_once(state, questions, assets, headers)
+            answer = await self._ask_once(state, questions, assets)
             return answer
+        except _EndpointDown:
+            # Refused before it was sent (marked down while it waited for a slot): no call to trace.
+            raise
         except BaseException as e:
             error = e
             raise
         finally:
-            record_decision_call(
-                provider=self.provider,
-                model=self.model,
-                scope=scope,
-                # The images' names only: their bytes would fill the trace.
-                request={
-                    "state": state,
-                    "questions": {k: q.system_one() for k, q in questions.items()},
-                    **({"assets": sorted(assets)} if assets else {}),
-                },
-                # Defaults left out: an answer only fills the fields of its question's type. A
-                # structure, not a JSON string: the row stores it as an object, like rerank scores.
-                response=answer.model_dump(mode="json", exclude_defaults=True) if answer is not None else None,
-                input_tokens=answer.usage.input_tokens if answer is not None else 0,
-                started=started,
-                error=error,
-            )
+            if error is not None or answer is not None:
+                record_decision_call(
+                    provider=self.provider,
+                    model=self.model,
+                    scope=scope,
+                    # The images' names only: their bytes would fill the trace.
+                    request={
+                        "state": state,
+                        "questions": {k: q.system_one() for k, q in questions.items()},
+                        **({"assets": sorted(assets)} if assets else {}),
+                    },
+                    # Defaults left out: an answer only fills the fields of its question's type. A
+                    # structure, not a JSON string: the row stores it as an object, like rerank scores.
+                    response=answer.model_dump(mode="json", exclude_defaults=True) if answer is not None else None,
+                    input_tokens=answer.usage.input_tokens if answer is not None else 0,
+                    started=started,
+                    error=error,
+                )
 
     async def _ask_once(
         self,
         state: str | dict[str, Any],
         questions: dict[str, DecisionQuestion],
         assets: dict[str, DecisionAsset] | None = None,
-        extra_headers: Mapping[str, str] | None = None,
     ) -> DecisionResponse:
+        # Every request names its bank when attribution is on, whatever operation sent it (#6554).
+        headers = decision_bank_attribution_headers()
         if self.provider == "openai":
             if assets:
                 raise ValueError("the openai decision model takes no images; use a System One provider")
@@ -860,15 +1019,25 @@ class DecisionModel:
                 "input": text,
                 "questions": [_openai_question(name, q).model_dump(exclude_none=True) for name, q in questions.items()],
             }
-            raw = await self._post("/v1/decisions", body, dict(extra_headers) if extra_headers else None)
+            raw = await self._post("/v1/decisions", body, headers)
             return _from_openai(_OpenAIResponse.model_validate(raw))
+
+        if self.provider == "gemini":
+            if assets:
+                raise ValueError("the gemini decision model takes no images here; use a System One provider")
+            body = {
+                "model": self.model,
+                "input": state if isinstance(state, str) else json.dumps(state, ensure_ascii=False),
+                "questions": {name: _gemini_question(q) for name, q in questions.items()},
+            }
+            raw = await self._post("/v1beta/decisions", body, headers)
+            return _from_gemini(_GeminiResponse.model_validate(raw))
 
         body: dict[str, Any] = {
             "model": self.model,
             "state": state,
             "questions": {name: q.system_one() for name, q in questions.items()},
         }
-        headers: dict[str, str] = dict(extra_headers or {})
         if assets:
             body["assets"] = {name: asset.model_dump() for name, asset in assets.items()}
             headers.update(JEV_IMAGES_HEADER)
@@ -880,9 +1049,42 @@ class DecisionModel:
     async def _post(self, path: str, body: dict[str, Any], headers: dict[str, str] | None = None) -> Any:
         # The slot is held per attempt, so a request waiting out its backoff frees it.
         async with self._semaphore:
+            # Again here: a request queued for a slot while another marked the endpoint down
+            # must not go out once the slot frees.
+            self._refuse_if_down()
             async with self._session.get().post(f"{self.base_url}{path}", json=body, headers=headers) as response:
+                self._check_served_by_plugin(path, response.status, response.headers)
                 await raise_for_status(response)
                 return await response.json(content_type=None)
+
+    def _check_served_by_plugin(self, path: str, status: int, headers: Mapping[str, str]) -> None:
+        """Refuse an answer from vLLM's own /v1/systemone (see NotServedByPluginError).
+
+        Only on a self-hosted ``hindsight`` endpoint: Hindsight Inference serves the model behind
+        its own gateway. Not on 5xx, 429 or auth failures, which vLLM can return before the
+        plugin sees the request; 404 counts, since it is the route missing altogether.
+        """
+        if (
+            self.provider != "hindsight"
+            or path != "/v1/systemone"
+            or self.base_url == HINDSIGHT_INFERENCE_URL
+            or status >= 500
+            or status in (401, 403, 429)
+            or PLUGIN_IDENTITY_HEADER in headers
+        ):
+            return
+        message = (
+            f"Decision model at {self.base_url} is not served by hs-decide-1-flash's plugin: "
+            "vLLM's own /v1/systemone answered, which refuses most of Hindsight's requests and "
+            "answers in a format the model was not trained on. Start it with "
+            "`hindsight-decision serve <model folder>` (not plain `vllm serve`), or run the "
+            "images.hindsight.ai/hs-decide-1-flash image. A proxy in front of the plugin must pass "
+            f"its {PLUGIN_IDENTITY_HEADER} response header through."
+        )
+        if not self._warned_not_plugin:
+            self._warned_not_plugin = True
+            logger.error(message)
+        raise NotServedByPluginError(message)
 
 
 #: Which decision model an operation asks, or None for none: :func:`decision_engine`, or one injected

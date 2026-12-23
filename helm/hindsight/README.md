@@ -68,7 +68,7 @@ helm install hindsight ./helm/hindsight -n hindsight --create-namespace -f value
 |-----------|-------------|---------|
 | `version` | Default image tag for all components | Chart `appVersion` |
 | `api.enabled` | Enable the API component | `true` |
-| `api.image.repository` | API image repository | `ghcr.io/vectorize-io/hindsight-api` |
+| `api.image.repository` | API image repository | `images.hindsight.ai/hindsight-api` |
 | `api.image.tag` | API image tag (defaults to `version`) | - |
 | `api.service.port` | API service port | `8888` |
 | `api.command` | Override the api container command | `[]` (image default) |
@@ -78,7 +78,7 @@ helm install hindsight ./helm/hindsight -n hindsight --create-namespace -f value
 | `api.terminationGracePeriodSeconds` | Seconds the api pod gets after SIGTERM to drain and hand back in-flight tasks | `60` |
 | `worker.terminationGracePeriodSeconds` | Seconds a worker pod gets after SIGTERM to drain and hand back in-flight tasks | `60` |
 | `controlPlane.enabled` | Enable the control plane | `true` |
-| `controlPlane.image.repository` | Control plane image repository | `ghcr.io/vectorize-io/hindsight-control-plane` |
+| `controlPlane.image.repository` | Control plane image repository | `images.hindsight.ai/hindsight-control-plane` |
 | `controlPlane.image.tag` | Control plane image tag (defaults to `version`) | - |
 | `controlPlane.service.port` | Control plane service port | `3000` |
 | `postgresql.enabled` | Deploy PostgreSQL as subchart | `true` |
@@ -86,9 +86,14 @@ helm install hindsight ./helm/hindsight -n hindsight --create-namespace -f value
 | `postgresql.external.port` | External PostgreSQL port | `5432` |
 | `postgresql.external.database` | Database name | `hindsight` |
 | `postgresql.external.username` | Database username | `hindsight` |
+| `postgresql.external.existingSecret` | Secret to read the database password from (api and worker) | chart Secret, or `existingSecret` |
+| `postgresql.external.existingSecretPasswordKey` | Key of the password in that Secret | `postgres-password` |
+| `api.extraEnv` | Extra env entries for the api container (Kubernetes `EnvVar` list, supports `valueFrom`) | `[]` |
+| `worker.extraEnv` | Extra env entries for the worker container (not inherited from `api.extraEnv`) | `[]` |
 | `ingress.enabled` | Enable ingress | `false` |
 | `gatewayApi.enabled` | Create a Gateway API `HTTPRoute` (needs `gatewayApi.parentRefs`) | `false` |
 | `revisionHistoryLimit` | Old revisions kept per Deployment/StatefulSet; each component (`api`, `controlPlane`, `worker`, `tei.embedding`, `tei.reranker`, `postgresql`) can override it with its own `revisionHistoryLimit` | unset (Kubernetes default `10`) |
+| `topologySpreadConstraints` | Pod topology spread constraints for every workload; each component (`api`, `worker`, `controlPlane`, `tei.reranker`, `tei.embedding`) can override it with its own `topologySpreadConstraints`. A constraint without a `labelSelector` gets the component's selector labels, so each component spreads its own pods | unset |
 | `autoscaling.enabled` | Enable HPA | `false` |
 | `metrics.serviceMonitor.enabled` | Create ServiceMonitors for api/worker (needs Prometheus operator) | `false` |
 | `metrics.serviceMonitor.labels` | Labels for Prometheus operator selection, e.g. `release: kube-prometheus-stack` | `{}` |
@@ -126,6 +131,32 @@ postgresql:
     username: "hindsight"
     password: "your-password"
 ```
+
+### Credentials from separate Secrets
+
+The database password and other credentials (like the tenant API key) can come
+from different Secrets, each with its own name and key. Leave `existingSecret`
+unset so nothing else is loaded from a Secret:
+
+```yaml
+postgresql:
+  enabled: false
+  external:
+    host: "my-postgres.example.com"
+    existingSecret: hindsight-db            # Secret with the DB password
+    existingSecretPasswordKey: password     # its key (default: postgres-password)
+
+api:
+  extraEnv:
+    - name: HINDSIGHT_API_TENANT_API_KEY
+      valueFrom:
+        secretKeyRef:
+          name: hindsight-tenant-api-key
+          key: api-key
+```
+
+`extraEnv` entries are added as-is after the other env vars. The worker does
+not inherit `api.extraEnv`; set `worker.extraEnv` when it needs the same values.
 
 ### Sidecars and Init Containers
 

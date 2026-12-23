@@ -19,11 +19,20 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, cast
 
-from ..engine.db.ops_postgresql import create_index_without_queueing
-from ..engine.db_utils import acquire_with_retry
+from .._text_search import text_search_index_name
+from .._vector_index import (
+    index_type_keyword,
+    index_using_clause,
+    should_defer_index_creation,
+    uses_per_bank_vector_indexes,
+)
+from ..config import HindsightConfig, StaticConfigProxy, get_config
+from ..engine.db.ops_postgresql import create_index_without_queueing, pg_search_vector_expr
+from ..engine.db_utils import acquire_with_retry, escape_like
 from ..engine.retain import timing as _timing
 from ..engine.schema import fq_table
 from ..engine.search.tags import TagGroup, TagsMatch, build_tag_groups_where_clause, build_tags_where_clause
+from ..engine.sql.postgresql import page_bm25_arm
 from ..schema_context import get_current_schema
 
 logger = logging.getLogger(__name__)
@@ -31,6 +40,23 @@ logger = logging.getLogger(__name__)
 # pgvector indexes `vector` up to 2000 dimensions and `halfvec` up to 4000.
 _VECTOR_INDEX_MAX = 2000
 _HALFVEC_INDEX_MAX = 4000
+
+
+def _search_vector_sql(text_sql: str) -> str | None:
+    """What a passage's ``search_vector`` is written as on the configured text-search backend: see
+    ``kb_search_vector_sql``."""
+    return kb_search_vector_sql(get_config(), text_sql)
+
+
+def kb_search_vector_sql(config: HindsightConfig | StaticConfigProxy, text_sql: str) -> str | None:
+    """What a passage's ``search_vector`` is written as on ``config``'s text-search backend, or None
+    where nothing is written: pg_textsearch and pgroonga index ``text`` itself, and pg_search's column
+    is generated (``migrations._add_single_text_search_column``). Native stays the plain ``simple``
+    words it always was; vchord tokenizes as the memory tables do. ``hindsight-admin
+    repair-knowledge-bank`` fills a rebuilt column with it too."""
+    if config.text_search_extension == "native":
+        return f"to_tsvector('simple', coalesce({text_sql}, ''))"
+    return pg_search_vector_expr(config, text_col=text_sql, context_col=None, signals_col=None, native_inline=False)
 
 
 Modality = Literal["text", "image", "audio", "video"]
@@ -81,6 +107,8 @@ class KnowledgePassage:
     media_key: str | None = None
     embedding: list[float] | None = None
     extra_vectors: list[RoleVector] = field(default_factory=list)
+    #: Passages of one document with the same ``view_of`` are views of one thing (``OutputPassage.view_of``).
+    view_of: str | None = None
 
 
 @dataclass
@@ -92,7 +120,8 @@ class StatusUpdate:
     #: the status of the newer one that replaced it meanwhile. None updates whatever is stored.
     storage_key: str | None = None
     #: Forget the document's file (its storage key becomes NULL): a file that failed for good holds nothing
-    #: to search, and kept, it would sit in storage that nothing accounts for. The caller deletes the file
+    #: to search, and kept, it would sit in storage that nothing accounts for. Also set with ``ready``, for a
+    #: document whose ingest extension keeps only its passages. The caller deletes the file
     #: of each document ``set_statuses`` returns.
     drop_file: bool = False
 
@@ -195,7 +224,8 @@ ArmName = Literal["vector", "extra_vectors", "keyword", "document"]
 class ArmHit:
     document_id: str
     index: int
-    #: Cosine similarity for the vector searches, ts_rank_cd for the keyword one.
+    #: Cosine similarity for the vector searches; for the keyword one, ts_rank_cd on the native text
+    #: search, the rank score 1 / (60 + rank) on any other backend.
     score: float
 
 
@@ -394,6 +424,7 @@ def _passage(row: Any) -> KnowledgePassage:
         start_ms=row["start_ms"],
         end_ms=row["end_ms"],
         media_key=row["media_key"],
+        view_of=row["view_of"],
     )
 
 
@@ -401,7 +432,7 @@ _DOC_COLUMNS = (
     "document_id, filename, content_type, media_type, size_bytes, storage_key, content_hash, status, error, "
     "passage_count, tags, created_at, updated_at, source_document_id, content_tokens"
 )
-_PASSAGE_COLUMNS = "idx, modality, text, page, start_ms, end_ms, media_key"
+_PASSAGE_COLUMNS = "idx, modality, text, page, start_ms, end_ms, media_key, view_of"
 #: The extra vectors that find candidates (and so sit in the HNSW index); the rest only rescore them.
 RESCORE_ONLY_ROLES = ("sentence",)
 #: How many of the best pages so far are rescored with their sentence vectors (stage 3 of ``search``).
@@ -413,6 +444,8 @@ CANDIDATE_POOL_CAP = 300
 CANDIDATE_ROLES_SQL = "role NOT IN (" + ", ".join(f"'{r}'" for r in RESCORE_ONLY_ROLES) + ")"
 #: Each table's per-bank index names start with these; none of its other indexes do.
 _BANK_INDEX_PREFIX = {"kb_passages": "idx_kbp_emb_", "kb_passage_vectors": "idx_kbv_emb_"}
+#: Each table's one vector index on a backend without per-bank ones (ScaNN).
+_TABLE_INDEX = {"kb_passages": "idx_kb_passages_embedding", "kb_passage_vectors": "idx_kb_passage_vectors_embedding"}
 
 
 def _bank_index(table_name: str, bank_id: str) -> str:
@@ -434,11 +467,12 @@ class PostgresKnowledgeStore(KnowledgeStore):
         schema = get_current_schema() or "public"
         if self._ready.get(schema) == dimension:
             return
+        # Set first: the index reconcile below builds indexes for this size.
+        self._dimension = dimension
         async with acquire_with_retry(await self._pool()) as conn:
             for table in ("kb_passages", "kb_passage_vectors"):
                 await self._pin_dimension(conn, schema, table, dimension)
         self._ready[schema] = dimension
-        self._dimension = dimension
 
     async def _pin_dimension(self, conn: Any, schema: str, table_name: str, dimension: int) -> None:
         passages = fq_table(table_name)
@@ -467,7 +501,8 @@ class PostgresKnowledgeStore(KnowledgeStore):
                         f"dimensions (HINDSIGHT_API_KB_EMBEDDINGS_DIMENSIONS) or delete the knowledge "
                         f"banks and write them again."
                     )
-                # The halfvec indexes cast to the old size; they are rebuilt below at the new one.
+                # The halfvec indexes cast to the old size; _reconcile_vector_indexes below builds the
+                # banks' (all empty) back at the new one.
                 for name in await conn.fetch(
                     "SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 AND indexname LIKE $3",
                     schema,
@@ -477,11 +512,86 @@ class PostgresKnowledgeStore(KnowledgeStore):
                     await conn.execute(f"DROP INDEX IF EXISTS {fq_table(name['indexname'])}")
                 await conn.execute(f"ALTER TABLE {passages} ALTER COLUMN embedding TYPE vector({dimension})")
                 self._dimension = dimension
-                # The banks, all empty, get their index back at the new size.
-                for row in await conn.fetch(f"SELECT bank_id FROM {fq_table('banks')} WHERE kind = 'knowledge'"):
+            await self._reconcile_vector_indexes(conn, schema, table_name)
+
+    async def _reconcile_vector_indexes(self, conn: Any, schema: str, table_name: str) -> None:
+        """Bring the table's vector indexes to the configured ``HINDSIGHT_API_VECTOR_EXTENSION``: the
+        knowledge-bank half of ``migrations.ensure_vector_extension``, run once per process and schema
+        under ``_pin_dimension``'s table lock, or by ``build_vector_indexes`` (``hindsight-admin
+        repair-knowledge-bank``) with the server stopped. Every backend but ScaNN gets one index per bank (HNSW,
+        DiskANN, vchordrq); ScaNN gets one for the table, as memory_units does, and only past the rows
+        AlloyDB needs to build it (until then search scans exactly). An index of another type — the
+        backend changed — is dropped and the banks' are built again; only on empty tables, as startup
+        (``migrations.ensure_vector_extension``) refuses the switch over stored passages unless
+        ``hindsight-admin repair-knowledge-bank`` dropped them first. A bank missing its index gets it
+        back. On an unchanged backend this is one catalog read and one read of the banks."""
+        ext = get_config().vector_extension
+        per_bank = uses_per_bank_vector_indexes(ext)
+        table_index = _TABLE_INDEX[table_name]
+        rows = await conn.fetch(
+            "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 "
+            "AND (indexname LIKE $3 OR indexname = $4)",
+            schema,
+            table_name,
+            f"{_BANK_INDEX_PREFIX[table_name]}%",
+            table_index,
+        )
+        kind = f" USING {index_type_keyword(ext)} "
+        stale = [
+            r["indexname"] for r in rows if kind not in r["indexdef"] or (r["indexname"] == table_index) == per_bank
+        ]
+        for name in stale:
+            logger.info(f"Dropping knowledge vector index {name}: not a {ext} index")
+            await conn.execute(f"DROP INDEX IF EXISTS {fq_table(name)}")
+        if per_bank:
+            if self._index_using() is None:
+                return  # this size cannot be indexed; search scans (_index_using says so)
+            # Every bank without its index gets it: the ones just dropped, and the ones
+            # `hindsight-admin repair-knowledge-bank` dropped (#7264).
+            kept = {r["indexname"] for r in rows} - set(stale)
+            for row in await conn.fetch(f"SELECT bank_id FROM {fq_table('banks')} WHERE kind = 'knowledge'"):
+                if _bank_index(table_name, row["bank_id"]) not in kept:
                     await self._create_bank_index(conn, table_name, row["bank_id"])
+            return
+        if any(r["indexname"] == table_index for r in rows) and table_index not in stale:
+            return
+        count = await conn.fetchval(f"SELECT COUNT(*) FROM {fq_table(table_name)}")
+        if should_defer_index_creation(ext, count):
+            return
+        where = f" WHERE {CANDIDATE_ROLES_SQL}" if table_name == "kb_passage_vectors" else ""
+        await create_index_without_queueing(
+            conn,
+            f"CREATE INDEX IF NOT EXISTS {table_index} ON {fq_table(table_name)} {index_using_clause(ext)}{where}",
+        )
+
+    async def build_vector_indexes(self, conn: Any, schema: str) -> None:
+        """Build every knowledge bank's missing vector index on the configured backend, now: what the
+        first use of knowledge banks would otherwise do under the table lock. ``hindsight-admin
+        repair-knowledge-bank`` runs it with the server stopped. A table not created yet, or not
+        pinned to a dimension (nothing ever embedded), has nothing to build."""
+        for table_name in _BANK_INDEX_PREFIX:
+            dimension = await conn.fetchval(
+                """
+                SELECT a.atttypmod FROM pg_attribute a
+                JOIN pg_class c ON a.attrelid = c.oid JOIN pg_namespace n ON c.relnamespace = n.oid
+                WHERE n.nspname = $1 AND c.relname = $2 AND a.attname = 'embedding'
+                """,
+                schema,
+                table_name,
+            )
+            if dimension is None or dimension < 1:
+                continue
+            self._dimension = dimension
+            async with conn.transaction():
+                await self._reconcile_vector_indexes(conn, schema, table_name)
 
     def _index_using(self) -> str | None:
+        ext = get_config().vector_extension
+        if not uses_per_bank_vector_indexes(ext):
+            return None  # ScaNN: one index for the table (_reconcile_vector_indexes), none per bank
+        if ext != "pgvector":
+            # DiskANN and vchordrq index past pgvector's HNSW limits, so no halfvec cast is needed.
+            return index_using_clause(ext).removeprefix("USING ")
         dimension = self._dimension
         if dimension <= _VECTOR_INDEX_MAX:
             return "hnsw (embedding vector_cosine_ops)"
@@ -523,7 +633,7 @@ class PostgresKnowledgeStore(KnowledgeStore):
 
     def _distance(self, placeholder: str, alias: str = "p") -> str:
         dimension = self._dimension
-        if _VECTOR_INDEX_MAX < dimension <= _HALFVEC_INDEX_MAX:
+        if get_config().vector_extension == "pgvector" and _VECTOR_INDEX_MAX < dimension <= _HALFVEC_INDEX_MAX:
             # Same expression as the index, or the planner cannot use it.
             return f"({alias}.embedding::halfvec({dimension}) <=> {placeholder}::halfvec({dimension}))"
         return f"({alias}.embedding <=> {placeholder}::vector)"
@@ -615,8 +725,9 @@ class PostgresKnowledgeStore(KnowledgeStore):
         params: list[Any] = [bank_id]
         where = "bank_id = $1"
         if query:
-            params.append(f"%{query}%")
-            where += f" AND (document_id ILIKE ${len(params)} OR filename ILIKE ${len(params)})"  # fmt: skip
+            params.append(f"%{escape_like(query)}%")
+            like = f"ILIKE ${len(params)} ESCAPE '!'"
+            where += f" AND (document_id {like} OR filename {like})"
         if status:
             params.append(status)
             where += f" AND status = ${len(params)}"
@@ -724,16 +835,18 @@ class PostgresKnowledgeStore(KnowledgeStore):
                 p.end_ms,
                 p.media_key,
                 p.embedding,
+                p.view_of,
             )
             for i in items
             for p in i.passages
         ]
         if rows:
-            columns = "bank_id, document_id, idx, modality, text, page, start_ms, end_ms, media_key, embedding"
-            values = "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10::real[]::vector"
-            if keyword_index:
+            columns = "bank_id, document_id, idx, modality, text, page, start_ms, end_ms, media_key, embedding, view_of"
+            values = "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10::real[]::vector, $11"
+            search_vector = _search_vector_sql("$5") if keyword_index else None
+            if search_vector:
                 columns += ", search_vector"
-                values += ", to_tsvector('simple', coalesce($5, ''))"
+                values += f", {search_vector}"
             for chunk in _chunks(rows):
                 await conn.executemany(f"INSERT INTO {table} ({columns}) VALUES ({values})", chunk)
         extras = [
@@ -802,15 +915,18 @@ class PostgresKnowledgeStore(KnowledgeStore):
                 # then whatever is left staged for these documents is dropped.
                 with_staged = [i for i in items if i.staged]
                 moved: list[Any] = []
+                search_vector = _search_vector_sql("s.text")
+                search_column = ", search_vector" if search_vector else ""
+                search_value = f", {search_vector}" if search_vector else ""
                 # In windows of passage numbers, each one statement inside the command timeout: moved in
                 # one, a big spreadsheet's thousands (indexed for keywords as they go) ran past it.
                 for lo in range(0, max((i.staged for i in with_staged), default=0), _MOVE_WINDOW):
                     moved += await conn.fetch(
                         f"""
                         INSERT INTO {table} (bank_id, document_id, idx, modality, text, page, start_ms, end_ms,
-                            media_key, embedding, search_vector)
+                            media_key, embedding, view_of{search_column})
                         SELECT s.bank_id, s.document_id, s.idx, s.modality, s.text, s.page, s.start_ms, s.end_ms,
-                            s.media_key, s.embedding, to_tsvector('simple', coalesce(s.text, ''))
+                            s.media_key, s.embedding, s.view_of{search_value}
                         FROM {staged_table} s
                         JOIN unnest($2::text[], $3::int[]) AS u(document_id, staged)
                           ON s.document_id = u.document_id AND s.idx < u.staged
@@ -1009,6 +1125,12 @@ class PostgresKnowledgeStore(KnowledgeStore):
         # The bank's own row: no row back means it is not a knowledge bank (KnowledgeBankNotFound).
         ctes = [f"bank AS (SELECT 1 AS found FROM {fq_table('banks')} WHERE bank_id = $2 AND kind = 'knowledge')"]
         keywords = bool(query_text) and keyword_weight > 0
+        config = get_config()
+        # Another text-search backend (HINDSIGHT_API_TEXT_SEARCH_EXTENSION) finds the keyword candidates
+        # with its own BM25 index instead (the arm added after the native one below); native keeps the
+        # IDF-weighted words.
+        backend_keywords = keywords and config.text_search_extension != "native"
+        keywords = keywords and not backend_keywords
         if keywords:
             # The words that take part in keyword search, each with its BM25 IDF in this bank:
             # ln(1 + (N - df + 0.5) / (df + 0.5)) over the bank's passages, so rare words (names, codes)
@@ -1026,22 +1148,12 @@ class PostgresKnowledgeStore(KnowledgeStore):
             # the bank. Each df stops at _DF_CAP matches, so the GIN count of a common word stays bounded.
             # This was worked out in Python between two statements; here it is part of the search's own.
             params.append(query_text)
-            ctes += [
-                f"n AS (SELECT coalesce(sum(passage_count), 0)::float8 AS n FROM {docs} WHERE bank_id = $2)",
-                f"""df AS (
-                    SELECT w.w, df.df
-                    FROM (SELECT DISTINCT unnest(tsvector_to_array(to_tsvector('simple', ${len(params)}))) AS w) w,
-                      LATERAL (SELECT count(*)::float8 AS df FROM (
-                               SELECT 1 FROM {passages} x
-                               WHERE x.bank_id = $2 AND x.search_vector @@ to_tsquery('simple', quote_literal(w.w))
-                               LIMIT {_DF_CAP}) m) df
-                    WHERE df.df > 0)""",
-                "idf AS (SELECT df.w, ln(1 + greatest(n.n - df.df, 0) / (df.df + 0.5) + 0.5 / (df.df + 0.5)) AS idf"
-                " FROM df, n)",
-                f"terms AS (SELECT w, idf FROM idf WHERE idf >= least({KEYWORD_IDF_SHARE} * (SELECT max(idf) FROM idf), "
-                f"{KEYWORD_IDF_FLOOR}))",
-                "tq AS (SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) AS q FROM terms)",
-            ]
+            ctes += idf_term_ctes(
+                table=passages,
+                bank_param="$2",
+                query_param=f"${len(params)}",
+                n_sql=f"SELECT coalesce(sum(passage_count), 0)::float8 FROM {docs} WHERE bank_id = $2",
+            )
 
         def nearest(table: str) -> str:
             roles = f" AND {CANDIDATE_ROLES_SQL.replace('role', 'x.role')}" if table == "kb_passage_vectors" else ""
@@ -1070,6 +1182,30 @@ class PostgresKnowledgeStore(KnowledgeStore):
                 WHERE x.bank_id = $2{where} AND x.search_vector @@ (SELECT q FROM tq)
                 ORDER BY ts_rank_cd(x.search_vector, (SELECT q FROM tq)) DESC LIMIT {pool}
             """)
+        if backend_keywords:
+            # The memory banks' own BM25 clauses (page_bm25_arm), aimed at idx_kb_passages_search. Each
+            # backend's score is on its own scale, so the arm scores by rank, on the RRF curve (k=60) the
+            # page search uses; fuse_keyword then min-max scales it like the native IDF sum.
+            params.append(query_text)
+            bm25 = page_bm25_arm(
+                config.text_search_extension,
+                table_alias="x",
+                text_param=f"${len(params)}",
+                pg_search_function_schema=config.text_search_extension_pg_search_function_schema,
+                pg_search_tokenizer=config.text_search_extension_pg_search_tokenizer,
+                max_query_terms=config.bm25_max_query_terms,
+                pgroonga_max_query_matches=config.text_search_extension_pgroonga_max_query_matches,
+                table="kb_passages",
+                index_name=fq_table(text_search_index_name("kb_passages")),
+            )
+            arms.append(f"""
+                SELECT x.document_id, x.idx, 'keyword' AS arm,
+                       (1.0 / (60 + ROW_NUMBER() OVER (ORDER BY {bm25.order_by})))::float8 AS arm_score
+                FROM {passages} x
+                {join_docs}
+                WHERE x.bank_id = $2{where} {bm25.match_filter}
+                ORDER BY {bm25.order_by} LIMIT {pool}
+            """)
         # Every text passage of the EXPAND_DOCUMENTS documents the vector searches rank best joins the
         # candidates. A question about one part of a long document ("in the merger of X and Y, what is
         # the termination fee?") finds the document by its cover, parties or contents, while the passage
@@ -1094,6 +1230,10 @@ class PostgresKnowledgeStore(KnowledgeStore):
             "(SELECT coalesce(sum(t.idf), 0) FROM terms t "
             "WHERE p.search_vector @@ to_tsquery('simple', quote_literal(t.w)))"
             if keywords
+            # A backend's keyword score is the candidate's rank score in the keyword arm; 0 outside it.
+            else "coalesce((SELECT max(k.arm_score) FROM found_arms k WHERE k.arm = 'keyword' "
+            "AND k.document_id = p.document_id AND k.idx = p.idx), 0)"
+            if backend_keywords
             else "0"
         )
         ctes.append(f"""scored AS (
@@ -1233,9 +1373,9 @@ class PostgresKnowledgeStore(KnowledgeStore):
 
     async def list_tags(self, bank_id: str, *, pattern: str | None, limit: int, offset: int) -> TagPage:
         # The same anchored ILIKE as memory-bank tag listing (engine/memories/pg/reads.py list_tags).
-        like = pattern.replace("*", "%") if pattern else None
+        like = escape_like(pattern).replace("*", "%") if pattern else None
         tags = f"SELECT unnest(tags) AS tag FROM {fq_table('kb_documents')} WHERE bank_id = $1"
-        match = "($2::text IS NULL OR tag ILIKE $2)"
+        match = "($2::text IS NULL OR tag ILIKE $2 ESCAPE '!')"
         async with acquire_with_retry(await self._pool()) as conn:
             total = await conn.fetchval(f"SELECT COUNT(DISTINCT tag) FROM ({tags}) t WHERE {match}", bank_id, like)
             rows = await conn.fetch(
@@ -1371,6 +1511,30 @@ EXPAND_DOCUMENTS = 3
 EXPAND_PASSAGES_CAP = 3000
 #: Where a query word's document frequency stops being counted (see the IDF in ``search``).
 _DF_CAP = 50_000
+
+
+def idf_term_ctes(*, table: str, bank_param: str, query_param: str, n_sql: str) -> list[str]:
+    """The CTEs that weight a query's plain words by their BM25 IDF in one bank (see the comment in
+    ``PostgresKnowledgeStore.search``): ``n`` (rows in the bank, from ``n_sql``), ``df``, ``idf``,
+    ``terms`` (the words rare enough to take part, with their IDF) and ``tq`` (them as one OR tsquery,
+    NULL when none is). ``table`` has ``bank_id`` and a 'simple' ``search_vector``. Shared by the
+    knowledge passages and the session turns (engine/sessions/turns.py)."""
+    return [
+        f"n AS (SELECT ({n_sql}) AS n)",
+        f"""df AS (
+            SELECT w.w, df.df
+            FROM (SELECT DISTINCT unnest(tsvector_to_array(to_tsvector('simple', {query_param})))) AS w(w),
+              LATERAL (SELECT count(*)::float8 AS df FROM (
+                       SELECT 1 FROM {table} x
+                       WHERE x.bank_id = {bank_param} AND x.search_vector @@ to_tsquery('simple', quote_literal(w.w))
+                       LIMIT {_DF_CAP}) m) df
+            WHERE df.df > 0)""",
+        "idf AS (SELECT df.w, ln(1 + greatest(n.n - df.df, 0) / (df.df + 0.5) + 0.5 / (df.df + 0.5)) AS idf"
+        " FROM df, n)",
+        f"terms AS (SELECT w, idf FROM idf WHERE idf >= least({KEYWORD_IDF_SHARE} * (SELECT max(idf) FROM idf), "
+        f"{KEYWORD_IDF_FLOOR}))",
+        "tq AS (SELECT to_tsquery('simple', string_agg(quote_literal(w), ' | ')) AS q FROM terms)",
+    ]
 
 
 def fuse_keyword(dense: list[float], keyword: list[float], weight: float, has_text: list[bool]) -> list[float]:

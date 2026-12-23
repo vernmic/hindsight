@@ -12,11 +12,14 @@ each one runs inside whatever transaction the caller already holds; none of them
 acquires a connection of its own.
 
 **Cursor semantics.** ``scan_memories``'s ``page_token`` is opaque to callers, and
-for Postgres it is simply a *numeric offset rendered as a decimal string* against
-the scan's fixed ``ORDER BY created_at, id``. An empty token means "start at the
-beginning", and an empty token comes back once the walk is exhausted (i.e. the
-final short page). An offset cursor is a position rather than a snapshot — exactly
-the guarantee :class:`~hindsight_api.engine.memories.base.ScanPage` documents:
+here it is a *keyset* — ``<created_at iso>|<id>`` of the last row returned — against
+the scan's fixed ``ORDER BY created_at, id``. Each page seeks past that row instead
+of counting rows from the start, so a full walk is linear rather than quadratic, and
+a row deleted behind the cursor no longer shifts the next page onto a row it skips.
+An empty token means "start at the beginning", and an empty token comes back once
+the walk is exhausted (i.e. the final short page). A keyset cursor is still a
+position rather than a snapshot — exactly the guarantee
+:class:`~hindsight_api.engine.memories.base.ScanPage` documents:
 rows written or deleted mid-walk can shift later pages, so a scan is
 eventually-complete browsing rather than a consistent iterator. ``skip`` is applied
 *on top of* the decoded cursor, so a caller that pages with both should pass
@@ -26,12 +29,14 @@ eventually-complete browsing rather than a consistent iterator. ``skip`` is appl
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ...db_utils import escape_like
 from ...search.tags import (
     TagGroup,
     TagsMatch,
@@ -41,6 +46,8 @@ from ...search.tags import (
     tag_clause_is_index_only,
 )
 from ..base import MemoryScopeWatermark, ScanPage, StoredMemory
+
+logger = logging.getLogger(__name__)
 
 # The `memory_units` projection every read here shares. Superset of the by-id
 # SELECT the recall source-facts path used (text/fact_type/context/timestamps/
@@ -52,8 +59,8 @@ _MEMORY_COLUMNS = """
     created_at, updated_at, source_memory_ids, consolidated_at, observation_scopes
 """
 
-# The scan's order. Fixed (created_at, id) like the export loader's, because an
-# offset cursor is only meaningful against a total order.
+# The scan's order. Fixed (created_at, id) like the export loader's, because a
+# keyset cursor is only meaningful against a total order.
 _SCAN_ORDER = "ORDER BY created_at, id"
 
 
@@ -133,15 +140,27 @@ def _stored_from_row(row: Any) -> StoredMemory:
     )
 
 
-def _decode_page_token(page_token: str) -> int:
-    """Decode the offset cursor. Empty, malformed or negative all mean "start"."""
+@dataclass(frozen=True)
+class _ScanCursor:
+    """The last row a scan page returned: where the next page starts after."""
+
+    created_at: datetime
+    unit_id: uuid.UUID
+
+
+def _encode_page_token(created_at: datetime, unit_id: uuid.UUID | str) -> str:
+    return f"{created_at.isoformat()}|{unit_id}"
+
+
+def _decode_page_token(page_token: str) -> _ScanCursor | None:
+    """Decode the keyset cursor. Empty or malformed both mean "start"."""
     if not page_token:
-        return 0
+        return None
     try:
-        offset = int(page_token)
-    except (TypeError, ValueError):
-        return 0
-    return offset if offset > 0 else 0
+        created_at, unit_id = page_token.split("|", 1)
+        return _ScanCursor(created_at=datetime.fromisoformat(created_at), unit_id=uuid.UUID(unit_id))
+    except ValueError:
+        return None
 
 
 async def get_memories(
@@ -211,7 +230,7 @@ async def scan_memories(
 ) -> ScanPage:
     """Page through stored memories. A full walk — for browsing and export only.
 
-    See the module docstring for the ``page_token`` (offset) cursor semantics.
+    See the module docstring for the ``page_token`` (keyset) cursor semantics.
     """
     if limit is None or limit <= 0:
         return ScanPage()
@@ -248,7 +267,15 @@ async def scan_memories(
     group_params = built.params
     params.extend(group_params)
 
-    offset = _decode_page_token(page_token) + max(int(skip or 0), 0)
+    # Seek past the last row returned. Spelled out rather than as a row comparison
+    # `(created_at, id) > (...)` because Oracle runs this same statement and has none.
+    cursor = _decode_page_token(page_token)
+    if cursor is not None:
+        params.extend([cursor.created_at, cursor.unit_id])
+        at, uid = len(params) - 1, len(params)
+        where.append(f"(created_at > ${at} OR (created_at = ${at} AND id > ${uid}))")
+
+    offset = max(int(skip or 0), 0)
     params.append(limit)
     limit_idx = len(params)
     params.append(offset)
@@ -274,7 +301,7 @@ async def scan_memories(
             memory.semantic_edges = edges.get(memory.unit_id, [])
 
     # A short page means the walk is exhausted, so the cursor goes empty.
-    next_token = str(offset + len(rows)) if len(rows) == limit else ""
+    next_token = _encode_page_token(rows[-1]["created_at"], rows[-1]["id"]) if len(rows) == limit else ""
     return ScanPage(memories=memories, next_page_token=next_token)
 
 
@@ -322,9 +349,9 @@ async def list_tags(
     params: list[Any] = [bank_id]
     pattern_clause = ""
     if pattern:
-        # '*' is the wildcard, matched case-insensitively — same anchored ILIKE semantics as before.
-        params.append(pattern.replace("*", "%"))
-        pattern_clause = f"AND {tag_col} ILIKE $2"
+        # '*' is the only wildcard, matched case-insensitively; '%' and '_' match themselves.
+        params.append(escape_like(pattern).replace("*", "%"))
+        pattern_clause = f"AND {tag_col} ILIKE $2 ESCAPE '!'"
     # A caller's forced tag scope: only memories it admits contribute tags or counts.
     groups = build_tag_groups_where_clause(tag_groups, len(params) + 1, table_alias=bank_prefix)
     params.extend(groups.params)
@@ -490,16 +517,47 @@ async def mark_consolidated(
         return
     column = "consolidation_failed_at" if failed else "consolidated_at"
     guard = "" if when is not None else " AND fact_type IN ('experience', 'world')"
+    # A fact that consolidates (or is requeued) starts its outage count over.
+    reset = "" if failed else ", consolidation_outage_failures = NULL, consolidation_outage_at = NULL"
     await conn.execute(
         f"""
         UPDATE {fq_table("memory_units")}
-        SET {column} = $1
+        SET {column} = $1{reset}
         WHERE bank_id = $2 AND id = ANY($3::uuid[]){guard}
         """,
         when,
         bank_id,
         ids,
     )
+
+
+async def record_consolidation_outage(
+    *, conn, fq_table: Callable[[str], str], bank_id: str, unit_id: str, now: datetime, min_interval: timedelta
+) -> int:
+    """Count a consolidation run a provider outage stopped on this memory; return the total.
+
+    Counted at most once per ``min_interval``: a run inside it returns the count unchanged.
+    Bookkeeping like ``mark_consolidated``: ``updated_at`` stays put.
+    """
+    count = await conn.fetchval(
+        f"""
+        UPDATE {fq_table("memory_units")}
+        SET consolidation_outage_failures = CASE
+                WHEN consolidation_outage_at IS NULL OR consolidation_outage_at <= $3
+                THEN COALESCE(consolidation_outage_failures, 0) + 1
+                ELSE COALESCE(consolidation_outage_failures, 0) END,
+            consolidation_outage_at = CASE
+                WHEN consolidation_outage_at IS NULL OR consolidation_outage_at <= $3
+                THEN CAST($4 AS TIMESTAMP WITH TIME ZONE) ELSE consolidation_outage_at END
+        WHERE bank_id = $1 AND id = $2
+        RETURNING consolidation_outage_failures
+        """,
+        bank_id,
+        _as_uuids([unit_id])[0],
+        now - min_interval,
+        now,
+    )
+    return int(count or 0)
 
 
 async def any_memory_updated_since(
@@ -641,6 +699,52 @@ async def newest_memory_updated_at(
         f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE {scope.sql}",
         *scope.params,
     )
+
+
+_open_writes_warned = False
+
+
+async def open_writes_floor(*, conn) -> datetime | None:
+    """A time every write this refresh cannot see yet is stamped at or after, or None.
+
+    ``updated_at`` is the writing transaction's start (``now()``), but a row only
+    becomes visible at COMMIT. Two writers can commit out of order: A starts, B
+    starts and commits, a refresh sees B and saves B's time as its watermark, then
+    A commits with an *older* time and sits below the watermark forever (#7477).
+
+    Read before the scope's ``MAX(updated_at)``, this answers the smallest of this
+    statement's start and the start of every transaction in this database that is
+    still open and has written something (``backend_xid``). A write the max misses
+    was either open here — so it started at or after the oldest open one — or
+    started after this statement. A watermark kept strictly below the answer never
+    skips it.
+
+    PostgreSQL only; Oracle has no ``pg_stat_activity`` and keeps the plain
+    newest-seen watermark. Anything wrong with ``pg_stat_activity`` (no access,
+    a proxy that blocks it, hidden columns for other roles' sessions) must not fail
+    the refresh: an error answers None, which is the old behaviour, and a hidden
+    session simply does not lower the floor. Run it outside a transaction, so an
+    error here cannot abort the caller's.
+    """
+    global _open_writes_warned
+    if getattr(conn, "backend_type", "postgresql") != "postgresql":
+        return None
+    try:
+        # LEAST ignores the NULL MIN of "no open writer". Our own session is left out:
+        # its own uncommitted writes, if any, are visible to the max anyway.
+        return await conn.fetchval(
+            "SELECT LEAST(statement_timestamp(), ("
+            "SELECT MIN(xact_start) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND backend_xid IS NOT NULL AND pid <> pg_backend_pid()))"
+        )
+    except Exception as e:
+        # Warn once per process: a server that refuses this refuses it every refresh.
+        if not _open_writes_warned:
+            _open_writes_warned = True
+            logger.warning(f"Cannot read pg_stat_activity, refresh watermark is not held back for open writes: {e}")
+        else:
+            logger.debug(f"pg_stat_activity read failed: {e}")
+        return None
 
 
 async def memories_updated_between(

@@ -63,6 +63,16 @@ def _words(max_request_tokens: int = 1_000) -> decision_rerank_interface.Decisio
     )
 
 
+def test_listwise_requests_hold_at_most_max_questions_candidates():
+    """An endpoint capped at 64 questions (Clef, #7355) gets runs of at most 64, in order."""
+    capped = decision_rerank_interface.DecisionRerank(
+        count=lambda t: len(t.split()), truncate=lambda t, n: t, max_request_tokens=None, max_questions=64
+    )
+    requests = capped.requests("q", [f"doc {i}" for i in range(130)])
+    assert [len(request.slots) for request in requests] == [64, 64, 2]
+    assert [slot for request in requests for slot in request.slots] == list(range(130))
+
+
 def test_a_query_picture_goes_in_the_question_and_without_one_the_question_is_unchanged():
     words = _words()
     (plain,) = words.requests("q", ["a"])
@@ -144,3 +154,16 @@ def test_dedup_asks_alike_pairs_best_ranked_first_up_to_the_cap():
     many = [f"memory {n}" for n in range(20)]
     many_scores = words.scores([1.0 - n / 100 for n in range(20)])
     assert len(words.repeat_questions(many, many_scores)) == decision_rerank_interface.MAX_REPEAT_PAIRS
+
+
+def test_an_endpoint_that_fits_requests_gets_every_text_whole():
+    """#6555: with no window set (Hindsight Inference fits requests itself) nothing is cut."""
+    rerank = decision_rerank_interface.DecisionRerank(
+        count=len, truncate=lambda text, n: text[:n], max_request_tokens=None
+    )
+    long = "x" * 100_000
+
+    assert rerank.capped(long, 10) == long
+    assert rerank.state(long).endswith(long)
+    assert [q.memory for q in rerank.questions([long])] == [long]
+    assert rerank.split("m", "s", {f"q{i}": {"text": long} for i in range(3)}) == [["q0", "q1", "q2"]]

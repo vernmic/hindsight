@@ -34,7 +34,7 @@ from hindsight_api.engine.llm_interface import (
     ProviderContentPolicyError,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
-from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences, record_retried_attempt
+from hindsight_api.engine.providers.openai_compatible_llm import parse_json_reply, record_retried_attempt
 from hindsight_api.engine.response_models import (
     LLMCallResult,
     TokenUsage,
@@ -225,14 +225,6 @@ def _messages_to_prompt(messages: list[dict[str, Any]]) -> str:
     return "\n\n".join(parts)
 
 
-def _extract_json(text: str) -> Any:
-    """Parse JSON out of a free-form reply, tolerating markdown fences and prose."""
-    # The shared helper finds fences by line and falls back to the outermost JSON
-    # span. The non-greedy ```(.*?)``` regex used here before cut the payload at a
-    # ``` inside a JSON string value (#4819).
-    return json.loads(_strip_code_fences(text.strip()))
-
-
 class CursorLLM(LLMInterface):
     """LLM provider backed by a Cursor subscription via the ``cursor-agent`` CLI."""
 
@@ -406,7 +398,7 @@ class CursorLLM(LLMInterface):
             schema = provider_json_schema(response_format)
             prompt += (
                 "\n\nYou must respond with valid JSON matching this schema:\n"
-                f"{json.dumps(schema, indent=2, ensure_ascii=False)}\n\n"
+                f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}\n\n"
                 "Respond with ONLY the JSON, no markdown formatting."
             )
 
@@ -425,17 +417,27 @@ class CursorLLM(LLMInterface):
                     result: Any = text
                 else:
                     try:
-                        data = _extract_json(text)
+                        # The shared helper finds fences by line (#4819) and repairs a small slip
+                        # rather than paying for a retry (#7231). The CLI hands back only a finished
+                        # turn, so there is no cut-off reply to keep away from the repair.
+                        result = parse_json_reply(text, response_format, skip_validation=skip_validation)
                     except json.JSONDecodeError as e:
                         logger.warning(
                             f"{self.provider} JSON parse error (attempt {attempt + 1}/{max_retries + 1}): {e}"
                         )
                         if attempt < max_retries:
+                            record_retried_attempt(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                messages=messages,
+                                error=e,
+                                started=attempt_started,
+                            )
                             last_exception = e
                             await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                             continue
                         raise
-                    result = data if skip_validation else response_format.model_validate(data)
 
                 self._record(scope, start, messages, result, in_tok, out_tok)
                 return LLMCallResult(

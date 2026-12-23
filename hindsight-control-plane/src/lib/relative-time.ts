@@ -24,6 +24,17 @@ export function formatRelativeTime(dateStr: string): string {
   return new Intl.RelativeTimeFormat("en", { numeric: "auto" }).format(-Math.round(value), unit);
 }
 
+/**
+ * `YYYY-MM-DD` for the viewer's own calendar day.
+ *
+ * `toISOString().slice(0, 10)` gives the UTC day instead, so east or west of UTC
+ * a timestamp near midnight lands on a different date than every other view shows.
+ */
+export function formatLocalDate(t: number | Date): string {
+  const d = new Date(t);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 export function formatAbsoluteDateTime(dateStr: string): string {
   const date = new Date(dateStr);
   return `${date.toLocaleDateString("en-US", {
@@ -68,4 +79,27 @@ export function formatWatermark(dateStr: string): string {
     month: "short",
     year: "numeric",
   });
+}
+
+/** A duration for a table cell: `850ms`, `12.4s`, `3m 05s`, `2h 07m`. */
+export function formatDurationMs(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const secs = Math.floor(ms / 1000);
+  if (secs < 3600) return `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, "0")}s`;
+  return `${Math.floor(secs / 3600)}h ${String(Math.floor((secs % 3600) / 60)).padStart(2, "0")}m`;
+}
+
+/**
+ * How long an operation has run: start to end, or start to `nowMs` while it still runs, so
+ * a running operation counts up. Null before a worker has picked it up.
+ */
+export function operationDurationMs(
+  startedAt: string | null | undefined,
+  endedAt: string | null | undefined,
+  nowMs: number
+): number | null {
+  if (!startedAt) return null;
+  const end = endedAt ? Date.parse(endedAt) : nowMs;
+  return Math.max(0, end - Date.parse(startedAt));
 }

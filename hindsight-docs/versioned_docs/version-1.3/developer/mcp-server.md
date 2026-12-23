@@ -100,8 +100,8 @@ The MCP server operates in two modes depending on the URL:
 
 | Mode | URL | Tools | bank_id |
 |------|-----|-------|---------|
-| **Single-bank** | `/mcp/{bank_id}/` | 27 tools (memory, mental models, directives, documents, operations, tags, bank management) | Implicit from URL |
-| **Multi-bank** | `/mcp/` | All 30 tools including `list_banks`, `create_bank`, `get_bank_stats` | Explicit `bank_id` parameter on each tool |
+| **Single-bank** | `/mcp/{bank_id}/` | Every bank-scoped tool (memory, mental models, directives, documents, operations, tags, pages, bank management) | Implicit from URL |
+| **Multi-bank** | `/mcp/` | Every tool, adding `list_banks`, `create_bank`, `get_bank_stats` and the knowledge-bank tools | Explicit `bank_id` parameter on each tool |
 
 **Single-bank mode** (recommended) scopes all operations to the bank in the URL. Tools don't expose a `bank_id` parameter.
 
@@ -130,9 +130,9 @@ A bank can carry its own MCP server instructions in its `mcp_server_instructions
 MCP clients that read tool annotations also receive safety hints from the built-in tools:
 
 - Read-only operations such as `recall`, `reflect`, `list_*`, and `get_*` are marked with `readOnlyHint: true`.
-- Delete, clear, and invalidate operations are marked with `destructiveHint: true`.
+- Delete, clear, and invalidate operations are marked with `destructiveHint: true`, and so is `update_document`: `tags: []` clears every tag, and a tag or scope change deletes the observations it moves.
 - `openWorldHint` is `false` for the built-in tools because Hindsight operates on its configured memory store rather than the open internet.
-- Write operations such as `retain`, `create_*`, `update_*`, `refresh_mental_model`, and `cancel_operation` are not marked destructive.
+- Other write operations such as `retain`, `create_*`, `update_*`, `refresh_mental_model`, and `cancel_operation` are not marked destructive.
 
 ---
 
@@ -150,6 +150,7 @@ Store information to long-term memory.
 | `tags` | list[string] | No | Tags for organizing and filtering this memory |
 | `metadata` | object | No | Key-value metadata to attach (e.g., `{"source": "slack"}`) |
 | `document_id` | string | No | Associate this memory with an existing document |
+| `observation_scopes` | string or list[list[string]] | No | How this memory's observations are grouped during consolidation: `per_tag`, `combined`, `all_combinations`, `shared`, or a list of tag lists (e.g. `[["project:alpha"]]` to consolidate by project while keeping per-session tags on the facts). Default: the bank's `default_observation_scopes` |
 
 **Example:**
 ```json
@@ -183,6 +184,7 @@ Store information to long-term memory and wait for completion. Unlike [`retain`]
 | `tags` | list[string] | No | Tags for organizing and filtering this memory |
 | `metadata` | object | No | Key-value metadata to attach (e.g., `{"source": "slack"}`) |
 | `document_id` | string | No | Associate this memory with an existing document |
+| `observation_scopes` | string or list[list[string]] | No | How this memory's observations are grouped during consolidation: `per_tag`, `combined`, `all_combinations`, `shared`, or a list of tag lists (e.g. `[["project:alpha"]]` to consolidate by project while keeping per-session tags on the facts). Default: the bank's `default_observation_scopes` |
 
 **Example:**
 ```json
@@ -237,6 +239,22 @@ Search memories to provide personalized responses.
   }
 }
 ```
+
+Facts from the same document usually share one `context`. To keep the response small, each distinct `context` is sent once in a top-level `contexts` map, and every result points to its own with `context_ref`:
+
+```json
+{
+  "contexts": {"c1": "Meeting notes, Q3 vendor sync. Speaker labels are not names."},
+  "results": [
+    {"id": "...", "text": "Speaker 1 proposed net-60 terms", "context_ref": "c1"},
+    {"id": "...", "text": "Legal review is pending", "context_ref": "c1"}
+  ]
+}
+```
+
+The text is never changed, only identical strings are merged, and a result without a `context` has no `context_ref`. The HTTP recall API still returns `context` on each result.
+
+`occurred_start`, `occurred_end` and `mentioned_at` are shown in the bank's `default_timezone`, with the offset kept explicit (e.g. `2026-07-31T00:00:00+09:00`), so the agent reads local days directly. The HTTP recall API still returns them in UTC.
 
 **When to use:**
 - Start of conversation to recall relevant context
@@ -350,6 +368,18 @@ model's synthesized content, call `get_mental_model` with an id from this list.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `tags` | list[string] | No | Filter models by tags |
+
+---
+
+### search_mental_models
+
+Find mental models by relevance: the same hybrid BM25 + vector search as `search_pages`, over the names and content of every mental model in the bank, including the ones behind pages. Returns ranked mental models with a snippet each.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `query` | string | Yes | What to search for |
+| `limit` | integer | No | Maximum mental models to return, 1–50 (default: 10) |
+| `min_scores` | object | No | Score floors: `semantic` (vector similarity, 0–1) and/or `keyword` (BM25), e.g. `{"semantic": 0.5}`. Each drops results only from its own half of the search. `reranker` and `final` are not supported here |
 
 ---
 
@@ -570,6 +600,20 @@ Retrieve a specific document by ID, including its metadata.
 
 ---
 
+### update_document
+
+Change a document's tags or observation scopes without re-processing its content. Give at least one field; any field left out stays as it is. The new tags reach every memory of the document, and memories whose observation scopes change are re-consolidated.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `document_id` | string | Yes | The ID of the document to update |
+| `tags` | list[string] | No | The complete new tag set. It replaces the document's tags; `[]` clears them all. Cannot be combined with `add_tags`/`remove_tags` |
+| `add_tags` | list[string] | No | Tags to add, keeping the ones the document has |
+| `remove_tags` | list[string] | No | Tags to remove, keeping the rest (applied before `add_tags`) |
+| `observation_scopes` | string or list[list[string]] | No | New observation scoping, with the values `retain` accepts |
+
+---
+
 ### delete_document
 
 Delete a document and all memories linked to it.
@@ -701,6 +745,7 @@ Find pages by relevance (hybrid BM25 + vector search over page names and content
 |-----------|------|----------|-------------|
 | `query` | string | Yes | What to search for |
 | `limit` | integer | No | Maximum pages to return, 1–50 (default: 10) |
+| `min_scores` | object | No | Score floors: `semantic` (vector similarity, 0–1) and/or `keyword` (BM25), e.g. `{"semantic": 0.5}`. Each drops results only from its own half of the search. `reranker` and `final` are not supported here |
 
 ---
 
@@ -778,6 +823,47 @@ bank as a single markdown bundle. Use the HTTP endpoint
 
 ---
 
+### list_sessions
+
+List the bank's sessions (conversations an agent streamed in), most recently active first.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `start_date` | string | No | Only sessions active from this time on (ISO 8601) |
+| `end_date` | string | No | Only sessions active before this time (ISO 8601) |
+| `cursor` | string | No | The `next_cursor` of the previous page |
+| `limit` | integer | No | Maximum sessions, at most 50 (default: 50) |
+
+---
+
+### search_sessions
+
+Search what was said in the bank's sessions: the turns whose words match, best first (BM25), each with the words around the match.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `query` | string | Yes | The words to find |
+| `session_ids` | array | No | Only these sessions |
+| `start_date` | string | No | Only turns from this time on (ISO 8601) |
+| `end_date` | string | No | Only turns before this time (ISO 8601) |
+| `role` | string | No | `user` or `assistant`: only what that side said |
+| `limit` | integer | No | Maximum hits, at most 25 (default: 25) |
+
+---
+
+### get_session
+
+Read a session's turns in order, with each tool's output. One call carries at most 32768 characters of text: a long turn is cut and marked `truncated` (each turn keeps at least 256 characters). Read on from the last `seq` + 1 while `more` is true.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `session_id` | string | Yes | The session |
+| `from_seq` | integer | No | The first turn (default: 1) |
+| `to_seq` | integer | No | The last turn |
+| `limit` | integer | No | Maximum turns, at most 60 (default: 60) |
+
+---
+
 ## Knowledge-Bank Tools
 
 These work on a [knowledge bank](./knowledge-banks), and answer with the same JSON as its HTTP API. Connect to `/mcp/kb/{bank_id}/` for one knowledge bank, or to `/mcp/`, where each takes an optional `bank_id`. Authentication and the operation validator apply as on the HTTP API. They are hidden when `HINDSIGHT_API_ENABLE_KB` is off.
@@ -788,7 +874,7 @@ These work on a [knowledge bank](./knowledge-banks), and answer with the same JS
 | `create_knowledge_bank` | Creates a knowledge bank, or returns it if it exists (`bank_id`). Multi-bank mode only |
 | `get_knowledge_bank` | Document and passage counts, by status and media type |
 | `delete_knowledge_bank` | Deletes the bank and every document in it |
-| `search_knowledge_bank` | Finds passages by meaning (`query`, `max_tokens`, `budget`, `tags`, `tags_match`, `tag_groups`, `document_ids`, `media_types`) |
+| `search_knowledge_bank` | Finds passages by meaning (`query`, `max_tokens`, `budget`, `tags`, `tags_match`, `tag_groups`, `document_ids`, `media_types`, `enable_reranking`) |
 | `ingest_knowledge_text` | Adds a text or markdown document and returns once it is searchable (`text`, `document_id`, `filename`, `tags`, `strategy`) |
 | `list_knowledge_documents` | Lists documents (`q`, `status`, `media_type`, `tags`, `limit`, `offset`) |
 | `get_knowledge_document` | A document with all its passages (`document_id`) |

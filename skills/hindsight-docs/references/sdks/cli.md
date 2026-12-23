@@ -6,7 +6,7 @@ The Hindsight CLI provides command-line access to memory operations and bank man
 ## Installation
 
 ```bash
-curl -fsSL https://hindsight.vectorize.io/get-cli | bash
+curl -fsSL https://hindsight.ai/get-cli | bash
 ```
 
 ### Windows (x64)
@@ -49,7 +49,7 @@ named profiles. Each profile is a TOML file at
 ```bash
 # Create (or overwrite) a profile
 hindsight profile create prod \
-  --api-url https://api.hindsight.vectorize.io \
+  --api-url https://api.hindsight.ai \
   --api-key hsk_...
 
 # List and inspect profiles
@@ -80,6 +80,22 @@ only readable by the owner.
 `HINDSIGHT_API_URL` / `HINDSIGHT_API_KEY` always override profile values, which
 makes it safe to use `-p` in scripts while letting CI inject credentials via
 environment.
+
+### Request Timeout
+
+The CLI gives up on a request after 120 seconds. A retain or reflect against a busy
+LLM can take longer; raise the limit with `HINDSIGHT_TIMEOUT` (seconds), or with a
+`timeout` line in the profile or `~/.hindsight/config`. The environment variable wins.
+
+```bash
+export HINDSIGHT_TIMEOUT=600
+```
+
+```toml
+# ~/.hindsight/config or ~/.hindsight/cli-profiles/<name>.toml
+api_url = "http://localhost:8888"
+timeout = 600
+```
 
 ## Core Commands
 

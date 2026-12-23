@@ -11,6 +11,9 @@ import type {
   AddBankBackgroundData,
   AddBankBackgroundErrors,
   AddBankBackgroundResponses,
+  AppendSessionData,
+  AppendSessionErrors,
+  AppendSessionResponses,
   AuditLogStatsData,
   AuditLogStatsErrors,
   AuditLogStatsResponses,
@@ -77,6 +80,9 @@ import type {
   DeleteDocumentData,
   DeleteDocumentErrors,
   DeleteDocumentResponses,
+  DeleteDocumentsData,
+  DeleteDocumentsErrors,
+  DeleteDocumentsResponses,
   DeleteKnowledgeBankData,
   DeleteKnowledgeBankErrors,
   DeleteKnowledgeBankOperationData,
@@ -98,6 +104,9 @@ import type {
   DeletePageNodeData,
   DeletePageNodeErrors,
   DeletePageNodeResponses,
+  DeleteSessionData,
+  DeleteSessionErrors,
+  DeleteSessionResponses,
   DeleteWebhookData,
   DeleteWebhookErrors,
   DeleteWebhookResponses,
@@ -198,6 +207,12 @@ import type {
   GetKnowledgePassageMediaResponses,
   GetLivenessData,
   GetLivenessResponses,
+  GetLlmRequestData,
+  GetLlmRequestErrors,
+  GetLlmRequestResponses,
+  GetMemoriesData,
+  GetMemoriesErrors,
+  GetMemoriesResponses,
   GetMemoriesTimeseriesData,
   GetMemoriesTimeseriesErrors,
   GetMemoriesTimeseriesResponses,
@@ -227,6 +242,12 @@ import type {
   GetPageTreeResponses,
   GetReadinessData,
   GetReadinessResponses,
+  GetSessionActivityData,
+  GetSessionActivityErrors,
+  GetSessionActivityResponses,
+  GetSessionData,
+  GetSessionErrors,
+  GetSessionResponses,
   GetStatsSummaryData,
   GetStatsSummaryErrors,
   GetStatsSummaryResponses,
@@ -249,6 +270,9 @@ import type {
   IngestKnowledgeTextsData,
   IngestKnowledgeTextsErrors,
   IngestKnowledgeTextsResponses,
+  InvalidateMemoriesData,
+  InvalidateMemoriesErrors,
+  InvalidateMemoriesResponses,
   ListAuditLogsData,
   ListAuditLogsErrors,
   ListAuditLogsResponses,
@@ -297,6 +321,12 @@ import type {
   ListOperationsData,
   ListOperationsErrors,
   ListOperationsResponses,
+  ListSessionsData,
+  ListSessionsErrors,
+  ListSessionsResponses,
+  ListSessionTurnsData,
+  ListSessionTurnsErrors,
+  ListSessionTurnsResponses,
   ListTagsData,
   ListTagsErrors,
   ListTagsResponses,
@@ -356,9 +386,15 @@ import type {
   SearchKnowledgeBaseData,
   SearchKnowledgeBaseErrors,
   SearchKnowledgeBaseResponses,
+  SearchMentalModelsData,
+  SearchMentalModelsErrors,
+  SearchMentalModelsResponses,
   SearchPagesData,
   SearchPagesErrors,
   SearchPagesResponses,
+  SearchSessionsData,
+  SearchSessionsErrors,
+  SearchSessionsResponses,
   SetBankAliasPrimaryData,
   SetBankAliasPrimaryErrors,
   SetBankAliasPrimaryResponses,
@@ -398,6 +434,9 @@ import type {
   UpdatePageNodeData,
   UpdatePageNodeErrors,
   UpdatePageNodeResponses,
+  UpdateSessionData,
+  UpdateSessionErrors,
+  UpdateSessionResponses,
   UpdateWebhookData,
   UpdateWebhookErrors,
   UpdateWebhookResponses,
@@ -586,6 +625,33 @@ export const listKnowledgeDocuments = <ThrowOnError extends boolean = false>(
   >({ url: "/v1/default/knowledge-banks/{bank_id}/documents", ...options });
 
 /**
+ * Download a document's original file
+ */
+export const getKnowledgeDocumentFile = <ThrowOnError extends boolean = false>(
+  options: Options<GetKnowledgeDocumentFileData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetKnowledgeDocumentFileResponses,
+    GetKnowledgeDocumentFileErrors,
+    ThrowOnError
+  >({ url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/file", ...options });
+
+/**
+ * Stream a passage's media (page image, image, audio or video window)
+ */
+export const getKnowledgePassageMedia = <ThrowOnError extends boolean = false>(
+  options: Options<GetKnowledgePassageMediaData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetKnowledgePassageMediaResponses,
+    GetKnowledgePassageMediaErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/passages/{index}/media",
+    ...options,
+  });
+
+/**
  * Delete a document
  */
 export const deleteKnowledgeDocument = <ThrowOnError extends boolean = false>(
@@ -680,33 +746,6 @@ export const listKnowledgeBankTags = <ThrowOnError extends boolean = false>(
     ListKnowledgeBankTagsErrors,
     ThrowOnError
   >({ url: "/v1/default/knowledge-banks/{bank_id}/tags", ...options });
-
-/**
- * Download a document's original file
- */
-export const getKnowledgeDocumentFile = <ThrowOnError extends boolean = false>(
-  options: Options<GetKnowledgeDocumentFileData, ThrowOnError>
-) =>
-  (options.client ?? client).get<
-    GetKnowledgeDocumentFileResponses,
-    GetKnowledgeDocumentFileErrors,
-    ThrowOnError
-  >({ url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/file", ...options });
-
-/**
- * Stream a passage's media (page image, image, audio or video window)
- */
-export const getKnowledgePassageMedia = <ThrowOnError extends boolean = false>(
-  options: Options<GetKnowledgePassageMediaData, ThrowOnError>
-) =>
-  (options.client ?? client).get<
-    GetKnowledgePassageMediaResponses,
-    GetKnowledgePassageMediaErrors,
-    ThrowOnError
-  >({
-    url: "/v1/default/knowledge-banks/{bank_id}/documents/{document_id}/passages/{index}/media",
-    ...options,
-  });
 
 /**
  * Search passages by meaning: a text, image or video query, alone or combined
@@ -849,6 +888,44 @@ export const previewPrompt = <ThrowOnError extends boolean = false>(
 ) =>
   (options.client ?? client).post<PreviewPromptResponses, PreviewPromptErrors, ThrowOnError>({
     url: "/v1/default/banks/{bank_id}/prompts/preview",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Get memory units by ID
+ *
+ * Get up to 100 memory units by ID in one request, each with the same fields GET /memories/{memory_id} returns, keyed by ID. An ID that does not exist or is outside the caller's access is listed in `missing` and does not stop the others. A malformed ID fails the request with 400.
+ */
+export const getMemories = <ThrowOnError extends boolean = false>(
+  options: Options<GetMemoriesData, ThrowOnError>
+) =>
+  (options.client ?? client).post<GetMemoriesResponses, GetMemoriesErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/memories/get",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Invalidate memory units
+ *
+ * Invalidate up to 1000 world/experience memories in one request, each exactly as PATCH /memories/{memory_id} with state 'invalidated' does (archived, excluded from recall, reversible one at a time with state 'valid'). The work runs in one transaction and queues consolidation and graph maintenance once. Each ID gets a status; an unknown ID does not stop the others. A malformed ID fails the request with 400.
+ */
+export const invalidateMemories = <ThrowOnError extends boolean = false>(
+  options: Options<InvalidateMemoriesData, ThrowOnError>
+) =>
+  (options.client ?? client).post<
+    InvalidateMemoriesResponses,
+    InvalidateMemoriesErrors,
+    ThrowOnError
+  >({
+    url: "/v1/default/banks/{bank_id}/memories/invalidate",
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -1116,6 +1193,20 @@ export const createMentalModel = <ThrowOnError extends boolean = false>(
       ...options.headers,
     },
   });
+
+/**
+ * Hybrid search over mental models (BM25 + vector)
+ *
+ * Hybrid search across all of a bank's mental models, including the ones that back pages: a full-text (BM25) match and a vector-similarity match, Reciprocal-Rank-Fusion fused. No reranker — tuned for latency.
+ */
+export const searchMentalModels = <ThrowOnError extends boolean = false>(
+  options: Options<SearchMentalModelsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    SearchMentalModelsResponses,
+    SearchMentalModelsErrors,
+    ThrowOnError
+  >({ url: "/v1/default/banks/{bank_id}/mental-models/search", ...options });
 
 /**
  * Delete mental model
@@ -1599,6 +1690,123 @@ export const listDocumentChunks = <ThrowOnError extends boolean = false>(
   >({ url: "/v1/default/banks/{bank_id}/documents/{document_id}/chunks", ...options });
 
 /**
+ * Delete a session
+ *
+ * Delete the session, with its moments, thoughts and turns. The document it saved into the bank stays (delete it as a document); memories extracted from it are not touched.
+ */
+export const deleteSession = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteSessionData, ThrowOnError>
+) =>
+  (options.client ?? client).delete<DeleteSessionResponses, DeleteSessionErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}",
+    ...options,
+  });
+
+/**
+ * Get a session
+ *
+ * The session's summary, the request the agent is working on, its latest moments, and its thoughts with what the agent made of each.
+ */
+export const getSession = <ThrowOnError extends boolean = false>(
+  options: Options<GetSessionData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetSessionResponses, GetSessionErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}",
+    ...options,
+  });
+
+/**
+ * Change a session's flags
+ *
+ * Turn `document`, `thoughts`, `drop_saved_turns` or `index_tool_output` on or off. The flags left out stay as they are.
+ */
+export const updateSession = <ThrowOnError extends boolean = false>(
+  options: Options<UpdateSessionData, ThrowOnError>
+) =>
+  (options.client ?? client).patch<UpdateSessionResponses, UpdateSessionErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * Append to a live session
+ *
+ * Send the messages of a live session since the last append, and get back Hindsight's thoughts. The session is created on its first append.
+ *
+ * Safe to retry: each message carries the client's own `id`, and a message already stored is skipped. Messages are stored in the order sent, after the session's earlier ones.
+ *
+ * Each message is stored as a turn of the session, numbered by `seq`. With `thoughts` on, each moment (a user's request, or a batch of the agent's work) is checked against memory in the background. The append never waits for it: a thought comes back with a later append (one with no messages only fetches thoughts). `acked_thought` is the `seq` of the last thought this client delivered; the response carries the thoughts after it.
+ */
+export const appendSession = <ThrowOnError extends boolean = false>(
+  options: Options<AppendSessionData, ThrowOnError>
+) =>
+  (options.client ?? client).post<AppendSessionResponses, AppendSessionErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
+ * List sessions
+ *
+ * The bank's sessions, most recently active first.
+ */
+export const listSessions = <ThrowOnError extends boolean = false>(
+  options: Options<ListSessionsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<ListSessionsResponses, ListSessionsErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions",
+    ...options,
+  });
+
+/**
+ * Search sessions
+ *
+ * The turns of the bank's sessions whose words match `q`, best first (BM25 on the server's text-search backend), each with the words around the match. Read the turns around a hit with `GET .../sessions/{session_id}/turns`. Text search only: no embeddings.
+ */
+export const searchSessions = <ThrowOnError extends boolean = false>(
+  options: Options<SearchSessionsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<SearchSessionsResponses, SearchSessionsErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/search",
+    ...options,
+  });
+
+/**
+ * Session activity over time
+ *
+ * How many turns were said (the user's prompts by default, `role=any` for every turn) and how many thoughts were written, by the agent's verdict, per time bucket, across the bank's sessions or one of them: what a chart of the days needs, in one call. Only buckets with something in them are listed.
+ */
+export const getSessionActivity = <ThrowOnError extends boolean = false>(
+  options: Options<GetSessionActivityData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    GetSessionActivityResponses,
+    GetSessionActivityErrors,
+    ThrowOnError
+  >({ url: "/v1/default/banks/{bank_id}/sessions/activity", ...options });
+
+/**
+ * Read a session's turns
+ *
+ * The session's turns in `seq` order, each typed by its role: what the user said, what the assistant said and the tools it called, and each tool's output. Turns a save deleted (`drop_saved_turns`) are not there.
+ */
+export const listSessionTurns = <ThrowOnError extends boolean = false>(
+  options: Options<ListSessionTurnsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<ListSessionTurnsResponses, ListSessionTurnsErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/sessions/{session_id}/turns",
+    ...options,
+  });
+
+/**
  * Get document change history
  *
  * What each change to a document did, newest first: every retain, append and reprocess (facts added and removed), every fact edit, invalidation, restore, delete, retag and per-fact observation clear (observations removed), and every consolidation run (observations created, updated and removed). Observations are rebuilt, not versioned, so this is the only record of the ones a change removed. Ids and counts only, with each id list capped at 100.
@@ -1712,6 +1920,27 @@ export const getChunk = <ThrowOnError extends boolean = false>(
   (options.client ?? client).get<GetChunkResponses, GetChunkErrors, ThrowOnError>({
     url: "/v1/default/chunks/{chunk_id}",
     ...options,
+  });
+
+/**
+ * Delete documents in bulk
+ *
+ * Delete every document that matches a filter — `document_ids`, `id_prefix`, `tags` and/or `metadata` (all given filters must match; at least one is required) — with the same cascade as deleting one document: its memory units, their links, and the observations built on them.
+ *
+ * With `dry_run: true` nothing changes and the response carries the counts the delete would remove: documents, memory units, observations, and surviving facts from other documents that go back to consolidation. Counts are over the whole selection, so an observation built on two selected documents counts once.
+ *
+ * Otherwise the delete runs as one background operation: it returns an `operation_id` to poll at GET /v1/default/banks/{bank_id}/operations/{operation_id}, whose result_metadata carries the same counts as batches complete. It works through the documents in batches and queues one graph maintenance at the end, instead of one per document. Re-sending the request is safe: documents already gone are skipped. This operation cannot be undone.
+ */
+export const deleteDocuments = <ThrowOnError extends boolean = false>(
+  options: Options<DeleteDocumentsData, ThrowOnError>
+) =>
+  (options.client ?? client).post<DeleteDocumentsResponses, DeleteDocumentsErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/documents/delete",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
   });
 
 /**
@@ -2504,7 +2733,7 @@ export const getAuditLog = <ThrowOnError extends boolean = false>(
 /**
  * List LLM request traces
  *
- * List traced LLM requests for a bank, ordered by most recent first. Requires LLM request tracing to be enabled (HINDSIGHT_API_LLM_TRACE_ENABLED). Requests older than HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS are deleted; `retention_days` in the response says how many days are kept (null = forever).
+ * List traced LLM requests for a bank, ordered by most recent first. Requires LLM request tracing to be enabled (HINDSIGHT_API_LLM_TRACE_ENABLED). Each item's `input` and `output` are only a short preview, never the full text: a value longer than 2000 bytes of JSON is replaced by `{"_truncated": true, "_original_bytes": N, "preview": "<first 2000 bytes>"}`. Use GET /v1/default/banks/{bank_id}/llm-requests/{request_id} to read one request in full. Requests older than HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS are deleted; `retention_days` in the response says how many days are kept (null = forever).
  */
 export const listLlmRequests = <ThrowOnError extends boolean = false>(
   options: Options<ListLlmRequestsData, ThrowOnError>
@@ -2524,5 +2753,18 @@ export const llmRequestStats = <ThrowOnError extends boolean = false>(
 ) =>
   (options.client ?? client).get<LlmRequestStatsResponses, LlmRequestStatsErrors, ThrowOnError>({
     url: "/v1/default/banks/{bank_id}/llm-requests/stats",
+    ...options,
+  });
+
+/**
+ * Get LLM request trace
+ *
+ * Get one traced LLM request with its full `input` and `output` (the list endpoint returns only a preview of them). Same fields as an item of the list.
+ */
+export const getLlmRequest = <ThrowOnError extends boolean = false>(
+  options: Options<GetLlmRequestData, ThrowOnError>
+) =>
+  (options.client ?? client).get<GetLlmRequestResponses, GetLlmRequestErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/llm-requests/{request_id}",
     ...options,
   });

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..llm_interface import LLMToolChoice, LLMToolChoiceMode
+from ..llm_trace import current_schema_tool_turn
 from ..response_models import LLMToolCall
 
 
@@ -176,6 +177,8 @@ def calls_from_reply(content: str | None, tools: list[dict[str, Any]], tool_choi
         reply = json.loads(content or "")
     except json.JSONDecodeError:
         reply = None
+    if isinstance(reply, dict) and isinstance(reply.get("call"), str):
+        reply = {**reply, "call": _decoded_call(reply["call"])}
     if tool_choice.mode is LLMToolChoiceMode.NAMED:
         name = _function(forced_tool(tools, tool_choice))["name"]
         arguments = _unwrapped(reply, name)
@@ -227,6 +230,21 @@ def reply_violation(content: str | None, calls: list[LLMToolCall], tools: list[d
             f"the reply has none of them, only {', '.join(sorted(call.arguments))}"
         )
     return None
+
+
+def _decoded_call(call: str) -> Any:
+    """A ``call`` the model wrote as a JSON string, as the object it stands for.
+
+    Claude Haiku 5.5 on Bedrock wrote most shared-shape replies as ``{"call": "{\\"name\\": ...}}"}``:
+    the call JSON-encoded, with one ``}`` too many at its end (#6956). Read as no call, every
+    such turn was re-asked and the closing ``done`` thrown away. ``raw_decode`` reads the first
+    object and ignores what trails it. Anything else stays the string, and stays a violation.
+    """
+    try:
+        decoded, _ = json.JSONDecoder().raw_decode(call.strip())
+    except json.JSONDecodeError:
+        return call
+    return decoded if isinstance(decoded, dict) else call
 
 
 def _unwrapped(reply: Any, name: str) -> Any:
@@ -309,6 +327,27 @@ def native_call_reply(response_format: Any, tool_calls: Any) -> str | None:
         except json.JSONDecodeError:
             pass  # rides as a string: reply_violation asks for one JSON object
     return json.dumps({"call": {"name": name, "arguments": arguments}}, ensure_ascii=False)
+
+
+def with_schema_on_turn(messages: list[dict[str, Any]], schema_msg: str) -> list[dict[str, Any]] | None:
+    """A tool turn's messages with its prompt-injected schema at the end, or None for any other call.
+
+    For a provider that takes the reply schema in the prompt. A tool turn's schema changes with
+    the turn (a forced search, a free turn, the closing ``done``), and a prompt cache serves only
+    the prefix up to the first changed byte: written into the system message, the schema made
+    every turn pay again for the whole conversation behind it (#6422). At the end of the turn's
+    request it sits where the next turn's prompt differs anyway. A single-shot call keeps it in
+    front (None): its schema is the same on every call, so it rides the cached prefix there.
+    """
+    last = messages[-1] if messages else None
+    if (
+        current_schema_tool_turn() is None
+        or last is None
+        or last.get("role") != "user"
+        or not isinstance(last.get("content"), str)
+    ):
+        return None
+    return [*messages[:-1], {**last, "content": last["content"] + schema_msg}]
 
 
 def _declarations(tools: list[dict[str, Any]]) -> str:

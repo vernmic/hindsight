@@ -31,7 +31,7 @@ from ...schema_context import get_current_schema
 from .. import bank_aliases
 from ..causal_links import CANONICAL_CAUSAL_LINK_TYPE, LEGACY_CAUSAL_LINK_TYPES
 from ..db.ops_postgresql import pg_search_vector_expr
-from ..db_utils import acquire_with_retry
+from ..db_utils import acquire_with_retry, as_connection
 from ..retain import (
     bank_utils,
     chunk_storage,
@@ -49,6 +49,7 @@ from ..retain.types import (
     pack_embedding,
 )
 from ..schema import fq_table
+from ..sessions.turns import index_restored_turns, restore_store_turns, store_turn_store
 from .schema import (
     HISTORY_TABLES,
     SCHEMA_VERSION,
@@ -107,6 +108,17 @@ _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 
 #: A transfer archive: the bytes, or a seekable binary file holding them (an upload, a temp file).
 Archive = bytes | IO[bytes]
+
+
+class BankRestoreRefusedError(ValueError):
+    """A whole-bank restore refused its target, and would refuse it again on every run.
+
+    The target bank exists, another restore created it first, or the archive asks for the
+    bank config but carries no bank row. A rerun finds the same bank, or the same archive,
+    and refuses the same way. A ``ValueError`` like before, so existing handlers keep
+    catching it; the worker reads the type to fail the operation at once instead of
+    retrying it.
+    """
 
 
 @dataclass
@@ -421,19 +433,21 @@ async def import_documents(
         # based_on evidence at them, as the whole-bank restore does (#5298).
         _remap_mental_model_evidence(mental_models, result.remapped_unit_ids)
         mm_embeddings = await _regenerate_mental_model_embeddings(embeddings_model, mental_models)
-        async with acquire_with_retry(backend) as conn:
-            # Document archives serialize bank-row JSON values directly. Keep
-            # JSON strings as raw JSON here; treating them as decoded values
-            # would encode an object such as trigger_data as a JSON string,
-            # which later makes mental-model listing/tree endpoints fail.
-            result.mental_models_imported = await _restore_mental_models(
-                conn, mental_models, knowledge_pages, bank_rows_json_encoding="serialized"
-            )
-            await _apply_mental_model_derived_state(conn, bank_id, mm_embeddings, config)
-            result.knowledge_pages_imported = await _restore_pages(conn, bank_id, knowledge_pages)
-            # After the tree AND its mental models exist: the index is derived from rows that
-            # must already be there, and is read back from them rather than from the archive.
-            result.knowledge_pages_indexed = await _index_restored_pages(conn, bank_id, knowledge_pages, mm_embeddings)
+        # Each step gets the backend, not one connection held across all of them: it holds
+        # one only around its own database calls, so row preparation and the store round
+        # trip run with none (#6732). Nothing here is one transaction, so nothing is lost.
+        # Document archives serialize bank-row JSON values directly. Keep
+        # JSON strings as raw JSON here; treating them as decoded values
+        # would encode an object such as trigger_data as a JSON string,
+        # which later makes mental-model listing/tree endpoints fail.
+        result.mental_models_imported = await _restore_mental_models(
+            backend, mental_models, knowledge_pages, bank_rows_json_encoding="serialized"
+        )
+        await _apply_mental_model_derived_state(backend, bank_id, mm_embeddings, config)
+        result.knowledge_pages_imported = await _restore_pages(backend, bank_id, knowledge_pages)
+        # After the tree AND its mental models exist: the index is derived from rows that
+        # must already be there, and is read back from them rather than from the archive.
+        result.knowledge_pages_indexed = await _index_restored_pages(backend, bank_id, knowledge_pages, mm_embeddings)
 
     logger.info(
         "[transfer] Imported %d document(s), %d fact(s), %d observation(s) into bank %s "
@@ -473,8 +487,11 @@ async def _replay_documents(
     result = ImportResult()
     for batch in _document_batches(_iter_documents(zf)):
         to_import: list[tuple[TransferDocument, str]] = []
+        # One existence check for the whole batch: a store whose reads are round trips answers a
+        # batch in one, where asking per document paid one each.
+        existing = await _existing_document_ids(backend, bank_id, [d.id for d in batch])
         for document in batch:
-            target_id = await _resolve_target_id(backend, bank_id, document.id, on_conflict)
+            target_id = _target_id_given(document.id, document.id in existing, on_conflict)
             if target_id is None:
                 result.documents_skipped += 1
                 result.skipped_document_ids.append(document.id)
@@ -565,6 +582,7 @@ class BankImportResult:
     #: not reproduce are dropped rather than restored against a stale id.
     maintenance_queue_rows_imported: int = 0
     invalidated_memories_imported: int = 0
+    sessions_imported: int = 0
     #: Source document id -> new unit id per fact ordinal, for the post-retain hook (as on ImportResult).
     fact_unit_ids: dict[str, list[str | None]] = field(default_factory=dict)
 
@@ -629,7 +647,7 @@ def _resolve_bank_rows_json_encoding(manifest: TransferManifest) -> BankRowsJSON
 
 
 async def _restore_mental_models(
-    conn: Any,
+    conn_or_backend: Any,
     rows: list[dict],
     knowledge_pages: list[TransferPage],
     *,
@@ -643,16 +661,18 @@ async def _restore_mental_models(
     standalone = standalone_mental_models(rows, knowledge_pages)
     standalone_ids = {str(row["id"]) for row in standalone}
     await _restore_rows(
-        conn,
+        conn_or_backend,
         "mental_models",
         [row for row in rows if str(row["id"]) not in standalone_ids],
         bank_rows_json_encoding=bank_rows_json_encoding,
     )
-    return await _restore_rows(conn, "mental_models", standalone, bank_rows_json_encoding=bank_rows_json_encoding)
+    return await _restore_rows(
+        conn_or_backend, "mental_models", standalone, bank_rows_json_encoding=bank_rows_json_encoding
+    )
 
 
 async def _restore_rows(
-    conn: Any,
+    conn_or_backend: Any,
     table: str,
     rows: Iterable[dict],
     *,
@@ -666,6 +686,9 @@ async def _restore_rows(
     ``rows`` may be a stream: they are written ``_RESTORE_BATCH_SIZE`` at a time, one
     ``executemany`` per run of rows sharing a column set.
 
+    Given a backend rather than a connection, each database call takes its own short hold,
+    so decoding and coercing the next batch runs with no pooled connection held (#6732).
+
     ``fq`` resolves the table name. Only the Postgres memories store passes its own, to
     restore the one store-owned table carried this way (the curation archive)."""
     rows = iter(rows)
@@ -675,19 +698,21 @@ async def _restore_rows(
     from ..schema import _is_oracle
 
     oracle = _is_oracle()
-    if oracle:
-        # No information_schema on Oracle; the backend sets CURRENT_SCHEMA per session.
-        col_rows = await conn.fetch(
-            "SELECT LOWER(column_name) AS column_name, LOWER(data_type) AS data_type FROM all_tab_columns "
-            "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = UPPER($1)",
-            table,
-        )
-    else:
-        col_rows = await conn.fetch(
-            "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2",
-            get_current_schema(),
-            table,
-        )
+    async with as_connection(conn_or_backend) as conn:
+        if oracle:
+            # No information_schema on Oracle; the backend sets CURRENT_SCHEMA per session.
+            col_rows = await conn.fetch(
+                "SELECT LOWER(column_name) AS column_name, LOWER(data_type) AS data_type FROM all_tab_columns "
+                "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = UPPER($1)",
+                table,
+            )
+        else:
+            col_rows = await conn.fetch(
+                "SELECT column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema = $1 AND table_name = $2",
+                get_current_schema(),
+                table,
+            )
     col_types = {r["column_name"]: r["data_type"] for r in col_rows}
     inserted = 0
     pending_sql: str | None = None
@@ -723,12 +748,14 @@ async def _restore_rows(
         col_list = ", ".join(f'"{c.upper()}"' if oracle else f'"{c}"' for c in cols)
         sql = f"INSERT INTO {fq(table)} ({col_list}) VALUES ({', '.join(placeholders)}) ON CONFLICT DO NOTHING"
         if pending and (sql != pending_sql or len(pending) >= _RESTORE_BATCH_SIZE):
-            await conn.executemany(cast(str, pending_sql), pending)
+            async with as_connection(conn_or_backend) as conn:
+                await conn.executemany(cast(str, pending_sql), pending)
             pending = []
         pending_sql = sql
         pending.append(tuple(values))
         inserted += 1
-    await conn.executemany(cast(str, pending_sql), pending)
+    async with as_connection(conn_or_backend) as conn:
+        await conn.executemany(cast(str, pending_sql), pending)
     return inserted
 
 
@@ -751,7 +778,7 @@ async def _regenerate_mental_model_embeddings(embeddings_model: Any, mm_rows: li
     ``"{name} {content}"`` text ``create_mental_model`` embeds so a restored model
     ranks identically to a freshly written one. Runs off-connection (no DB conn is
     held across the embedding call — see the retain path); returns id -> vector
-    literal for the caller to apply in the restore transaction.
+    literal for the caller to apply once the rows are restored.
     """
     if not mm_rows:
         return {}
@@ -764,7 +791,7 @@ async def _regenerate_mental_model_embeddings(embeddings_model: Any, mm_rows: li
 
 
 async def _apply_mental_model_derived_state(
-    conn: Any,
+    conn_or_backend: Any,
     bank_id: str,
     mm_embeddings: dict[str, list[float]],
     config: Any,
@@ -782,13 +809,15 @@ async def _apply_mental_model_derived_state(
         config, text_col="name", context_col="content", signals_col=None, native_inline=False
     )
     sv_clause = f", search_vector = {sv_expr}" if sv_expr else ""
-    for mm_id, vector in mm_embeddings.items():
-        await conn.execute(
-            f"UPDATE {fq_table('mental_models')} SET embedding = $3::vector{sv_clause} WHERE bank_id = $1 AND id = $2",
-            bank_id,
-            mm_id,
-            str(vector),
-        )
+    async with as_connection(conn_or_backend) as conn:
+        for mm_id, vector in mm_embeddings.items():
+            await conn.execute(
+                f"UPDATE {fq_table('mental_models')} SET embedding = $3::vector{sv_clause} "
+                f"WHERE bank_id = $1 AND id = $2",
+                bank_id,
+                mm_id,
+                str(vector),
+            )
 
 
 def _topological_page_order(pages: list[TransferPage]) -> list[TransferPage]:
@@ -815,7 +844,7 @@ def _topological_page_order(pages: list[TransferPage]) -> list[TransferPage]:
 
 
 async def _index_restored_pages(
-    conn: Any,
+    conn_or_backend: Any,
     bank_id: str,
     pages: list[TransferPage],
     mm_embeddings: dict[str, list[float]],
@@ -841,12 +870,14 @@ async def _index_restored_pages(
     if not mm_ids:
         return 0
 
-    rows = await conn.fetch(
-        f"SELECT id, name, content, tags, last_refreshed_at FROM {fq_table('mental_models')} "
-        f"WHERE bank_id = $1 AND id = ANY($2::text[])",
-        bank_id,
-        mm_ids,
-    )
+    async with as_connection(conn_or_backend) as conn:
+        rows = await conn.fetch(
+            f"SELECT id, name, content, tags, last_refreshed_at FROM {fq_table('mental_models')} "
+            f"WHERE bank_id = $1 AND id = ANY($2::text[])",
+            bank_id,
+            mm_ids,
+        )
+    # The store round trip below runs with the connection released.
     entries = [
         PageEntry(
             page_id=r["id"],
@@ -864,7 +895,7 @@ async def _index_restored_pages(
     return len(entries)
 
 
-async def _restore_pages(conn: Any, bank_id: str, pages: list[TransferPage]) -> int:
+async def _restore_pages(conn_or_backend: Any, bank_id: str, pages: list[TransferPage]) -> int:
     """Restore the page tree into ``bank_id`` parents-first.
 
     IDs, ``parent_id``, ``mental_model_id``, ``managed``, ``sort_order``, name and
@@ -875,40 +906,41 @@ async def _restore_pages(conn: Any, bank_id: str, pages: list[TransferPage]) -> 
     """
     if not pages:
         return 0
-    inserted = 0
-    id_map: dict[str, str] = {}
-    for page in pages:
-        # Page ids are globally unique within a schema, unlike the
-        # bank-scoped mental-model ids. A document transfer is a merge, so a
-        # source page can already exist in the target schema; remap only those
-        # collisions and rewrite parent links below.
-        page_id = page.id
-        if await conn.fetchval(
-            f"SELECT 1 FROM {fq_table('knowledge_pages')} WHERE id = $1 AND bank_id <> $2", page_id, bank_id
-        ):
-            page_id = str(uuid.uuid4())
-        id_map[page.id] = page_id
-    for page in _topological_page_order(pages):
-        await conn.execute(
-            f"""
-            INSERT INTO {fq_table("knowledge_pages")}
-                (id, bank_id, parent_id, kind, name, mental_model_id, sort_order, managed, created_at, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, now()), COALESCE($10, now()))
-            ON CONFLICT DO NOTHING
-            """,
-            id_map[page.id],
-            bank_id,
-            id_map.get(page.parent_id) if page.parent_id else None,
-            page.kind,
-            page.name,
-            page.mental_model_id,
-            page.sort_order,
-            page.managed,
-            page.created_at,
-            page.updated_at,
-        )
-        inserted += 1
-    return inserted
+    async with as_connection(conn_or_backend) as conn:
+        inserted = 0
+        id_map: dict[str, str] = {}
+        for page in pages:
+            # Page ids are globally unique within a schema, unlike the
+            # bank-scoped mental-model ids. A document transfer is a merge, so a
+            # source page can already exist in the target schema; remap only those
+            # collisions and rewrite parent links below.
+            page_id = page.id
+            if await conn.fetchval(
+                f"SELECT 1 FROM {fq_table('knowledge_pages')} WHERE id = $1 AND bank_id <> $2", page_id, bank_id
+            ):
+                page_id = str(uuid.uuid4())
+            id_map[page.id] = page_id
+        for page in _topological_page_order(pages):
+            await conn.execute(
+                f"""
+                INSERT INTO {fq_table("knowledge_pages")}
+                    (id, bank_id, parent_id, kind, name, mental_model_id, sort_order, managed, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, now()), COALESCE($10, now()))
+                ON CONFLICT DO NOTHING
+                """,
+                id_map[page.id],
+                bank_id,
+                id_map.get(page.parent_id) if page.parent_id else None,
+                page.kind,
+                page.name,
+                page.mental_model_id,
+                page.sort_order,
+                page.managed,
+                page.created_at,
+                page.updated_at,
+            )
+            inserted += 1
+        return inserted
 
 
 #: async_operations statuses that mean "the worker still owes this work".
@@ -1006,8 +1038,25 @@ def _finished_operations(rows: Iterable[dict]) -> Iterator[dict]:
     return (row for row in rows if row.get("status") not in _LIVE_OPERATION_STATUSES)
 
 
+def _imported_sessions(rows: Iterable[dict], document_id_map: dict[str, str]) -> Iterator[dict]:
+    """Session rows as the copy should hold them: saving into the document the import wrote, with
+    nothing in flight.
+
+    A planned save (``save_plan``) names a retain operation of the source bank, and a running check
+    or a settle timer (``checking_since``, ``pending_since``) is the source worker's — like the
+    in-flight operations in :func:`_finished_operations`, that work belongs to the bank that was
+    exported. The copy plans its next save from its buffer afresh.
+    """
+    for row in rows:
+        row["document_id"] = _remapped_document_id(row, document_id_map)
+        row["save_plan"] = None
+        row["checking_since"] = None
+        row["pending_since"] = None
+        yield row
+
+
 async def _restore_attachments(
-    conn: Any,
+    conn_or_backend: Any,
     bank_id: str,
     attachments: list[TransferAttachment],
     zf: zipfile.ZipFile,
@@ -1040,31 +1089,32 @@ async def _restore_attachments(
             key=key,
             metadata={"content_type": attachment.media_type, "bank_id": bank_id},
         )
-        await conn.execute(
-            f"""
+        async with as_connection(conn_or_backend) as conn:
+            await conn.execute(
+                f"""
             INSERT INTO {fq_table("attachments")}
                 (bank_id, document_id, attachment_hash, short_id, media_type, byte_size, storage_key, kind,
                  filename, created_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()))
             ON CONFLICT DO NOTHING
             """,
-            bank_id,
-            document_id,
-            attachment.attachment_hash,
-            attachment.short_id,
-            attachment.media_type,
-            attachment.byte_size,
-            key,
-            attachment.kind,
-            attachment.filename,
-            attachment.created_at,
-        )
+                bank_id,
+                document_id,
+                attachment.attachment_hash,
+                attachment.short_id,
+                attachment.media_type,
+                attachment.byte_size,
+                key,
+                attachment.kind,
+                attachment.filename,
+                attachment.created_at,
+            )
         restored += 1
     return restored
 
 
 async def _restore_operational_rows(
-    conn: Any,
+    conn_or_backend: Any,
     zf: zipfile.ZipFile,
     bank_id: str,
     *,
@@ -1089,7 +1139,7 @@ async def _restore_operational_rows(
     if drop_operation_ids:
         operations = _without(operations, "operation_id")
     restored_ops = await _restore_rows(
-        conn, "async_operations", operations, bank_rows_json_encoding=bank_rows_json_encoding
+        conn_or_backend, "async_operations", operations, bank_rows_json_encoding=bank_rows_json_encoding
     )
 
     # A claim belongs to a worker on the source deployment; here the row is just queued.
@@ -1099,31 +1149,32 @@ async def _restore_operational_rows(
         if (mapped := unit_id_map.get(str(row.get("unit_id"))))
     )
     queue_restored = await _restore_rows(
-        conn, "graph_maintenance_queue", graph_rows, bank_rows_json_encoding=bank_rows_json_encoding
+        conn_or_backend, "graph_maintenance_queue", graph_rows, bank_rows_json_encoding=bank_rows_json_encoding
     )
 
     from ..memories import get_memories
 
     for batch in _in_batches(_iter_data_rows(zf, "entity_maintenance_queue", bank_id)):
-        entity_ids = await get_memories().resolve_entity_ids_by_name(
-            conn=conn,
-            fq_table=fq_table,
-            bank_id=bank_id,
-            names={row["canonical_name"] for row in batch if row.get("canonical_name")},
-        )
+        async with as_connection(conn_or_backend) as conn:
+            entity_ids = await get_memories().resolve_entity_ids_by_name(
+                conn=conn,
+                fq_table=fq_table,
+                bank_id=bank_id,
+                names={row["canonical_name"] for row in batch if row.get("canonical_name")},
+            )
         entity_rows = [
             {"bank_id": bank_id, "entity_id": entity_ids[row["canonical_name"]], "enqueued_at": row.get("enqueued_at")}
             for row in batch
             if row.get("canonical_name") in entity_ids
         ]
         queue_restored += await _restore_rows(
-            conn, "entity_maintenance_queue", entity_rows, bank_rows_json_encoding=bank_rows_json_encoding
+            conn_or_backend, "entity_maintenance_queue", entity_rows, bank_rows_json_encoding=bank_rows_json_encoding
         )
     return _RestoredOperational(operations=restored_ops, queue_rows=queue_restored)
 
 
 async def _restore_invalidated_units(
-    conn: Any,
+    conn_or_backend: Any,
     bank_id: str,
     rows: Iterable[dict],
     *,
@@ -1144,15 +1195,16 @@ async def _restore_invalidated_units(
     batches = _in_batches(rows)
     for batch in batches:
         try:
-            restored += await get_memories().restore_archived_memories(
-                conn=conn,
-                fq_table=fq_table,
-                bank_id=bank_id,
-                rows=batch,
-                unit_id_map=unit_id_map,
-                document_id_map=document_id_map,
-                bank_rows_json_encoding=bank_rows_json_encoding,
-            )
+            async with as_connection(conn_or_backend) as conn:
+                restored += await get_memories().restore_archived_memories(
+                    conn=conn,
+                    fq_table=fq_table,
+                    bank_id=bank_id,
+                    rows=batch,
+                    unit_id_map=unit_id_map,
+                    document_id_map=document_id_map,
+                    bank_rows_json_encoding=bank_rows_json_encoding,
+                )
         except NotImplementedError:
             logger.warning(
                 "[transfer] The memories store cannot restore archived memories; %d archived fact(s) of bank %s "
@@ -1325,7 +1377,7 @@ async def _restore_bank(
             # models/webhooks with whatever is already there (and global-unique ids
             # like webhooks/directives would collide).
             if await conn.fetchval(f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1", bank_id):
-                raise ValueError(
+                raise BankRestoreRefusedError(
                     f"Target bank '{bank_id}' already exists; import-bank restores into a fresh bank "
                     f"(it is not a merge). Delete the bank first, or pass a different target bank id."
                 )
@@ -1348,7 +1400,7 @@ async def _restore_bank(
                 f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1", bank_id
             )
             if internal_id is None:
-                raise ValueError("The archive's bank config carries no bank row to restore.")
+                raise BankRestoreRefusedError("The archive's bank config carries no bank row to restore.")
             if restoring.bank_config:
                 created = str(internal_id) == minted_internal_id
             # Two restores into the same fresh id both pass the existence check above,
@@ -1357,7 +1409,7 @@ async def _restore_bank(
             # into the winner's bank. Refused before `on_bank_created`, so the loser
             # never marks the bank as its own (a crash-retry would delete it).
             if not created:
-                raise ValueError(
+                raise BankRestoreRefusedError(
                     f"Target bank '{bank_id}' was created by another restore while this one ran; "
                     f"nothing was restored. Pass a different target bank id to restore this archive too."
                 )
@@ -1431,86 +1483,114 @@ async def _restore_bank(
     mm_rows = parsed.bank_rows.get("mental_models", []) if restoring.data else []
     mm_embeddings = await _regenerate_mental_model_embeddings(embeddings_model, mm_rows)
 
-    async with acquire_with_retry(backend) as conn:
-        if restoring.data:
-            # After the documents: an attachment row names the document that owns
-            # it, and the queue/curation rows are keyed by units the replay has
-            # just written.
-            result.attachments_imported = await _restore_attachments(
-                conn, bank_id, parsed.attachments, zf, file_storage, document_id_map
-            )
-            operational = await _restore_operational_rows(
-                conn,
-                zf,
-                bank_id,
-                drop_operation_ids=bank_id != source_bank_id,
-                unit_id_map=unit_id_map,
+    # No connection is held across this block: each restore step below is handed the backend
+    # and holds one only around its own database calls. The block used to hold one throughout,
+    # pinning it while the archive's JSON streams were decoded and rows prepared (#6732). It was
+    # never one transaction, so short holds keep every guarantee it had.
+    if restoring.data:
+        # After the documents: an attachment row names the document that owns
+        # it, and the queue/curation rows are keyed by units the replay has
+        # just written.
+        result.attachments_imported = await _restore_attachments(
+            backend, bank_id, parsed.attachments, zf, file_storage, document_id_map
+        )
+        operational = await _restore_operational_rows(
+            backend,
+            zf,
+            bank_id,
+            drop_operation_ids=bank_id != source_bank_id,
+            unit_id_map=unit_id_map,
+            bank_rows_json_encoding=bank_rows_json_encoding,
+        )
+        result.operations_imported = operational.operations
+        result.maintenance_queue_rows_imported = operational.queue_rows
+        result.invalidated_memories_imported = await _restore_invalidated_units(
+            backend,
+            bank_id,
+            _iter_data_rows(zf, "invalidated_memory_units", bank_id),
+            unit_id_map=unit_id_map,
+            document_id_map=document_id_map,
+            bank_rows_json_encoding=bank_rows_json_encoding,
+        )
+        # After the documents they save into.
+        result.sessions_imported = await _restore_rows(
+            backend,
+            "sessions",
+            _imported_sessions(_iter_data_rows(zf, "sessions", bank_id), document_id_map),
+            bank_rows_json_encoding=bank_rows_json_encoding,
+        )
+        # Into wherever the bank keeps its turns: the table, or its memories store.
+        turn_store = store_turn_store(bank_id)
+        if turn_store is None:
+            await _restore_rows(
+                backend,
+                "session_turns",
+                _iter_data_rows(zf, "session_turns", bank_id),
                 bank_rows_json_encoding=bank_rows_json_encoding,
             )
-            result.operations_imported = operational.operations
-            result.maintenance_queue_rows_imported = operational.queue_rows
-            result.invalidated_memories_imported = await _restore_invalidated_units(
-                conn,
-                bank_id,
-                _iter_data_rows(zf, "invalidated_memory_units", bank_id),
-                unit_id_map=unit_id_map,
-                document_id_map=document_id_map,
-                bank_rows_json_encoding=bank_rows_json_encoding,
-            )
+            await index_restored_turns(backend, bank_id)
+        else:
+            await restore_store_turns(turn_store, bank_id, _iter_data_rows(zf, "session_turns", bank_id))
+        await _restore_rows(
+            backend,
+            "session_moments",
+            _iter_data_rows(zf, "session_moments", bank_id),
+            bank_rows_json_encoding=bank_rows_json_encoding,
+        )
 
-            # Synthesized knowledge rides with the memories: the evidence remapped
-            # just above points at the facts the replay has now written, so these
-            # rows are only coherent alongside them.
-            result.mental_models_imported = await _restore_mental_models(
-                conn, mm_rows, parsed.knowledge_pages, bank_rows_json_encoding=bank_rows_json_encoding
-            )
-            # Apply the regenerated embedding + backend-specific lexical state onto the
-            # restored rows (native search_vector already repopulated on insert).
-            await _apply_mental_model_derived_state(conn, bank_id, mm_embeddings, config)
-            # Restored after mental_models so the (mental_model_id, bank_id) FK resolves.
-            # Streamed: every refresh stores a full snapshot, so the history can run to
-            # gigabytes (#6259).
-            result.mental_model_history_imported = await _restore_rows(
-                conn,
-                "mental_model_history",
-                _remapped_evidence(
-                    _retargeted_history(_iter_json_array(zf, "mental_model_history.json"), bank_id), unit_id_map
-                ),
-                bank_rows_json_encoding=bank_rows_json_encoding,
-            )
-            # Page tree after its backing mental models exist (page FK) and
-            # parents-first (self-referential parent_id FK).
-            result.knowledge_pages_imported = await _restore_pages(conn, bank_id, parsed.knowledge_pages)
-            # After the tree AND its mental models exist: the index is derived from rows that
-            # must already be there, and is read back from them rather than from the archive.
-            result.knowledge_pages_indexed = await _index_restored_pages(
-                conn, bank_id, parsed.knowledge_pages, mm_embeddings
-            )
+        # Synthesized knowledge rides with the memories: the evidence remapped
+        # just above points at the facts the replay has now written, so these
+        # rows are only coherent alongside them.
+        result.mental_models_imported = await _restore_mental_models(
+            backend, mm_rows, parsed.knowledge_pages, bank_rows_json_encoding=bank_rows_json_encoding
+        )
+        # Apply the regenerated embedding + backend-specific lexical state onto the
+        # restored rows (native search_vector already repopulated on insert).
+        await _apply_mental_model_derived_state(backend, bank_id, mm_embeddings, config)
+        # Restored after mental_models so the (mental_model_id, bank_id) FK resolves.
+        # Streamed: every refresh stores a full snapshot, so the history can run to
+        # gigabytes (#6259).
+        result.mental_model_history_imported = await _restore_rows(
+            backend,
+            "mental_model_history",
+            _remapped_evidence(
+                _retargeted_history(_iter_json_array(zf, "mental_model_history.json"), bank_id), unit_id_map
+            ),
+            bank_rows_json_encoding=bank_rows_json_encoding,
+        )
+        # Page tree after its backing mental models exist (page FK) and
+        # parents-first (self-referential parent_id FK).
+        result.knowledge_pages_imported = await _restore_pages(backend, bank_id, parsed.knowledge_pages)
+        # After the tree AND its mental models exist: the index is derived from rows that
+        # must already be there, and is read back from them rather than from the archive.
+        result.knowledge_pages_indexed = await _index_restored_pages(
+            backend, bank_id, parsed.knowledge_pages, mm_embeddings
+        )
 
-        if restoring.bank_config:
-            result.directives_imported = await _restore_rows(
-                conn,
-                "directives",
-                parsed.bank_rows.get("directives", []),
-                bank_rows_json_encoding=bank_rows_json_encoding,
-            )
-            result.webhooks_imported = await _restore_rows(
-                conn,
-                "webhooks",
-                parsed.bank_rows.get("webhooks", []),
-                bank_rows_json_encoding=bank_rows_json_encoding,
-            )
+    if restoring.bank_config:
+        result.directives_imported = await _restore_rows(
+            backend,
+            "directives",
+            parsed.bank_rows.get("directives", []),
+            bank_rows_json_encoding=bank_rows_json_encoding,
+        )
+        result.webhooks_imported = await _restore_rows(
+            backend,
+            "webhooks",
+            parsed.bank_rows.get("webhooks", []),
+            bank_rows_json_encoding=bank_rows_json_encoding,
+        )
 
-        if restoring.history:
-            for table in HISTORY_TABLES:
-                rows: Iterable[dict] = _iter_json_array(zf, f"history/{table}.json")
-                rows = _retargeted_history(rows, bank_id) if bank_id != source_bank_id else _pinned(rows, bank_id)
-                result.history_rows_imported += await _restore_rows(
-                    conn,
-                    table,
-                    rows,
-                    bank_rows_json_encoding=bank_rows_json_encoding,
-                )
+    if restoring.history:
+        for table in HISTORY_TABLES:
+            rows: Iterable[dict] = _iter_json_array(zf, f"history/{table}.json")
+            rows = _retargeted_history(rows, bank_id) if bank_id != source_bank_id else _pinned(rows, bank_id)
+            result.history_rows_imported += await _restore_rows(
+                backend,
+                table,
+                rows,
+                bank_rows_json_encoding=bank_rows_json_encoding,
+            )
 
     logger.info(
         "[transfer] Imported bank %s (data=%s, bank_config=%s, history=%s): %d doc(s), %d fact(s), "
@@ -1538,23 +1618,8 @@ async def _restore_bank(
     return result
 
 
-async def _resolve_target_id(backend: Any, bank_id: str, document_id: str, on_conflict: OnConflict) -> str | None:
-    """Decide the document id to write under, or ``None`` to skip.
-
-    Returns the original id when there is no conflict, a fresh id under
-    ``new-id``, the original id under ``replace`` (the insert path cascades the
-    old data away), or ``None`` under ``skip`` when the document already exists.
-    """
-    # Ask whichever store actually holds the document. A bank whose document store is external
-    # leaves the SQL `documents` table empty, so a query there would find nothing and EVERY conflict
-    # mode would go inert: `skip` re-importing the document it was asked to leave alone, `new-id`
-    # keeping the original id instead of duplicating under a fresh one, and `replace` degenerating
-    # to a plain insert — silently, the import reporting success either way.
-    from ..memories import get_memories
-
-    exists = await get_memories().transfer_document_exists(
-        backend=backend, fq_table=fq_table, bank_id=bank_id, document_id=document_id
-    )
+def _target_id_given(document_id: str, exists: bool, on_conflict: OnConflict) -> str | None:
+    """The document id to write under given whether it already exists, or ``None`` to skip."""
     if not exists:
         return document_id
     if on_conflict == "skip":
@@ -1562,6 +1627,20 @@ async def _resolve_target_id(backend: Any, bank_id: str, document_id: str, on_co
     if on_conflict == "new-id":
         return str(uuid.uuid4())
     return document_id  # replace
+
+
+async def _existing_document_ids(backend: Any, bank_id: str, document_ids: list[str]) -> set[str]:
+    """Which of a batch's document ids the bank already holds, asked of the store once per batch."""
+    # Ask whichever store actually holds the documents. A bank whose document store is external
+    # leaves the SQL `documents` table empty, so a query there would find nothing and EVERY conflict
+    # mode would go inert: `skip` re-importing the document it was asked to leave alone, `new-id`
+    # keeping the original id instead of duplicating under a fresh one, and `replace` degenerating
+    # to a plain insert — silently, the import reporting success either way.
+    from ..memories import get_memories
+
+    return await get_memories().transfer_documents_existing(
+        backend=backend, fq_table=fq_table, bank_id=bank_id, document_ids=document_ids
+    )
 
 
 @dataclass
@@ -1637,40 +1716,48 @@ async def _import_document_batch(
 
     store = get_memories()
     if store.store_owned_for(bank_id):
-        # A store's retain session is per document, so a store-owned bank keeps one write each.
-        imported: list[_ImportedFactBatch] = []
-        for doc in prepared:
-            # Fire the same retain.completed webhook retain emits. Factory returns None when no
-            # webhook manager exists.
-            outbox_callback = (
-                outbox_callback_factory([{"document_id": doc.target_id, "tags": list(doc.document.tags)}])
-                if outbox_callback_factory
-                else None
+        # The whole batch goes through ONE retain session: the store buffers every document's body
+        # and facts and commits them as a single write, where a session per document paid one commit
+        # per document — and a store that paces each bank's writes (about one per second, to stay under
+        # its object store's per-object overwrite limit) turned that into days for a large restore. Unit ids
+        # are minted locally, so each document still gets its own.
+        ids_per_doc = await _write_documents_to_store(
+            store=store,
+            entity_resolver=entity_resolver,
+            config=config,
+            bank_id=bank_id,
+            prepared=prepared,
+            log_buffer=log_buffer,
+        )
+        # Creation times and consolidation markers for the whole batch, one call each, where a call
+        # per document (and, for markers, per distinct timestamp within it) was a write each.
+        created = {doc.target_id: doc.document.created_at for doc in prepared if doc.document.created_at}
+        if created:
+            await _restore_created_at(store, bank_id, created)
+        rows = [
+            row
+            for doc, result_unit_ids in zip(prepared, ids_per_doc, strict=True)
+            if result_unit_ids
+            for row in _fact_lifecycle_rows(doc.document.facts, doc.retained_index_by_original, result_unit_ids[0])
+        ]
+        if rows:
+            await store.restore_fact_lifecycle(conn=None, fq_table=fq_table, bank_id=bank_id, rows=rows)
+        if outbox_callback_factory:
+            # The retain.completed webhook for the whole batch in one transaction, after the store's
+            # commit — the same deferral retain makes (#4189): the outbox is SQL and cannot share a
+            # transaction with the store's commit. Factory returns None when no webhook manager exists.
+            outbox_callback = outbox_callback_factory(
+                [{"document_id": doc.target_id, "tags": list(doc.document.tags)} for doc in prepared]
             )
-            result_unit_ids = await _write_document_to_store(
-                store=store,
-                backend=backend,
-                entity_resolver=entity_resolver,
-                config=config,
-                bank_id=bank_id,
-                document=doc.document,
-                target_id=doc.target_id,
-                contents=[RetainContent(content=doc.document.original_text or "")],
-                extracted_facts=doc.extracted_facts,
-                processed_facts=doc.processed_facts,
-                chunk_meta=doc.chunk_meta,
-                legacy_causal_relations=doc.legacy_causal_relations,
-                log_buffer=log_buffer,
-                outbox_callback=outbox_callback,
-            )
-            if result_unit_ids:
-                await store.restore_fact_lifecycle(
-                    conn=None,
-                    fq_table=fq_table,
-                    bank_id=bank_id,
-                    rows=_fact_lifecycle_rows(doc.document.facts, doc.retained_index_by_original, result_unit_ids[0]),
-                )
-            imported.append(_imported_fact_batch(result_unit_ids, doc.retained_index_by_original))
+            if outbox_callback is not None:
+                async with acquire_with_retry(backend) as conn:
+                    async with conn.transaction():
+                        await outbox_callback(conn)
+
+        imported = [
+            _imported_fact_batch(result_unit_ids, doc.retained_index_by_original)
+            for doc, result_unit_ids in zip(prepared, ids_per_doc, strict=True)
+        ]
         logger.debug("[transfer] Imported %d document(s):\n%s", len(prepared), "\n".join(log_buffer))
         return imported
 
@@ -1833,101 +1920,101 @@ def _imported_fact_batch(
     )
 
 
-async def _write_document_to_store(
+async def _write_documents_to_store(
     *,
     store: MemoriesExtension,
-    backend: Any,
     entity_resolver: Any,
     config: Any,
     bank_id: str,
-    document: TransferDocument,
-    target_id: str,
-    contents: list[RetainContent],
-    extracted_facts: list[ExtractedFact],
-    processed_facts: list[ProcessedFact],
-    chunk_meta: list[ChunkMetadata],
-    legacy_causal_relations: list[list[CausalRelation]],
+    prepared: list[_PreparedDocument],
     log_buffer: list[str],
-    outbox_callback: Any,
-) -> list[list[str]]:
-    """Write one imported document into a store that owns the bank's memories, the way retain does.
+) -> list[list[list[str]]]:
+    """Write a batch of imported documents into a store-owned bank through ONE retain session.
 
-    One retain session, one part: the store replaces any prior version of the document, resolves
-    the facts' entity NAMES against its own registry and writes the memories with their causal
-    edges inline. Nothing is written to Postgres. The Postgres steps this replaced left a stray
-    `documents` row (with the carried `created_at` on it), stray `chunks` rows and `entities` rows
-    minted by Postgres and handed to the store as ids, and wrote the archive's legacy causal edges
-    to `memory_links`, where the store never reads them (#4969).
+    Each document goes in the way retain hands one over — its body part (sent even when the archive
+    has no chunks for it: the empty part is what says it has none), then its facts — and every
+    document shares the session, so the store commits the batch as one write rather than one per
+    document. A failure aborts the whole batch; nothing of it is written.
+    Returns each document's unit ids, in ``prepared`` order.
+
+    The store replaces any prior version of each document, resolves the facts' entity NAMES against
+    its own registry and writes the memories with their causal edges inline. Nothing is written to
+    Postgres. The Postgres steps this replaced left a stray `documents` row (with the carried
+    `created_at` on it), stray `chunks` rows and `entities` rows minted by Postgres and handed to the
+    store as ids, and wrote the archive's legacy causal edges to `memory_links`, where the store
+    never reads them (#4969). Before batching, each document had a session of its own, which cost the
+    store one commit per document.
     """
-    # The archive's legacy edge types ride the facts' own causal relations: a store keeps causal
-    # edges on the memory, and `build_fact_records` carries any relation type through.
-    for processed, legacy in zip(processed_facts, legacy_causal_relations):
-        if legacy:
-            processed.causal_relations = [*processed.causal_relations, *legacy]
-
     from ..memories.base import RetainDocumentPart, document_record_metadata
 
-    text = document.original_text or ""
-    content_hash = hashlib.sha256((fact_extraction._sanitize_text(text) or "").encode()).hexdigest()
+    out: list[list[list[str]]] = []
     session = await store.begin_retain(bank_id=bank_id, config=config)
     try:
-        # The document body rides the session, as it does on retain: a session owns the body and
-        # commits it in the same entry as the facts. A store may write facts only once it holds
-        # their document's chunks, so a session handed facts alone can drop them.
-        await session.add(
-            RetainDocumentPart(
-                document_id=target_id,
-                document_body=text,
-                content_hash=content_hash,
-                chunk_offset=0,
-                chunk_texts=[c.chunk_text for c in sorted(document.chunks, key=lambda c: c.chunk_index)],
-                facts=[],
-                tags=list(document.tags or []),
-                metadata=document_record_metadata(document.retain_params, None),
+        for doc in prepared:
+            document = doc.document
+            # The archive's legacy edge types ride the facts' own causal relations: a store keeps
+            # causal edges on the memory, and `build_fact_records` carries any relation type through.
+            for processed, legacy in zip(doc.processed_facts, doc.legacy_causal_relations):
+                if legacy:
+                    processed.causal_relations = [*processed.causal_relations, *legacy]
+            text = document.original_text or ""
+            content_hash = hashlib.sha256((fact_extraction._sanitize_text(text) or "").encode()).hexdigest()
+            # The document body rides the session, as it does on retain: a session owns the body and
+            # commits it in the same entry as the facts. A store may write facts only once it holds
+            # their document's chunks, so a session handed facts alone can drop them. Sent even when the
+            # archive has no chunks for the document: the empty part is what says it has none (see
+            # `RetainDocumentPart.chunk_texts`).
+            await session.add(
+                RetainDocumentPart(
+                    document_id=doc.target_id,
+                    document_body=text,
+                    content_hash=content_hash,
+                    chunk_offset=0,
+                    chunk_texts=[c.chunk_text for c in sorted(document.chunks, key=lambda c: c.chunk_index)],
+                    facts=[],
+                    tags=list(document.tags or []),
+                    metadata=document_record_metadata(document.retain_params, None),
+                )
             )
-        )
-        result_unit_ids = await orchestrator._streaming_session_retain(
-            session=session,
-            bank_id=bank_id,
-            batch_contents=contents,
-            batch_extracted=extracted_facts,
-            batch_processed=processed_facts,
-            batch_chunk_meta=chunk_meta,
-            chunk_index_offset=0,
-            effective_doc_id=target_id,
-            combined_content=text,
-            content_hash=content_hash,
-            merged_tags=list(document.tags or []),
-            retain_params=document.retain_params,
-            is_first_batch=True,
-            doc_tracking_done=[False],
-            doc_replace_done=[False],
-            entity_resolver=entity_resolver,
-            log_buffer=log_buffer,
-        )
+            out.append(
+                await orchestrator._streaming_session_retain(
+                    session=session,
+                    bank_id=bank_id,
+                    batch_contents=[RetainContent(content=text)],
+                    batch_extracted=doc.extracted_facts,
+                    batch_processed=doc.processed_facts,
+                    batch_chunk_meta=doc.chunk_meta,
+                    chunk_index_offset=0,
+                    effective_doc_id=doc.target_id,
+                    combined_content=text,
+                    content_hash=content_hash,
+                    merged_tags=list(document.tags or []),
+                    retain_params=document.retain_params,
+                    is_first_batch=True,
+                    doc_tracking_done=[False],
+                    doc_replace_done=[False],
+                    entity_resolver=entity_resolver,
+                    log_buffer=log_buffer,
+                )
+            )
         await session.commit()
     except BaseException:
         await session.abort()
         raise
+    return out
 
-    if document.created_at is not None:
-        try:
-            await store.restore_document_created_at(
-                conn=None, fq_table=fq_table, bank_id=bank_id, document_id=target_id, created_at=document.created_at
-            )
-        except NotImplementedError:
-            logger.info(
-                "[transfer] The memories store keeps no document creation time; document %s shows its import time",
-                target_id,
-            )
 
-    # The retain.completed webhook, after the store has committed — the same deferral retain
-    # makes (#4189): the outbox is SQL and cannot share a transaction with the store's commit.
-    if outbox_callback is not None:
-        async with acquire_with_retry(backend) as conn:
-            async with conn.transaction():
-                await outbox_callback(conn)
-    return result_unit_ids
+async def _restore_created_at(store: MemoriesExtension, bank_id: str, created: dict[str, datetime]) -> None:
+    """Put the archive's creation times back on imported documents, if the store keeps one."""
+    try:
+        await store.restore_documents_created_at(
+            conn=None, fq_table=fq_table, bank_id=bank_id, created_at_by_document=created
+        )
+    except NotImplementedError:
+        logger.info(
+            "[transfer] The memories store keeps no document creation time; %d document(s) show their import time",
+            len(created),
+        )
 
 
 def _fact_lifecycle_rows(

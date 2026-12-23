@@ -14,7 +14,7 @@ import math
 import sys
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import pytest
 from PIL import Image
@@ -39,7 +39,10 @@ _AXES = ("red", "blue", "key", "password", "invoice", "audio", "video", "green")
 class FakeEmbedder(KnowledgeEmbedder):
     provider = "fake"
     model = "fake"
-    dimension = len(_AXES)
+    # The default knowledge embedder's size, zero-padded past the axes. The vector column is pinned once per
+    # schema and every xdist worker shares one: a smaller fake re-pinned it under a worker that still cached
+    # the old size, and that worker's next insert failed "expected 768 dimensions, not 8" (#6987).
+    dimension = 768
     modalities = frozenset({"text", "image", "audio", "video"})
 
     def __init__(self, modalities: frozenset[str] | None = None) -> None:
@@ -50,7 +53,7 @@ class FakeEmbedder(KnowledgeEmbedder):
     @staticmethod
     def _text(text: str) -> list[float]:
         words = text.lower()
-        return [float(words.count(axis)) for axis in _AXES]
+        return [float(words.count(axis)) for axis in _AXES] + [0.0] * (FakeEmbedder.dimension - len(_AXES))
 
     @staticmethod
     def _norm(v: list[float]) -> list[float]:
@@ -62,10 +65,10 @@ class FakeEmbedder(KnowledgeEmbedder):
             return self._norm(self._text(item.text or ""))
         if item.modality == "image":
             r, g, b = Image.open(io.BytesIO(item.data or b"")).convert("RGB").resize((1, 1)).getpixel((0, 0))
-            v = [0.0] * len(_AXES)
+            v = [0.0] * FakeEmbedder.dimension
             v[0], v[1], v[7] = r / 255, b / 255, g / 255
             return self._norm(v)
-        v = [0.0] * len(_AXES)
+        v = [0.0] * FakeEmbedder.dimension
         v[_AXES.index(item.modality)] = 1.0
         return v
 
@@ -174,6 +177,12 @@ def test_windows_cover_the_media_with_overlap_and_fold_a_short_tail():
     # A 5s tail after the last full window is folded into it rather than standing alone.
     assert spans(120, 60, 5)[-1][1] == 120
     assert all(end - start >= 20 for start, end in spans(121, 60, 5))
+
+
+def test_worker_setup_is_a_no_op_without_the_resource_module(monkeypatch):
+    """Windows has no ``resource`` module: the worker initializer must skip, not crash (#7732)."""
+    monkeypatch.setitem(sys.modules, "resource", None)  # makes `import resource` raise ImportError
+    media._first_to_kill(1 << 30)
 
 
 def test_pdf_becomes_one_page_image_per_passage():
@@ -379,6 +388,25 @@ def test_a_pdf_page_that_cannot_load_is_skipped_and_the_rest_kept():
 def test_unreadable_media_is_a_media_error():
     with pytest.raises(media.MediaError, match="unreadable media"):
         list(media.split_media(b"not a video", "video", window_seconds=30, overlap_seconds=5, max_seconds=60))
+
+
+def test_without_pyav_every_media_step_says_so(monkeypatch):
+    # The slim image has no PyAV. The length check used to import it first and fail with a raw
+    # ModuleNotFoundError, which the worker retried; a MediaError fails the file once, and says why.
+    clip = _tone(1, video=False)
+    monkeypatch.setitem(sys.modules, "av", None)
+    calls = {
+        "probe": lambda: media.probe(clip),
+        "split_media": lambda: list(
+            media.split_media(clip, "audio", window_seconds=30, overlap_seconds=5, max_seconds=60)
+        ),
+        "decode_audio_pcm": lambda: media.decode_audio_pcm(clip),
+        "decode_video_frames": lambda: media.decode_video_frames(clip),
+        "split_image (HEIC fallback)": lambda: media.split_image(b"not an image Pillow reads"),
+    }
+    for call in calls.values():
+        with pytest.raises(media.MediaError, match="need PyAV"):
+            call()
 
 
 # --- HTTP ---------------------------------------------------------------------------------------
@@ -759,6 +787,30 @@ async def test_rewriting_a_document_is_a_noop_when_unchanged_and_a_replace_other
     assert await _search(api_client, kb, query="blue") == []
 
 
+async def test_a_document_id_with_slashes_is_reachable_on_every_document_route(api_client, kb):
+    # Path-like ids are natural when syncing a docs tree (#6910); the routes must take them
+    # raw or as %2F, like the memory-bank document routes (#92).
+    doc_id = "guides/setup/page"
+    r = await _upload(api_client, kb, [("page.png", _png((255, 0, 0)), "image/png")], [{"document_id": doc_id}])
+    assert r.status_code == 202, r.text
+
+    for path in (doc_id, "guides%2Fsetup%2Fpage"):
+        detail = await api_client.get(f"{KB}/{kb}/documents/{path}")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["document_id"] == doc_id
+    detail = detail.json()
+    # The URLs the API hands out work too, and the suffixed routes are not swallowed into the id.
+    original = await api_client.get(detail["document_url"])
+    assert original.status_code == 200 and original.headers["content-type"] == "image/png"
+    media = await api_client.get(detail["passages"][0]["passage_url"])
+    assert media.status_code == 200 and media.headers["content-type"] == "image/png"
+    assert (await api_client.get(f"{KB}/{kb}/documents/{doc_id}/file")).status_code == 200
+    assert (await api_client.get(f"{KB}/{kb}/documents/{doc_id}/passages/0/media")).status_code == 200
+
+    assert (await api_client.delete(f"{KB}/{kb}/documents/{doc_id}")).status_code == 200
+    assert (await api_client.get(f"{KB}/{kb}/documents/{doc_id}")).status_code == 404
+
+
 async def test_bad_writes_are_refused_or_reported_never_silently_dropped(api_client, kb, fake_embedder):
     r = await _upload(api_client, kb, [("x.zip", b"PK..", "application/zip")])
     assert r.status_code == 415
@@ -1011,8 +1063,11 @@ async def test_a_search_by_an_image_sends_the_picture_as_the_query_even_without_
     (query,) = judge.queries
     assert isinstance(query, dict) and query["text"] == "blue" and query["type"] == "image"
 
-    # A reranker that reads no images is sent the text, and an image alone is not reranked.
+    # A reranker that reads no images is sent the text, and an image alone is not reranked. The pages have
+    # no text then, so they are not shown: a second note gives the reranker two candidates to compare.
     judge.settings["kb_reranker_images"] = False
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "more", "text": "more notes"}]})
+    assert r.status_code == 200, r.text
     judge.queries.clear()
     await _search(api_client, kb, query="blue", query_image=b64)
     assert judge.queries == ["blue"]
@@ -1121,6 +1176,7 @@ async def test_a_picture_too_small_for_the_reranker_is_judged_by_its_text(api_cl
     hits = await _search(api_client, kb, query="blue icon")
     assert {h["document_id"] for h in hits} == {"icon", "faq"}
     assert judge.pictures == []
+    assert "" not in judge.texts  # the icon has no text either: it is not shown, it keeps its place
 
 
 async def test_a_reranker_without_images_judges_pages_by_their_text(api_client, kb, judge):
@@ -1134,6 +1190,24 @@ async def test_a_reranker_without_images_judges_pages_by_their_text(api_client, 
     assert r.status_code == 200, r.text  # not a 503 for the picture it cannot take
     assert judge.pictures == []
     assert "Emergency exits are on floor nine" in judge.texts
+
+
+async def test_hits_with_nothing_to_read_are_not_sent_to_the_reranker(api_client, kb, judge):
+    # A recording, and a picture with pictures not sent, have no text: scoring "" says nothing about them.
+    judge.settings["kb_reranker_images"] = False
+    await _upload(
+        api_client,
+        kb,
+        [("talk.m4a", _tone(6, video=False), "audio/mp4"), ("a.png", _png((0, 0, 255), size=(300, 300)), "image/png")],
+        [{"document_id": "talk"}, {"document_id": "a"}],
+    )
+    items = [{"document_id": "faq", "text": "ferry times"}, {"document_id": "notes", "text": "ferry tickets"}]
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+    assert r.status_code == 200, r.text
+
+    hits = await _search(api_client, kb, query="ferry")
+    assert {h["document_id"] for h in hits} == {"talk", "a", "faq", "notes"}
+    assert judge.requests == [2] and "" not in judge.texts
 
 
 async def test_the_rerank_fills_one_request_and_a_low_budget_holds_less(api_client, kb, judge, monkeypatch):
@@ -1536,6 +1610,53 @@ async def test_media_is_embedded_with_its_name_and_tags_in_one_input():
     assert named[1]["type"] == "audio_url" and [p["type"] for p in bare] == ["audio_url"]
 
 
+async def test_tags_the_server_keeps_out_of_embeddings_still_filter(api_client, kb, fake_embedder, monkeypatch):
+    # An integration's own bookkeeping tags (an id, a version) say nothing about the picture: they are
+    # stored and filter like any tag, but the embedder sees only the tags that describe the content.
+    from hindsight_api.config import clear_config_cache
+
+    monkeypatch.setenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS", r"sync:[0-9a-f]+|sync-version:.*")
+    clear_config_cache()
+    try:
+        fake_embedder.calls.clear()
+        tags = ["kit:sports", "sync:9f3a", "sync-version:7", "sync:not-an-id"]
+        r = await _upload(
+            api_client, kb, [("ball.png", _png((200, 90, 20)), "image/png")], [{"document_id": "ball", "tags": tags}]
+        )
+        assert r.is_success, r.text
+        (image,) = [i for call in fake_embedder.calls for i in call if i.modality == "image"]
+        # Matched against the whole tag: "sync:not-an-id" is not an id, so it stays.
+        assert image.tags == ("kit:sports", "sync:not-an-id") and image.title == "ball"
+        detail = (await api_client.get(f"{KB}/{kb}/documents/ball")).json()
+        assert sorted(detail["tags"]) == sorted(tags)
+        hits = await _search(api_client, kb, query="ball", tags=["sync:9f3a"])
+        assert [h["document_id"] for h in hits] == ["ball"]
+    finally:
+        monkeypatch.delenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS")
+        clear_config_cache()
+
+    fake_embedder.calls.clear()
+    r = await _upload(
+        api_client, kb, [("cup.png", _png((20, 90, 200)), "image/png")], [{"document_id": "cup", "tags": ["sync:9f3a"]}]
+    )
+    assert r.is_success, r.text
+    (image,) = [i for call in fake_embedder.calls for i in call if i.modality == "image"]
+    assert image.tags == ("sync:9f3a",)  # unset: every tag, as before
+
+
+def test_an_invalid_embed_exclude_pattern_is_refused_at_startup(monkeypatch):
+    from hindsight_api.config import clear_config_cache, get_config
+
+    monkeypatch.setenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS", "sync:(")
+    clear_config_cache()
+    try:
+        with pytest.raises(ValueError, match="HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS is not a valid regular expression"):
+            get_config()
+    finally:
+        monkeypatch.delenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS")
+        clear_config_cache()
+
+
 async def test_remote_embedder_retries_a_dropped_connection():
     from aiohttp import web
 
@@ -1670,6 +1791,19 @@ def test_the_file_name_is_the_title_unless_it_was_made_up_from_the_id():
     for meaningless in ("1007129816.jpg", "IMG_4821.JPG", "video7020.mp4", "scan_003.pdf", "deadbeef01.png"):
         assert title("x", meaningless) is None, meaningless
     assert title("x", "face.png") == "face"  # a short word that happens to be hex is still a word
+    # A hex ID is a hash, even where it holds a run of letters ("eafa", "cafe") that reads like a word.
+    for hashed in (
+        "0002c6eafa154e8bb08ebafb715a8d46.jpg",
+        "9f1cafe0d2b74e31a8c5bd06e4f27a93.png",
+        "3f9a1c0b-e2d8-4f7a-a91e-5c2b7d0e6f14.png",
+        "3f9a1c0b-face-4f7a-a91e-5c2b7d0e6f14.png",  # a UUID group can read as a word
+    ):
+        assert title("x", hashed) is None, hashed
+    # Real words made of hex letters keep their titles.
+    assert title("x", "cafe_table.glb") == "cafe table"
+    assert title("x", "bed_frame_02.glb") == "bed frame 02"
+    assert title("x", "decade_facade.png") == "decade facade"
+    assert title("x", "face0001.png") == "face0001"  # a word and a frame number, not a hash
 
 
 def test_pdf_page_text_is_packed_by_whole_lines():
@@ -1973,6 +2107,22 @@ async def test_an_async_ingest_is_one_parent_split_into_children_by_size(
         assert meta["parent_operation_id"] == parent and by_id[p["operation_id"]]["status"] == "completed"
 
 
+async def test_async_ingest_parents_are_marked_as_parents(api_client, kb, fake_embedder):
+    # Regression (#6929): parents lacked is_parent, so exclude_parents still listed them and get showed no children.
+    parents = []
+    for n in range(3):
+        r = await api_client.post(
+            f"{KB}/{kb}/ingest", json={"items": [{"document_id": f"p{n}", "text": f"note {n}"}], "async": True}
+        )
+        assert r.status_code == 202, r.text
+        parents.append(r.json()["operation_ids"][0])
+    assert (await api_client.get(f"{KB}/{kb}/operations")).json()["total"] == 6  # a parent and a child each
+    listed = (await api_client.get(f"{KB}/{kb}/operations", params={"exclude_parents": "true"})).json()
+    assert listed["total"] == 3 and not {o["id"] for o in listed["operations"]} & set(parents), listed
+    parent = (await api_client.get(f"{KB}/{kb}/operations/{parents[0]}")).json()
+    assert [c["sub_batch_index"] for c in parent["child_operations"]] == [1], parent
+
+
 async def test_a_sync_ingest_is_still_processed_in_one_batch(api_client, kb, fake_embedder, counted, child_bytes):
     counts, payloads = counted
     child_bytes(10)
@@ -2172,7 +2322,9 @@ async def test_writes_for_a_replaced_version_leave_the_newer_one_alone(api_clien
     newer = (await store.get_documents(kb, ["d"]))["d"]
     # A batch still working on the first version fails it, or commits its passages, too late.
     await store.set_statuses(kb, [StatusUpdate("d", "failed", "old version broke", storage_key="gone")])
-    stale = KnowledgePassage(index=0, modality="text", text="first red", embedding=[1.0] + [0.0] * (len(_AXES) - 1))
+    stale = KnowledgePassage(
+        index=0, modality="text", text="first red", embedding=[1.0] + [0.0] * (FakeEmbedder.dimension - 1)
+    )
     replaced = await store.replace_passages(kb, [PassageReplacement("d", [stale], storage_key="gone")])
     assert (replaced.stale_media_keys, replaced.skipped_document_ids) == ([], ["d"])
     after = (await store.get_documents(kb, ["d"]))["d"]
@@ -2207,6 +2359,23 @@ async def test_staged_pieces_stay_out_of_sight_until_their_commit(api_client, me
     assert texts == ["new red one", "new red two", "new red three", "new red four"]
     assert (await store.get_documents(kb, ["d"]))["d"].passage_count == 4
     assert "old blue" not in [h["text"] for h in await _search(api_client, kb, query="blue")]
+
+
+async def test_staged_pieces_keep_what_their_views_are_of(api_client, memory, kb, fake_embedder):
+    """A file too big for one batch's memory is staged in pieces and moved in at its commit. Views marked in an
+    early piece keep their ``view_of`` through the move, so search still returns their thing once."""
+    from hindsight_api.knowledge.store import PassageReplacement, PassageStage
+
+    store = get_knowledge_service(memory).store
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "d", "text": "old blue"}]})
+    assert r.status_code == 200, r.text
+    key = (await store.get_documents(kb, ["d"]))["d"].storage_key
+    early = [replace(p, view_of="model") for p in _passages(0, "red one", "red two")]
+    assert await store.stage_passages(kb, [PassageStage("d", early, key)]) == []
+    last = [replace(p, view_of="model") for p in _passages(2, "red three")]
+    done = await store.replace_passages(kb, [PassageReplacement("d", last, key, staged=2)])
+    assert done.skipped_document_ids == []
+    assert [p.view_of for p in (await store.list_passages(kb, ["d"]))["d"]] == ["model"] * 3
 
 
 async def test_a_piece_for_a_replaced_file_is_skipped(api_client, memory, kb):
@@ -2434,9 +2603,13 @@ async def _run_as_worker(memory, poller, child: dict, retry_count: int) -> dict:
 
 
 @pytest.mark.xdist_group("worker_tests")
-async def test_a_rate_limited_embedder_defers_the_batch_instead_of_failing_it(
+async def test_a_rate_limited_embedder_spends_retries_then_fails_the_batch(
     api_client, memory, kb, fake_embedder, counted, monkeypatch
 ):
+    """A 429 the embedder's own retries did not clear is retried like a retain's, within
+    HINDSIGHT_API_WORKER_MAX_RETRIES, then fails. It used to be deferred with no cap, so a quota that
+    never clears (a monthly spend cap) re-embedded the batch every few minutes forever (#7043)."""
+    from hindsight_api.config import get_config
     from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
     from hindsight_api.worker import WorkerPoller
 
@@ -2446,9 +2619,10 @@ async def test_a_rate_limited_embedder_defers_the_batch_instead_of_failing_it(
     assert r.status_code == 202, r.text
     child = payloads[0]
     service = get_knowledge_service(memory)
+    ids = [i["document_id"] for i in items]
     # Run the child again as the worker would, its documents back to pending, against an embedder that
     # keeps answering 429 after its own retries.
-    await service.store.set_statuses(kb, [StatusUpdate(i["document_id"], "pending") for i in items])
+    await service.store.set_statuses(kb, [StatusUpdate(i, "pending") for i in ids])
 
     async def busy(_items):
         raise UpstreamHTTPError(429, "Too Many Requests", {}, "http://gateway/v1/embeddings")
@@ -2459,22 +2633,15 @@ async def test_a_rate_limited_embedder_defers_the_batch_instead_of_failing_it(
     async def attempt(retry_count: int) -> dict:
         return await _run_as_worker(memory, poller, child, retry_count)
 
-    # On its last retry, too: a rate limit is "not now", not a failure, so nothing is used up or lost.
-    row = await attempt(retry_count=3)
-    assert row["status"] == "pending" and (row["retry_count"] or 0) == 0, row
-    assert row["result_metadata"]["rate_limit_defers"] == 1
-    assert {d.status for d in (await service.store.get_documents(kb, [i["document_id"] for i in items])).values()} == {
-        "pending"
-    }
-    assert (await attempt(retry_count=0))["result_metadata"]["rate_limit_defers"] == 2  # counted, and backing off
-
-    # Anything else still uses up a retry, as before.
-    async def broken(_items):
-        raise UpstreamHTTPError(500, "Internal Server Error", {}, "http://gateway/v1/embeddings")
-
-    monkeypatch.setattr(fake_embedder, "embed_documents", broken)
+    # With retries left it is retried, and its documents stay on their way.
     row = await attempt(retry_count=0)
     assert row["status"] == "pending" and row["retry_count"] == 1, row
+    assert {d.status for d in (await service.store.get_documents(kb, ids)).values()} == {"pending"}
+
+    # On its last retry it fails, and so do its documents: nothing is left pending for good.
+    row = await attempt(retry_count=get_config().worker_max_retries)
+    assert row["status"] == "failed", row
+    assert {d.status for d in (await service.store.get_documents(kb, ids)).values()} == {"failed"}
 
 
 async def test_a_store_shedding_an_upload_answers_503_with_retry_after(api_client, memory, kb, monkeypatch):
@@ -2561,6 +2728,193 @@ async def test_media_hits_cost_a_fixed_amount_of_the_budget(api_client, kb):
     assert len(await _search(api_client, kb, query="red", max_tokens=3 * MEDIA_HIT_TOKENS)) == 3
 
 
+def _picture_hits(*hits: tuple[str, int, str | None]) -> list:
+    """Ranked picture hits, best first, as (document, passage index, view_of)."""
+    from hindsight_api.knowledge.store import KnowledgeDocument, KnowledgePassage, SearchHit
+
+    documents = {
+        d: KnowledgeDocument(
+            document_id=d,
+            filename=f"{d}.glb",
+            content_type="model/gltf-binary",
+            media_type="document",
+            size_bytes=1,
+            storage_key=None,
+            content_hash=d,
+            status="ready",
+            error=None,
+            passage_count=4,
+            tags=[],
+        )
+        for d, _, _ in hits
+    }
+    return [
+        SearchHit(KnowledgePassage(i, "image", view_of=view_of), documents[d], 1.0 - n / 10)
+        for n, (d, i, view_of) in enumerate(hits)
+    ]
+
+
+def test_views_of_one_thing_come_back_as_one_result():
+    """Pictures an extension marks as views of one thing (a 3D model drawn from its corners) are one result:
+    the best-ranked view. The others are left out at no cost, and the trace says which result shows them."""
+    from hindsight_api.knowledge.service import MEDIA_HIT_TOKENS, SearchTrace
+
+    class _Engine:
+        _knowledge_service = None
+
+    service = get_knowledge_service(_Engine())  # type: ignore[arg-type]
+    hits = _picture_hits(
+        ("car", 0, "model"), ("car", 2, "model"), ("van", 1, "model"), ("car", 3, "model"), ("bus", 0, "model")
+    )
+    trace = SearchTrace()
+    budgeted = service._within_budget(hits, {}, 2 * MEDIA_HIT_TOKENS, trace)
+    assert [(i.hit.document.document_id, i.hit.passage.index) for i in budgeted.items] == [("car", 0), ("van", 1)]
+    assert budgeted.tokens_used == 2 * MEDIA_HIT_TOKENS
+    assert [(t.outcome, t.merged_into is hits[0]) for t in trace.hits] == [
+        ("returned", False),
+        ("merged", True),
+        ("returned", False),
+        ("merged", True),
+        ("over_budget", False),
+    ]
+    assert [s.action for s in trace.budget_steps] == ["media", "merged", "media", "merged", "skipped"]
+
+
+def test_pictures_not_marked_as_views_stay_results_of_their_own():
+    """Only the extension's mark groups pictures. Unmarked pictures of one file (keyframes, a PDF's pages) are
+    each a result, and so are two different things in one file."""
+    from hindsight_api.knowledge.service import MEDIA_HIT_TOKENS
+
+    class _Engine:
+        _knowledge_service = None
+
+    service = get_knowledge_service(_Engine())  # type: ignore[arg-type]
+    unmarked = _picture_hits(("clip", 4, None), ("clip", 0, None), ("clip", 7, None))
+    assert [i.hit.passage.index for i in service._within_budget(unmarked, {}, 3 * MEDIA_HIT_TOKENS).items] == [4, 0, 7]
+    two_things = _picture_hits(("set", 0, "chair"), ("set", 1, "table"), ("set", 2, "chair"))
+    assert [i.hit.passage.index for i in service._within_budget(two_things, {}, 3 * MEDIA_HIT_TOKENS).items] == [0, 1]
+
+
+class _RanksPictures:
+    """A store whose search returns the pictures it was built with, as deep as it is asked."""
+
+    def __init__(self, hits: list) -> None:
+        self.hits = hits
+        self.asked: list[int] = []
+
+    async def search(self, bank_id: str, vector: list[float], *, top_k: int, **_: object) -> "StoreSearchResult":
+        from hindsight_api.knowledge.store import StoreSearchResult
+
+        self.asked.append(top_k)
+        return StoreSearchResult(self.hits[:top_k])
+
+
+@dataclass
+class _Searched:
+    #: (document, passage index) of each hit ``_search`` kept, best first.
+    kept: list[tuple[str, int]]
+    #: Each depth the store was asked for, in order.
+    asked: list[int]
+
+
+async def _searched(monkeypatch, hits: list, depth: int) -> _Searched:
+    """What ``_search`` keeps from a store holding ``hits``, ``depth`` deep, and each depth it asked the store for."""
+    from hindsight_api.knowledge import service as service_module
+
+    class _Engine:
+        _knowledge_service = None
+
+    monkeypatch.setitem(service_module.SEARCH_CANDIDATES, "low", depth)
+    service = get_knowledge_service(_Engine())  # type: ignore[arg-type]
+    store = _RanksPictures(hits)
+    service._store = store
+    request = service_module.SearchRequest(
+        query="car", query_image=None, filters=service_module.SearchFilters(), budget="low"
+    )
+    found = await service._search("bank", request, [0.0], rerank=False)
+    return _Searched([(h.document.document_id, h.passage.index) for h in found.hits], store.asked)
+
+
+async def test_a_search_short_of_things_asks_again_as_deep_as_their_views_need(monkeypatch):
+    """Views of one thing count once toward the depth. When the depth's hits hold fewer things than the depth
+    because of views, the search asks the store once more, as deep as the views per thing it saw need, and keeps
+    the views it finds of the first ``depth`` things."""
+    hits = _picture_hits(
+        ("car", 0, "model"),
+        ("car", 1, "model"),
+        ("van", 0, "model"),
+        ("car", 2, "model"),
+        ("bus", 0, "model"),
+        ("van", 1, "model"),
+        ("cab", 0, "model"),
+        ("bus", 1, "model"),
+    )
+    # 3 hits held 2 things, 1.5 views each: 3 things need 4.5 hits, asked again 5 deep.
+    got = await _searched(monkeypatch, hits, depth=3)
+    assert got.asked == [3, 5]
+    assert got.kept == [("car", 0), ("car", 1), ("van", 0), ("car", 2), ("bus", 0)]
+
+
+async def test_a_search_with_no_views_asks_the_store_once(monkeypatch):
+    """Unmarked results are each a thing of their own: the depth's hits are the depth's things, as before."""
+    hits = _picture_hits(("clip", 4, None), ("clip", 0, None), ("clip", 7, None), ("clip", 2, None))
+    got = await _searched(monkeypatch, hits, depth=2)
+    assert got.asked == [2]
+    assert got.kept == [("clip", 4), ("clip", 0)]
+
+
+async def test_a_bank_with_fewer_hits_than_the_depth_is_not_asked_again(monkeypatch):
+    """The store returning less than it was asked for has nothing deeper to give."""
+    hits = _picture_hits(("car", 0, "model"), ("car", 1, "model"), ("van", 0, "model"))
+    got = await _searched(monkeypatch, hits, depth=5)
+    assert got.asked == [5]
+    assert got.kept == [("car", 0), ("car", 1), ("van", 0)]
+
+
+async def test_the_second_ask_is_bounded_and_the_search_stops_there(monkeypatch):
+    """One thing's many views ask at most ``MAX_VIEWS_PER_THING`` times deeper, once: still short, the search
+    returns what it holds rather than asking again."""
+    from hindsight_api.knowledge.service import MAX_VIEWS_PER_THING
+
+    # 20 hits, all views of one car: 20 views per thing, asked again at most 16 times deeper, and only once.
+    hits = _picture_hits(*[("car", n, "model") for n in range(40)], ("van", 0, "model"))
+    got = await _searched(monkeypatch, hits, depth=20)
+    assert got.asked == [20, 20 * MAX_VIEWS_PER_THING]
+    assert {d for d, _ in got.kept} == {"car", "van"}
+
+
+def test_only_named_views_of_pictures_and_clips_are_stored():
+    """A ``view_of`` on text, or an empty one (or one that was only NUL), is not stored: the API would show a
+    grouping search never makes."""
+    from hindsight_api.knowledge.ingest_strategy import OutputPassage
+    from hindsight_api.knowledge.service import _drafts_of
+
+    drafts = _drafts_of(
+        [
+            OutputPassage(modality="text", text="red", view_of="model"),
+            OutputPassage(modality="image", data=b"x", mime="image/png", view_of=""),
+            OutputPassage(modality="image", data=b"x", mime="image/png", view_of="\x00"),
+            OutputPassage(modality="image", data=b"x", mime="image/png", view_of="model"),
+        ]
+    )
+    assert [d.view_of for d in drafts] == [None, None, None, "model"]
+
+
+async def test_a_text_hit_is_a_thing_of_its_own_even_marked_as_a_view(monkeypatch):
+    """Text is cut into windows, not views: a text hit counts as its own thing, whatever its ``view_of``, and so
+    does a picture whose ``view_of`` is empty."""
+    from hindsight_api.knowledge.store import KnowledgePassage, SearchHit
+
+    pictures = _picture_hits(("car", 0, "model"), ("car", 1, "model"), ("pic", 0, ""), ("pic", 1, ""))
+    note_document = _picture_hits(("note", 0, None))[0].document
+    note = SearchHit(KnowledgePassage(0, "text", text="red", view_of="model"), note_document, 0.95)
+    hits = [note, pictures[0], pictures[1], pictures[2], pictures[3]]
+    # The first 3 hits hold 2 things (the note, the car): asked again ceil(3 * 3 / 2) = 5 deep.
+    got = await _searched(monkeypatch, hits, depth=3)
+    assert got.asked == [3, 5]
+    assert got.kept == [("note", 0), ("car", 0), ("car", 1), ("pic", 0)]
+
+
 async def test_a_small_bank_finds_its_passages_next_to_a_big_one(api_client, memory, kb, monkeypatch):
     """A small bank's search walks its own vectors, not a big bank's (#6607).
 
@@ -2587,7 +2941,7 @@ async def test_a_small_bank_finds_its_passages_next_to_a_big_one(api_client, mem
                 "INSERT INTO kb_passages (bank_id, document_id, idx, modality, embedding) "
                 "SELECT $1, 'd', i, 'text', $2::vector FROM generate_series(1, 3000) i",
                 big,
-                str(FakeEmbedder._norm([1.0] * len(_AXES))),
+                str(FakeEmbedder._norm(FakeEmbedder._text(" ".join(_AXES)))),  # one of each axis
             )
             await conn.execute("ANALYZE kb_passages")
         for n, color in enumerate(((255, 0, 0), (0, 0, 255), (0, 255, 0))):
@@ -2839,21 +3193,26 @@ async def test_each_bank_has_its_own_vector_index_that_its_search_uses(api_clien
     once other banks' vectors crowded out the filtered ones)."""
     from hindsight_api.engine.db_utils import acquire_with_retry
     from hindsight_api.engine.schema import fq_table
+    from hindsight_api.knowledge.store import _bank_index
 
     other = f"kb-{uuid.uuid4().hex[:8]}"
     assert (await api_client.post(KB, json={"bank_id": other})).status_code == 200
     r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "a", "text": "red key"}]})
     assert r.status_code == 200, r.text
 
-    # The catalog, directly: which indexes exist is a storage fact no API reports.
+    # The catalog, directly: which indexes exist is a storage fact no API reports. Looked up by
+    # name, never by definition: pg_indexes renders the definition of every index on the shared
+    # table, and another worker dropping its bank's index meanwhile fails that with "cache lookup
+    # failed for attribute" (#7552).
     async def indexes(bank_id: str) -> list[str]:
+        names = [_bank_index(table, bank_id) for table in ("kb_passages", "kb_passage_vectors")]
         async with acquire_with_retry(await memory._get_backend()) as conn:
             rows = await conn.fetch(
-                "SELECT indexname FROM pg_indexes WHERE tablename IN ('kb_passages', 'kb_passage_vectors') "
-                "AND indexdef LIKE '%hnsw%' AND indexdef LIKE $1",
-                f"%bank_id = '{bank_id}'%",
+                "SELECT c.relname FROM pg_class c JOIN pg_am a ON a.oid = c.relam "
+                "WHERE c.relname = ANY($1::text[]) AND a.amname = 'hnsw'",
+                names,
             )
-            return sorted(r["indexname"] for r in rows)
+            return sorted(r["relname"] for r in rows)
 
     names = await indexes(kb)
     assert len(names) == 2 and len(await indexes(other)) == 2 and set(names).isdisjoint(await indexes(other))
@@ -3008,6 +3367,8 @@ def test_a_pdf_that_renders_forever_fails_in_time_and_the_next_renders(monkeypat
     with pytest.raises(media.MediaError, match="took over 1s"):
         media._in_pdf_worker(time.sleep, 30)
     assert time.monotonic() - started < 20
+    # The next file gets a fresh worker, whose start-up alone can pass 1s on a busy runner (#7298).
+    monkeypatch.undo()
     assert [d.page for d in media.split_pdf(_pdf((255, 0, 0)), page_pixels=128, max_pages=10)] == [1]
 
 
@@ -3268,3 +3629,22 @@ def test_audio_whose_tag_is_not_utf8_is_probed_and_split():
 
     assert media.probe(wav).duration == pytest.approx(1.0)
     assert len(list(media.split_media(wav, "audio", window_seconds=30, overlap_seconds=5, max_seconds=60))) == 1
+
+
+async def test_a_bank_missing_its_vector_index_gets_it_back_on_first_use(api_client, kb, memory):
+    """`hindsight-admin repair-knowledge-bank` drops vector indexes of another backend over stored passages
+    (#7264); the next process to use knowledge banks builds the bank's index back."""
+    from hindsight_api.engine.db_utils import acquire_with_retry
+    from hindsight_api.knowledge.store import _bank_index
+
+    await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "m", "text": _LONG_TEXT}]})
+    store = get_knowledge_service(memory).store
+    name = _bank_index("kb_passages", kb)
+    async with acquire_with_retry(await store._pool()) as conn:
+        await conn.execute(f'DROP INDEX "{name}"')
+    dimension = store._ready.pop("public")  # what a new process starts from
+
+    await store.ensure_ready(dimension)
+
+    async with acquire_with_retry(await store._pool()) as conn:
+        assert await conn.fetchval("SELECT 1 FROM pg_indexes WHERE indexname = $1", name) == 1

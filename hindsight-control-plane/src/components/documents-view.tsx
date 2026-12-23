@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, type ReactNode } from "react";
 import { useTranslations, useLocale } from "next-intl";
 import { toast } from "sonner";
-import { client, DocumentTimeField, LLMRequestEntry } from "@/lib/api";
+import { client, DocumentTimeField } from "@/lib/api";
 import {
   DateRangePreset,
   resolveCustomRange,
@@ -12,7 +12,7 @@ import {
 import { useBank } from "@/lib/bank-context";
 import { useFeatures } from "@/lib/features-context";
 import { DataView } from "./data-view";
-import { TraceDialog } from "./llm-requests-view";
+import { TraceRuns } from "./llm-requests-view";
 import { DocumentHistory } from "./document-history";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -70,19 +70,14 @@ import {
   Check,
   RefreshCw,
   MoreVertical,
-  FileText,
-  Settings,
-  Layers,
   ChevronDown,
-  Network,
   Eye,
-  Activity,
   Download,
   Upload,
   Lock,
   RotateCcw,
   Search,
-  History,
+  AlignLeft,
 } from "lucide-react";
 import { TagFilterInput } from "./tag-filter-input";
 import { FacetLegend, MetadataChip, TagChip } from "@/components/ui/facet-chip";
@@ -93,6 +88,7 @@ import { documentHarness, resolveHarnessLogo } from "@/lib/harness-logo";
 import { pendingUploadsFromOperations, type PendingUpload } from "@/lib/pending-uploads";
 import { editedRetainItem } from "@/lib/edited-retain-item";
 import { tagChange } from "@/lib/tag-change";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 const ITEMS_PER_PAGE = 50;
 
@@ -291,100 +287,24 @@ export function InfoCard({
   );
 }
 
-interface RetainRun {
-  traceId: string;
-  entry: LLMRequestEntry;
-  calls: number;
-  tokens: number;
-  status: string;
-  start: string | null;
-}
-
 // Lists the retain traces that processed this document (one per retain/
 // re-retain run) and opens the trace dialog. Renders nothing when tracing was
 // off at retain time (no rows) — so it's invisible unless there's data.
 function DocumentRetainTraces({ bankId, documentId }: { bankId: string; documentId: string }) {
   const t = useTranslations("documentsView");
-  const [runs, setRuns] = useState<RetainRun[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [dialogEntry, setDialogEntry] = useState<LLMRequestEntry | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const data = await client.listLLMRequests(bankId, {
-          document_id: documentId,
-          group: true,
-          limit: 50,
-        });
-        if (cancelled) return;
-        const byTrace = new Map<string, LLMRequestEntry[]>();
-        for (const it of data.items || []) {
-          const key = it.trace_id || it.id;
-          if (!byTrace.has(key)) byTrace.set(key, []);
-          byTrace.get(key)!.push(it);
-        }
-        const list: RetainRun[] = [...byTrace.entries()].map(([traceId, rows]) => ({
-          traceId,
-          entry: rows[0],
-          calls: rows.length,
-          tokens: rows.reduce((s, r) => s + (r.total_tokens ?? 0), 0),
-          status: rows.some((r) => r.status === "error") ? "error" : "success",
-          start:
-            rows
-              .map((r) => r.started_at)
-              .filter(Boolean)
-              .sort()[0] ?? null,
-        }));
-        list.sort((a, b) => (b.start || "").localeCompare(a.start || ""));
-        setRuns(list);
-      } catch {
-        // Tracing may be disabled or the endpoint unavailable — stay hidden.
-      } finally {
-        if (!cancelled) setLoaded(true);
-      }
-    };
-    load();
-    return () => {
-      cancelled = true;
-    };
-  }, [bankId, documentId]);
-
-  if (!loaded || runs.length === 0) return null;
-
   return (
-    <InfoCard title={t("retainTracesTitle")} icon={<Activity className="w-3.5 h-3.5" />}>
-      <div className="space-y-1">
-        {runs.map((run) => (
-          <button
-            key={run.traceId}
-            type="button"
-            onClick={() => setDialogEntry(run.entry)}
-            className="w-full flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-sm text-left hover:bg-muted/50"
-          >
-            <span className="inline-flex items-center gap-2 min-w-0">
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${run.status === "error" ? "bg-red-500" : "bg-green-500"}`}
-              />
-              <span className="font-mono text-xs">{run.entry.operation || "retain"}</span>
-              <span className="text-muted-foreground text-xs truncate">
-                {run.start ? new Date(run.start).toLocaleString() : ""}
-              </span>
-            </span>
-            <span className="text-muted-foreground text-xs font-mono shrink-0">
-              {t("retainTracesSummary", { calls: run.calls, tokens: run.tokens.toLocaleString() })}
-            </span>
-          </button>
-        ))}
-      </div>
-      <TraceDialog
-        bankId={bankId}
-        entry={dialogEntry}
-        open={!!dialogEntry}
-        onOpenChange={(o) => !o && setDialogEntry(null)}
-      />
-    </InfoCard>
+    <TraceRuns
+      bankId={bankId}
+      filter={{ document_id: documentId }}
+      wrap={(list) => (
+        <InfoCard
+          title={t("retainTracesTitle")}
+          icon={<FEATURE_ICONS.retainTraces className="w-3.5 h-3.5" />}
+        >
+          {list}
+        </InfoCard>
+      )}
+    />
   );
 }
 
@@ -712,7 +632,18 @@ function ChunkRow({ chunk, bankId }: { chunk: any; bankId: string }) {
   );
 }
 
-export function DocumentsView() {
+/**
+ * `tabs`: the Documents | Sessions row, shown under the header with its Actions menu.
+ * `openDocumentId`: a document to open in the detail dialog on arrival (`?document=`), so
+ * other pages (a session's "Open document") link to this dialog instead of a copy of it.
+ */
+export function DocumentsView({
+  tabs,
+  openDocumentId,
+}: {
+  tabs?: ReactNode;
+  openDocumentId?: string | null;
+}) {
   const t = useTranslations("documentsView");
   const tCommon = useTranslations("common");
   const tBank = useTranslations("bank");
@@ -1006,6 +937,12 @@ export function DocumentsView() {
       setLoadingDocument(false);
     }
   };
+
+  useEffect(() => {
+    if (openDocumentId && currentBank) viewDocumentText(openDocumentId);
+    // Only when the linked id (or bank) changes, not on every re-render's new function.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openDocumentId, currentBank]);
 
   const loadChunks = async (documentId: string) => {
     if (!currentBank) return;
@@ -1387,6 +1324,7 @@ export function DocumentsView() {
           </DropdownMenu>
         )}
       </div>
+      {tabs}
 
       {/* Export dialog: offers opt-in inclusion of derived/bank-level knowledge. */}
       <Dialog open={exportDialogOpen} onOpenChange={setExportDialogOpen}>
@@ -1916,7 +1854,7 @@ export function DocumentsView() {
       ) : (
         <div className="flex items-center justify-center py-20">
           <div className="text-center">
-            <FileText className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
+            <FEATURE_ICONS.documents className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
             <div className="text-sm text-muted-foreground">
               {hasActiveFilters ? t("noDocumentsMatchSearch") : t("noDocumentsFound")}
             </div>
@@ -1954,11 +1892,11 @@ export function DocumentsView() {
               <div className="flex items-center justify-between gap-2">
                 <TabsList className="grid grid-cols-4 w-full max-w-lg">
                   <TabsTrigger value="general" className="flex items-center gap-1.5">
-                    <Settings className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.general className="w-3.5 h-3.5" />
                     General
                   </TabsTrigger>
                   <TabsTrigger value="memories" className="flex items-center gap-1.5">
-                    <Network className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.memories className="w-3.5 h-3.5" />
                     Memories
                   </TabsTrigger>
                   <TabsTrigger
@@ -1970,11 +1908,11 @@ export function DocumentsView() {
                       }
                     }}
                   >
-                    <Layers className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.chunks className="w-3.5 h-3.5" />
                     Chunks{chunksLoaded ? ` (${chunksTotal})` : ""}
                   </TabsTrigger>
                   <TabsTrigger value="history" className="flex items-center gap-1.5">
-                    <History className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.history className="w-3.5 h-3.5" />
                     {t("historyTab")}
                   </TabsTrigger>
                 </TabsList>
@@ -2065,7 +2003,10 @@ export function DocumentsView() {
                   <div className="space-y-4">
                     {/* Info cards */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <InfoCard title="Document" icon={<FileText className="w-3.5 h-3.5" />}>
+                      <InfoCard
+                        title="Document"
+                        icon={<FEATURE_ICONS.documents className="w-3.5 h-3.5" />}
+                      >
                         {selectedDocument.created_at && (
                           <MetadataRow
                             label={t("labelCreated")}
@@ -2197,7 +2138,7 @@ export function DocumentsView() {
 
                       <InfoCard
                         title={t("memoryCompositionTitle")}
-                        icon={<Network className="w-3.5 h-3.5" />}
+                        icon={<FEATURE_ICONS.memoryComposition className="w-3.5 h-3.5" />}
                       >
                         <MemoryComposition nodesByFactType={selectedDocument.nodes_by_fact_type} />
                       </InfoCard>
@@ -2271,7 +2212,7 @@ export function DocumentsView() {
                         <div className="rounded-lg border border-border bg-muted/30 overflow-hidden">
                           <div className="flex items-center justify-between gap-2 px-4 py-2 border-b border-border bg-muted/50 text-xs text-muted-foreground">
                             <div className="flex items-center gap-1.5">
-                              <FileText className="w-3.5 h-3.5" />
+                              <AlignLeft className="w-3.5 h-3.5" />
                               <span className="font-semibold uppercase tracking-wide">Content</span>
                               <span className="text-muted-foreground/70">
                                 &middot;{" "}
@@ -2351,7 +2292,7 @@ export function DocumentsView() {
                   ) : chunksLoaded ? (
                     <div className="flex items-center justify-center py-20">
                       <div className="text-center">
-                        <FileText className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
+                        <FEATURE_ICONS.chunks className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
                         <div className="text-sm text-muted-foreground">{t("noChunksFound")}</div>
                       </div>
                     </div>

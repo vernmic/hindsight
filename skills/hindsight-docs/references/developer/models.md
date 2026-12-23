@@ -5,7 +5,7 @@ Hindsight uses four kinds of model. Only the LLM needs setting up: the embedding
 
 | Model | What it does | Default |
 |---|---|---|
-| [**LLM**](#llm) | Extracts facts on retain, consolidates observations, writes reflect answers and pages | `openai` provider, `gpt-5-nano` |
+| [**LLM**](#llm) | Extracts facts on retain, consolidates observations, writes reflect answers and pages | `openai` provider, `gpt-6-luna` |
 | [**Embedding model**](#embedding-model) | Turns text into vectors for semantic search | `BAAI/bge-small-en-v1.5`, local |
 | [**Reranker**](#cross-encoder-reranker) | Orders recall candidates by relevance | `hindsight-ai/hs-rerank-1`, local |
 | [**Decision model**](#decision-model) | Answers quick typed judgments so recall, consolidation, reflect and pages skip LLM calls | Off. See [Decision Models](./decision-models.md) |
@@ -22,9 +22,9 @@ Every provider is set the same way, with `HINDSIGHT_API_LLM_PROVIDER` and, for m
 
 :::tip[Not sure which one to pick?]
 
-The **[Model Leaderboard →](https://benchmarks.hindsight.vectorize.io/)** runs every LLM through Hindsight's own evals, alone and with the decision model, and ranks them on quality and cost.
+The **[Model Leaderboard →](https://benchmarks.hindsight.ai/)** runs every LLM through Hindsight's own evals, alone and with the decision model, and ranks them on quality and cost.
 
-<a href="https://benchmarks.hindsight.vectorize.io/"><ThemedImage alt="Model Leaderboard: LLMs ranked by score, quality and cost on all Hindsight operations" sources={{light: useBaseUrl('/img/leaderboard-light.png'), dark: useBaseUrl('/img/leaderboard-dark.png')}} /></a>
+<a href="https://benchmarks.hindsight.ai/"><ThemedImage alt="Model Leaderboard: LLMs ranked by score, quality and cost on all Hindsight operations" sources={{light: useBaseUrl('/img/leaderboard-light.png'), dark: useBaseUrl('/img/leaderboard-dark.png')}} /></a>
 
 ### Provider Capabilities
 
@@ -39,7 +39,7 @@ A card without "Prompt caching" does not mean a provider has no caching. OpenAI 
 ### Model requirements
 
 - **Follows a JSON schema.** Every call, reflect's tool calls included, is a reply to a response schema (structured output); native tool calling is not used, so the model needs no tool support.
-- **At least 65,000 output tokens.** Retain asks for long structured output. For a model with a smaller output limit, lower `HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS` (for example to `32000` or `16000`). It must stay above `HINDSIGHT_API_RETAIN_CHUNK_SIZE` (default `3000`); the server checks this on startup.
+- **At least 65,000 output tokens.** Retain asks for long structured output. For a model with a smaller output limit, lower `HINDSIGHT_API_RETAIN_MAX_COMPLETION_TOKENS` (for example to `32000` or `16000`). It must stay above the token size of one chunk: `HINDSIGHT_API_RETAIN_CHUNK_SIZE` (default `3000` characters) divided by 4. The server checks this on startup.
 - **Thinking models share the output budget with their reasoning.** On Gemini 2.5+/3.x, GPT-5 and o-series, Grok reasoning and Claude extended thinking, the provider's output cap covers reasoning plus the visible answer, so a small cap can be used up by reasoning and leave the answer cut off. Reflect's synthesis call is uncapped by default for that reason; `HINDSIGHT_API_REFLECT_MAX_COMPLETION_TOKENS` sets a hard ceiling, so leave room for reasoning above your page length. A Gemini call that hits its cap logs a `truncated at max_output_tokens` warning instead of returning half an answer.
 
 The LLM is the main bottleneck for retain. See [Performance](./performance.md) for ways to speed it up.
@@ -99,10 +99,18 @@ OpenAI's Chat Completions API, and any API that speaks it: Together AI, vLLM, a 
 ```bash
 export HINDSIGHT_API_LLM_PROVIDER=openai
 export HINDSIGHT_API_LLM_API_KEY=sk-xxxxxxxxxxxx
-export HINDSIGHT_API_LLM_MODEL=gpt-5.6-luna   # default: gpt-5-nano
+export HINDSIGHT_API_LLM_MODEL=gpt-5.6-luna   # default: gpt-6-luna
 ```
 
 The `openai` provider calls the Chat Completions API (`/v1/chat/completions`), so it works with **any OpenAI-compatible API** (Together AI, vLLM, a gateway, ...): set `HINDSIGHT_API_LLM_BASE_URL` to the URL that serves `/chat/completions`. For most providers that is the URL ending in `/v1`, **not** the account or resource root. Azure OpenAI doesn't serve the API at the resource root, so `https://<resource>.openai.azure.com` alone returns `404 Resource not found`; see [Azure OpenAI Setup](#azure-openai-setup) for the URL shapes that work.
+
+**Rapid-MLX and other local OpenAI-compatible servers.** Local servers such as [Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) (Apple silicon) need no API key. Use the keyless `lmstudio` provider and point the base URL at the server:
+
+```bash
+export HINDSIGHT_API_LLM_PROVIDER=lmstudio
+export HINDSIGHT_API_LLM_BASE_URL=http://127.0.0.1:8000/v1   # Rapid-MLX default port
+export HINDSIGHT_API_LLM_MODEL=qwen3.5-4b-4bit               # the model the server has loaded
+```
 
 </ProviderSetup>
 
@@ -274,14 +282,14 @@ If a model fails with "No endpoints found that can handle the requested paramete
 
 ### Requesty {#llm-requesty}
 
-Requesty's router, with provider-prefixed model names such as `openai/gpt-5-nano`.
+Requesty's router, with provider-prefixed model names such as `openai/gpt-6-luna`.
 
 <ProviderSetup>
 
 ```bash
 export HINDSIGHT_API_LLM_PROVIDER=requesty
 export HINDSIGHT_API_LLM_API_KEY=your-api-key
-# export HINDSIGHT_API_LLM_MODEL=openai/gpt-5-nano   # the default
+# export HINDSIGHT_API_LLM_MODEL=openai/gpt-6-luna   # the default
 ```
 
 </ProviderSetup>
@@ -1106,6 +1114,37 @@ export HINDSIGHT_API_LLM_BASE_URL=https://<resource>.openai.azure.com/openai/dep
   `auto` to `none` for Azure hosts. If your deployment serves an OpenAI model,
   set it explicitly to `openai_prompt_cache_key`.
 
+**Sign in with Microsoft Entra ID instead of a key.** For a resource with key
+access disabled, set the key to `azure-entra`. Hindsight then fetches an Entra
+token for every request and refreshes it before it expires. It works for the LLM,
+for `openai` embeddings, for the `cohere` reranker on a Foundry base URL and for
+markitdown's image OCR (`HINDSIGHT_API_FILE_PARSER_MARKITDOWN_OCR_API_KEY`).
+
+**Figure: Azure with Microsoft Entra ID: tokens, no static key.** An animated diagram on the docs site; its narration, step by step:
+
+- **a request**
+  1. Set the API key to azure-entra. There is no key to store, rotate or leak.
+  2. Hindsight asks Microsoft Entra ID for a token for the identity the server runs as.
+  3. Entra hands back a short-lived token. Hindsight renews it before it expires.
+  4. Every request to Azure carries the token. Remove the identity's role and access stops.
+
+Set the key, and the identity:
+
+```bash
+export HINDSIGHT_API_LLM_API_KEY=azure-entra
+export HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY=azure-entra
+export HINDSIGHT_API_RERANKER_COHERE_API_KEY=azure-entra
+
+# The identity, e.g. a service principal with a certificate:
+export AZURE_TENANT_ID=<tenant-id>
+export AZURE_CLIENT_ID=<app-id>
+export AZURE_CLIENT_CERTIFICATE_PATH=/path/to/cert.pem   # or AZURE_CLIENT_SECRET
+```
+
+The identity comes from Azure's `DefaultAzureCredential`: the `AZURE_*` variables
+above, workload identity, managed identity, or a local `az login`. It needs the
+**Cognitive Services User** role on the resource (Owner alone can't call the models).
+
 </ProviderSetup>
 
 ### Vertex AI Setup (Google Cloud)
@@ -1176,7 +1215,7 @@ Turns text into vectors for semantic search. The default, `BAAI/bge-small-en-v1.
 Hindsight reads the embedding dimension at startup and sizes the database for it. Once memories are stored, a server will not start on a model with other dimensions. To switch models, re-embed everything in place with [`hindsight-admin reembed`](./admin-cli.md#reembed); do it for a switch with the same dimensions too, or old and new vectors end up mixed.
 ### Hindsight Inference {#embeddings-hindsight}
 
-[Hindsight Inference](https://inference.hindsight.vectorize.io) serves `hs-embed-1`, an embedding model built for agent memory, at $0.005 per million input tokens: eight languages, 384-dimensional vectors.
+[Hindsight Inference](https://inference.hindsight.ai) serves `hs-embed-1`, an embedding model built for agent memory, at $0.005 per million input tokens: eight languages, 384-dimensional vectors.
 
 <ProviderSetup>
 
@@ -1426,7 +1465,7 @@ Orders recall's candidates by relevance to the query. The default, [`hindsight-a
 
 ### Hindsight Inference {#reranker-hindsight}
 
-[Hindsight Inference](https://inference.hindsight.vectorize.io) serves `hs-rerank-1`, a cross-encoder built for agent memory: eight languages, queries and documents up to 8,192 tokens.
+[Hindsight Inference](https://inference.hindsight.ai) serves `hs-rerank-1`, a cross-encoder built for agent memory: eight languages, queries and documents up to 8,192 tokens.
 
 <ProviderSetup>
 
@@ -1695,13 +1734,11 @@ Answers short typed questions (yes or no, pick one of these, how likely is this)
 
 <ModelProviderSearch only="decision" />
 
-Reflect and page refresh support only `hindsight` and `typesafe` for now. With another provider they keep their LLM-only path and log a warning, while recall and consolidation still use it. To pair another provider with `hindsight` or `typesafe` for reflect, override the reflect provider (see [OpenAI Decisions](#decision-openai)).
-
 When the endpoint serves another model than the provider's default, also set `HINDSIGHT_API_DECISION_MODEL_MODEL` and `HINDSIGHT_API_DECISION_MODEL_TOKENIZER`, and set `HINDSIGHT_API_DECISION_MODEL_MAX_REQUEST_TOKENS` to that model's context window less a margin. On Hindsight Inference it is not needed: it fits each request to the window of the model that serves it.
 
 ### Hindsight Inference {#decision-hindsight}
 
-`hs-decide-1-flash` on the [Hindsight Inference](https://inference.hindsight.vectorize.io) Decisions API. Used by consolidation, reflect and pages, and by recall when you turn it on.
+`hs-decide-1-flash` on the [Hindsight Inference](https://inference.hindsight.ai) Decisions API. Used by consolidation, reflect and pages, and by recall when you turn it on.
 
 <ProviderSetup>
 
@@ -1731,7 +1768,7 @@ export HINDSIGHT_API_DECISION_MODEL_API_KEY=your-typesafe-key
 
 ### Cloudflare Clef {#decision-cloudflare}
 
-[Clef](https://blog.cloudflare.com/clef-decision-models) on Workers AI, `clef` or `clef-flash`. Used by recall and consolidation.
+[Clef](https://blog.cloudflare.com/clef-decision-models) on Workers AI, `clef` or `clef-flash`. Used by every operation: recall, consolidation, reflect and pages.
 
 <ProviderSetup>
 
@@ -1747,17 +1784,31 @@ export HINDSIGHT_API_DECISION_MODEL_BASE_URL=https://api.cloudflare.com/client/v
 
 ### OpenAI Decisions {#decision-openai}
 
-The [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions) (public beta), `gpt-6-luna` by default. Used by recall and consolidation.
+The [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions) (public beta), `gpt-6-luna` by default. Used by every operation: recall, consolidation, reflect and pages. Images are not sent to it.
 
 <ProviderSetup>
-
-Here with reflect on TypeSafe, since reflect doesn't support OpenAI yet:
 
 ```bash
 export HINDSIGHT_API_DECISION_MODEL_PROVIDER=openai
 export HINDSIGHT_API_DECISION_MODEL_API_KEY=your-openai-key
-export HINDSIGHT_API_REFLECT_DECISION_MODEL_PROVIDER=typesafe
-export HINDSIGHT_API_REFLECT_DECISION_MODEL_API_KEY=your-typesafe-key
 ```
+
+</ProviderSetup>
+
+### Gemini Decisions {#decision-gemini}
+
+Google's [Gemini Decisions API](https://aistudio.google.com/docs/models/gemini-decision-1) (beta), `gemini-decision-1` by default. Used by every operation: recall, consolidation, reflect and pages. Images are not sent to it yet.
+
+<ProviderSetup>
+
+With Gemini as your LLM too, its key serves both:
+
+```bash
+export HINDSIGHT_API_LLM_PROVIDER=gemini
+export HINDSIGHT_API_LLM_API_KEY=your-gemini-key
+export HINDSIGHT_API_DECISION_MODEL_PROVIDER=gemini
+```
+
+Otherwise set `HINDSIGHT_API_DECISION_MODEL_API_KEY=your-gemini-key`.
 
 </ProviderSetup>

@@ -172,7 +172,11 @@ class RemoveBlockOp(_OpBase):
 
 
 class AddSectionOp(_OpBase):
-    """Add a new section with its blocks, after after_section_id (an existing section's id) or at the end when null."""
+    """Add a new section with its blocks, after after_section_id or at the end when null.
+
+    after_section_id is a section's id, or the heading of a section added earlier in this
+    reply. Sections sent with the same after_section_id keep the order they were sent in.
+    """
 
     # ``new_id``, when omitted, is the heading slugified and disambiguated
     # against the ids already in use.
@@ -360,7 +364,11 @@ def _operations_of(payload: dict[str, Any]) -> Any:
             f"the reply has top-level key(s) {stray} beside operations; every operation "
             "must be one more object inside the operations array, never keys next to it"
         )
-    return payload.get("operations", [])
+    # A reply with no ``operations`` at all is no answer, not a no-op: taking it as
+    # ``[]`` would let the refresh advance its watermark past facts nobody read (#7453).
+    if "operations" not in payload:
+        raise ValueError("delta payload must be an object with an operations array")
+    return payload["operations"]
 
 
 def parse_delta_operation_list(raw: Any) -> DeltaOperationList:
@@ -381,7 +389,9 @@ def parse_delta_operation_list(raw: Any) -> DeltaOperationList:
 
     text = (raw or "").strip()
     if not text:
-        return DeltaOperationList()
+        # A blank reply decided nothing. Only an explicit ``{"operations": []}`` is a
+        # no-op; refusing this sends it to the fallback model and the re-ask (#7453).
+        raise ValueError("the reply is empty; send an object with an operations array")
 
     candidates: list[str] = [text]
     extracted = _extract_balanced_json_object(text)
@@ -573,35 +583,51 @@ async def request_delta_operations(
         **call_kwargs,
     }
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+    # On a fallback chain, a reply this would refuse goes to the next member first
+    # (#7313); only when every member's reply is refused does the re-ask below run.
+    call_kwargs["accept_reply"] = lambda result: _refusal(result.content, document, scope) is None
     first = await _call_resampling_a_runaway(llm, messages, scope, **call_kwargs)
+    correction = _refusal(first.content, document, scope, log=True)
+    if correction is None:
+        return parse_delta_operation_list(first.content)
+    second = await _call_resampling_a_runaway(
+        llm, reask_messages(messages, first.content, correction), scope, **call_kwargs
+    )
+    return parse_delta_operation_list(second.content)
+
+
+def _refusal(content: str | None, document: StructuredDocument | None, scope: str, *, log: bool = False) -> str | None:
+    """The correction to send back for a reply that cannot be used, or ``None`` if it can.
+
+    A reply is refused when it misses the schema, or — with ``document`` — when an
+    operation names a section or block the document does not have (see
+    ``request_delta_operations``).
+    """
     try:
-        op_list = parse_delta_operation_list(first.content)
+        op_list = parse_delta_operation_list(content)
     except (ValueError, TypeError) as exc:  # DeltaOperationsInvalidError and JSON errors are ValueErrors
         rejected = exc.rejected if isinstance(exc, DeltaOperationsInvalidError) else []
-        logger.warning("[STRUCTURED_DELTA] %s reply refused (%s); asking again with the errors", scope, exc)
-        correction = _correction_prompt(exc, rejected)
-    else:
-        if document is None or not op_list.operations:
-            return op_list
-        outcome = apply_operations(document, op_list.operations)
-        # With nothing applied, every skip is quoted back; otherwise only the ones a
-        # corrected id can fix — an op skipped for its content would be skipped again.
-        unreachable = (
-            [entry for entry in outcome.skipped if _is_bad_reference(entry)] if outcome.applied else outcome.skipped
-        )
-        if not unreachable:
-            return op_list
+        if log:
+            logger.warning("[STRUCTURED_DELTA] %s reply refused (%s); asking again with the errors", scope, exc)
+        return _correction_prompt(exc, rejected)
+    if document is None or not op_list.operations:
+        return None
+    outcome = apply_operations(document, op_list.operations)
+    # With nothing applied, every skip is quoted back; otherwise only the ones a
+    # corrected id can fix — an op skipped for its content would be skipped again.
+    unreachable = (
+        [entry for entry in outcome.skipped if _is_bad_reference(entry)] if outcome.applied else outcome.skipped
+    )
+    if not unreachable:
+        return None
+    if log:
         logger.warning(
             "[STRUCTURED_DELTA] %s reply refused (%d of %d op(s) reference missing sections/blocks); asking again",
             scope,
             len(unreachable),
             len(op_list.operations),
         )
-        correction = _unreachable_correction_prompt(unreachable, document, any_applied=bool(outcome.applied))
-    second = await _call_resampling_a_runaway(
-        llm, reask_messages(messages, first.content, correction), scope, **call_kwargs
-    )
-    return parse_delta_operation_list(second.content)
+    return _unreachable_correction_prompt(unreachable, document, any_applied=bool(outcome.applied))
 
 
 # Application ---------------------------------------------------------------
@@ -817,7 +843,14 @@ def apply_operations(
                 if idx is None:
                     skip(op, f"unknown after_section_id: {op.after_section_id}")
                     continue
-                new_doc.sections.insert(idx + 1, new_section)
+                # Step past the sections this batch already put after the anchor, so new
+                # sections sharing an anchor keep the order they were sent in. Inserting
+                # right after the anchor reversed them, and models guessed both ways (#7303).
+                added_here = set(added_section_ids.values())
+                idx += 1
+                while idx < len(new_doc.sections) and new_doc.sections[idx].id in added_here:
+                    idx += 1
+                new_doc.sections.insert(idx, new_section)
             entry = _op_summary(op)
             entry["assigned_id"] = section_id
             applied.append(entry)

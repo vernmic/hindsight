@@ -1,14 +1,14 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { FileText } from "lucide-react";
 import { formatAbsoluteDateTime } from "@/lib/relative-time";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 export interface PageSearchHit {
   id: string;
   name: string;
   snippet: string;
-  score: number;
+  scores: { final: number };
   updated_at?: string | null;
 }
 
@@ -39,13 +39,13 @@ export function PageSearchResult({ hit, rank, path, selected, onClick }: Props) 
       <span className="block truncate pl-7 text-[11px] text-muted-foreground/70">{path}</span>
       <span className="flex items-center gap-1.5">
         <span className="w-5 text-xs tabular-nums text-muted-foreground">{rank}</span>
-        <FileText className="w-3.5 h-3.5 flex-shrink-0 text-muted-foreground" />
+        <FEATURE_ICONS.pages className="w-3.5 h-3.5 flex-shrink-0 text-muted-foreground" />
         <span className="text-sm truncate">{hit.name}</span>
         <span
           className="ml-auto pl-2 text-xs tabular-nums text-muted-foreground"
-          title={String(hit.score)}
+          title={String(hit.scores.final)}
         >
-          {Number(hit.score.toPrecision(4))}
+          {Number(hit.scores.final.toPrecision(4))}
         </span>
       </span>
       {hit.snippet && (

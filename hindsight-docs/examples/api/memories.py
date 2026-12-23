@@ -7,6 +7,7 @@ import asyncio
 import os
 
 from hindsight_client import Hindsight
+from hindsight_client_api.models.invalidate_memories_request import InvalidateMemoriesRequest
 from hindsight_client_api.models.update_memory_request import UpdateMemoryRequest
 
 HINDSIGHT_URL = os.getenv("HINDSIGHT_API_URL", "http://localhost:8888")
@@ -85,11 +86,20 @@ async def main():
 
     # [docs:get-memory]
     # Fetch a single memory unit (includes metadata, entities, dates, and state).
-    memory = await client.memory.get_memory(bank_id=BANK_ID, memory_id=memory_id)
+    memory = await client.aget_memory(bank_id=BANK_ID, memory_id=memory_id)
 
-    print(f"Text: {memory['text']}")
-    print(f"Type: {memory['type']}  Entities: {memory['entities']}")
+    print(f"Text: {memory.text}")
+    print(f"Type: {memory.type}  Entities: {memory.entities}  State: {memory.state}")
     # [/docs:get-memory]
+
+    # [docs:get-memories]
+    # Fetch several memory units by ID in one request (up to 100), keyed by ID.
+    # IDs that do not exist or that you cannot read come back in `missing`.
+    found = await client.aget_memories(bank_id=BANK_ID, ids=[memory_id])
+    for unit_id, unit in found.items.items():
+        print(f"{unit_id}: {unit.text}")
+    print(f"Missing: {found.missing}")
+    # [/docs:get-memories]
 
     # [docs:edit-memory]
     # Correct the fact's text. Re-embeds, drops derived observations/links,
@@ -152,6 +162,23 @@ async def main():
         update_memory_request=UpdateMemoryRequest(state="valid"),
     )
     # [/docs:restore-memory]
+
+    await wait_for_idle(client, BANK_ID)
+
+    # [docs:invalidate-memories]
+    # Retire many facts in one call (up to 1000 ids). Each id gets a status:
+    # invalidated, already_invalidated, not_found or not_curatable.
+    result = await client.memory.invalidate_memories(
+        bank_id=BANK_ID,
+        invalidate_memories_request=InvalidateMemoriesRequest(
+            memory_ids=[memory_id],
+            reason="duplicate",
+        ),
+    )
+    for item in result.results:
+        print(item.memory_id, item.status)
+    # [/docs:invalidate-memories]
+    assert result.results[0].status == "invalidated"
 
     # =========================================================================
     # Cleanup (not shown in docs)

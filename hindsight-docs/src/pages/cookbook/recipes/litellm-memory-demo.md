@@ -33,7 +33,7 @@ docker run --rm -it --pull always -p 8888:8888 -p 9999:9999 \
   -e HINDSIGHT_API_LLM_API_KEY=$OPENAI_API_KEY \
   -e HINDSIGHT_API_LLM_MODEL=o3-mini \
   -v $HOME/.hindsight-docker:/home/hindsight/.pg0 \
-  ghcr.io/vectorize-io/hindsight:latest
+  images.hindsight.ai/hindsight:latest
 ```
 
 - API: http://localhost:8888
@@ -116,7 +116,7 @@ print(f"User: {user_message_1}\n")
 
 # Use hindsight_litellm.completion() directly
 response_1 = hindsight_litellm.completion(
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     messages=[
         {"role": "system", "content": "You are a helpful assistant."},
         {"role": "user", "content": user_message_1}
@@ -150,7 +150,7 @@ print(f"User: {user_message_2}\n")
 
 # Memories are automatically injected before this call!
 response_2 = hindsight_litellm.completion(
-    model="gpt-4o-mini",
+    model="gpt-6-luna",
     messages=[
         {"role": "system", "content": "You are a helpful assistant."},
         {"role": "user", "content": user_message_2}

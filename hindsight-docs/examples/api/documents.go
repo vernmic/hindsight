@@ -129,6 +129,27 @@ func main() {
 	client.DocumentsAPI.DeleteDocument(ctx, "my-bank", "meeting-2024-03-15").Execute()
 	// [/docs:document-delete]
 
+	// [docs:document-bulk-delete]
+	// Preview what deleting every "meeting-2024-03-15-section-" document would remove
+	selector := hindsight.NewDeleteDocumentsRequest()
+	selector.SetIdPrefix("meeting-2024-03-15-section-")
+	selector.SetDryRun(true)
+	preview, _, err := client.DocumentsAPI.DeleteDocuments(ctx, "my-bank").DeleteDocumentsRequest(*selector).Execute()
+	if err != nil {
+		log.Fatalf("Failed to preview bulk delete: %v", err)
+	}
+	counts := preview.GetCounts()
+	fmt.Printf("Would delete %d documents, %d memories\n", counts.GetDocuments(), counts.GetMemoryUnits())
+
+	// Run it as one background operation
+	selector.SetDryRun(false)
+	bulk, _, err := client.DocumentsAPI.DeleteDocuments(ctx, "my-bank").DeleteDocumentsRequest(*selector).Execute()
+	if err != nil {
+		log.Fatalf("Failed to delete documents: %v", err)
+	}
+	fmt.Printf("Deleting in operation %s\n", bulk.GetOperationId())
+	// [/docs:document-bulk-delete]
+
 	// [docs:document-list]
 	// List all documents
 	docs, _, err := client.DocumentsAPI.ListDocuments(ctx, "my-bank").Execute()
@@ -138,6 +159,15 @@ func main() {
 	for _, d := range docs.Items {
 		fmt.Printf("%s: %d memories\n", d.Id, d.GetMemoryUnitCount())
 	}
+
+	// Compound tag filter: tagged team-a OR team-b, and NOT archived (JSON-encoded)
+	grouped, _, err := client.DocumentsAPI.ListDocuments(ctx, "my-bank").
+		TagGroups(`[{"or":[{"tags":["team-a"]},{"tags":["team-b"]}]},{"not":{"tags":["archived"]}}]`).
+		Execute()
+	if err != nil {
+		log.Fatalf("Failed to list documents: %v", err)
+	}
+	fmt.Printf("Grouped: %d documents\n", grouped.Total)
 	// [/docs:document-list]
 
 	// Cleanup (not shown in docs)

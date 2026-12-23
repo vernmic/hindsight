@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ..db.ops_postgresql import PostgreSQLOps
@@ -36,10 +36,14 @@ from .base import (
     AttachmentRef,
     BankContentCounts,
     DeletedDocument,
+    DeletedDocuments,
     DeletePredicate,
     DocumentBase,
     DocumentChunkState,
+    DocumentCursor,
+    DocumentSelector,
     DocumentSourceUnits,
+    DocumentsSourceUnits,
     DocumentTags,
     EntityPrunePassResult,
     EntityResolverHandle,
@@ -53,6 +57,7 @@ from .base import (
     RelabelResult,
     RelinkPassResult,
     RetagResult,
+    RetainLinkCounts,
     ScanPage,
     SemanticBm25Result,
     StatsSummaryAggregates,
@@ -459,6 +464,13 @@ class PostgresMemories(MemoriesExtension):
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_ids=unit_ids, when=when, failed=failed
         )
 
+    async def record_consolidation_outage(
+        self, *, conn, fq_table, bank_id: str, unit_id: str, now: datetime, min_interval: timedelta
+    ) -> int:
+        return await reads.record_consolidation_outage(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_id=unit_id, now=now, min_interval=min_interval
+        )
+
     async def any_memory_updated_since(
         self,
         *,
@@ -493,6 +505,9 @@ class PostgresMemories(MemoriesExtension):
         return await reads.any_memory_updated_since_batch(
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, scopes=scopes
         )
+
+    async def open_writes_floor(self, *, conn) -> datetime | None:
+        return await reads.open_writes_floor(conn=conn)
 
     async def newest_memory_updated_at(
         self,
@@ -701,6 +716,13 @@ class PostgresMemories(MemoriesExtension):
     async def invalidate_memory(self, *, conn, fq_table, bank_id: str, unit_id: str, reason: str | None) -> bool:
         return await writes.invalidate_memory(
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_id=unit_id, reason=reason
+        )
+
+    async def invalidate_memories(
+        self, *, conn, fq_table, bank_id: str, unit_ids: list[str], reason: str | None
+    ) -> list[str]:
+        return await writes.invalidate_memories(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_ids=unit_ids, reason=reason
         )
 
     async def set_invalidation_reason(self, *, conn, fq_table, bank_id: str, unit_id: str, reason: str | None) -> None:
@@ -979,6 +1001,35 @@ class PostgresMemories(MemoriesExtension):
             conn=conn, ops=ops, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id, unit_ids=unit_ids
         )
 
+    async def select_document_ids(self, *, conn, fq_table, bank_id: str, selector: DocumentSelector) -> list[str]:
+        return await documents.select_document_ids(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, selector=selector
+        )
+
+    async def lock_document_rows(self, *, conn, fq_table, bank_id: str, document_ids: list[str]) -> None:
+        await documents.lock_document_rows(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_ids=document_ids
+        )
+
+    async def documents_source_units(
+        self, *, conn, fq_table, bank_id: str, document_ids: list[str]
+    ) -> DocumentsSourceUnits:
+        return await documents.documents_source_units(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_ids=document_ids
+        )
+
+    async def delete_documents_rows(
+        self, *, conn, ops, fq_table, bank_id: str, document_ids: list[str], unit_ids: list[str]
+    ) -> DeletedDocuments:
+        return await documents.delete_documents_rows(
+            conn=conn,
+            ops=ops,
+            fq_table=fq_store_table,
+            bank_id=bank_id,
+            document_ids=document_ids,
+            unit_ids=unit_ids,
+        )
+
     async def current_document_tags(
         self, *, conn, fq_table, bank_id: str, document_id: str, for_update: bool = False
     ) -> DocumentTags:
@@ -1056,6 +1107,7 @@ class PostgresMemories(MemoriesExtension):
         end_date: datetime | None,
         limit: int,
         offset: int,
+        cursor: DocumentCursor | None = None,
     ) -> dict:
         return await documents.list_documents(
             backend=backend,
@@ -1070,6 +1122,7 @@ class PostgresMemories(MemoriesExtension):
             end_date=end_date,
             limit=limit,
             offset=offset,
+            cursor=cursor,
         )
 
     async def get_chunk_row(self, *, conn, fq_table, bank_id: str | None, chunk_id: str) -> Mapping[str, Any] | None:
@@ -1213,10 +1266,22 @@ class PostgresMemories(MemoriesExtension):
         )
 
     async def recovery_chunk_hashes(
-        self, *, backend, fq_table, bank_id: str, document_id: str, content_hash: str
+        self,
+        *,
+        backend,
+        fq_table,
+        bank_id: str,
+        document_id: str,
+        content_hash: str,
+        chunk_indices: list[int] | None = None,
     ) -> set[str]:
         return await pg_retain.recovery_chunk_hashes(
-            pool=backend, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id, content_hash=content_hash
+            pool=backend,
+            fq_table=fq_store_table,
+            bank_id=bank_id,
+            document_id=document_id,
+            content_hash=content_hash,
+            chunk_indices=chunk_indices,
         )
 
     async def lock_document_for_write(self, *, conn, ops, fq_table, bank_id: str, document_id: str) -> str | None:
@@ -1473,10 +1538,7 @@ class PostgresMemories(MemoriesExtension):
             log_buffer=log_buffer,
         )
 
-    async def create_temporal_links(self, *, conn, ops, bank_id: str, unit_ids: list[str]) -> int:
-        return await pg_links.create_temporal_links_batch_per_fact(conn, bank_id, unit_ids, log_buffer=[], ops=ops)
-
-    async def create_semantic_links(
+    async def create_retain_links(
         self,
         *,
         conn,
@@ -1484,24 +1546,20 @@ class PostgresMemories(MemoriesExtension):
         bank_id: str,
         unit_ids: list[str],
         embeddings: Sequence[EmbeddingLike],
-        threshold: float,
-        pre_computed_ann_links: list[tuple] | None = None,
-    ) -> int:
-        return await pg_links.create_semantic_links_batch(
+        semantic_threshold: float | None,
+        pre_computed_ann_links: list[tuple] | None,
+        causal_relations_per_fact: list[list[CausalRelation]],
+    ) -> RetainLinkCounts:
+        return await pg_links.create_retain_links(
             conn,
             bank_id,
             unit_ids,
-            embeddings,
-            threshold=threshold,
-            log_buffer=[],
+            embeddings=embeddings,
+            semantic_threshold=semantic_threshold,
             pre_computed_ann_links=pre_computed_ann_links,
+            causal_relations_per_fact=causal_relations_per_fact,
             ops=ops,
         )
-
-    async def create_causal_links(
-        self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
-    ) -> int:
-        return await pg_links.create_causal_links_batch(conn, bank_id, unit_ids, causal_relations_per_fact, ops=ops)
 
     async def restore_legacy_causal_links(
         self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
@@ -1666,11 +1724,6 @@ class PostgresMemories(MemoriesExtension):
         chunk_ids: list[str],
     ) -> dict[str, Any]:
         return await pg_expand.expand_chunks(conn=conn, fq_table=fq_store_table, chunk_ids=chunk_ids)
-
-    async def expand_documents(self, *, conn, fq_table, bank_id: str, document_ids: list[str]) -> dict[str, Any]:
-        return await pg_expand.expand_documents(
-            conn=conn, fq_table=fq_store_table, bank_id=bank_id, document_ids=document_ids
-        )
 
     # ------------------------------------------------------------------ transfer, gauges and vector indexes
 

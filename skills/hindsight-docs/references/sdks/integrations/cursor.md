@@ -1,7 +1,7 @@
 
 # Cursor
 
-Biomimetic long-term memory for [Cursor](https://cursor.com) using [Hindsight](https://vectorize.io/hindsight). Automatically recalls relevant project context at session start and retains conversation transcripts after each task — adapted to Cursor's hook-based plugin architecture with MCP for on-demand tools.
+Biomimetic long-term memory for [Cursor](https://cursor.com) using [Hindsight](https://hindsight.ai). Automatically recalls relevant project context at session start and retains conversation transcripts after each task — adapted to Cursor's hook-based plugin architecture with MCP for on-demand tools.
 
 [View Changelog →](../../changelog/integrations/cursor.md)
 
@@ -27,7 +27,7 @@ pip install hindsight-cursor
 cd /path/to/your-project
 
 # 2a. Connect to Hindsight Cloud (fastest — no local server needed)
-hindsight-cursor init --api-url https://api.hindsight.vectorize.io --api-token YOUR_HINDSIGHT_API_TOKEN
+hindsight-cursor init --api-url https://api.hindsight.ai --api-token YOUR_HINDSIGHT_API_TOKEN
 
 # 2b. Or connect to a local Hindsight server
 hindsight-cursor init --api-url http://localhost:8888
@@ -35,15 +35,15 @@ hindsight-cursor init --api-url http://localhost:8888
 # 3. Fully quit and reopen Cursor — plugins load at startup
 ```
 
-Sign up at [Hindsight Cloud](https://ui.hindsight.vectorize.io) to get a token, or start Hindsight locally with Docker:
+Sign up at [Hindsight Cloud](https://ui.hindsight.ai) to get a token, or start Hindsight locally with Docker:
 
 ```bash
 export OPENAI_API_KEY=your-key
 docker run --rm -it --pull always -p 8888:8888 \
   -e HINDSIGHT_API_LLM_API_KEY=$OPENAI_API_KEY \
-  -e HINDSIGHT_API_LLM_MODEL=gpt-4o-mini \
+  -e HINDSIGHT_API_LLM_MODEL=gpt-6-luna \
   -v $HOME/.hindsight-docker:/home/hindsight/.pg0 \
-  ghcr.io/vectorize-io/hindsight:latest
+  images.hindsight.ai/hindsight:latest
 ```
 
 ### What `init` does
@@ -196,7 +196,9 @@ Auto-retain runs after the agent completes a task. It extracts the conversation 
 | `retainEveryNTurns` | `HINDSIGHT_RETAIN_EVERY_N_TURNS` | `10` | How often to retain. `1` = every turn. |
 | `retainOverlapTurns` | — | `2` | Extra turns included from the previous chunk for continuity. |
 | `retainContext` | `HINDSIGHT_RETAIN_CONTEXT` | `"cursor"` | Source label for retained memories. |
-| `retainToolCalls` | — | `false` | Whether to include tool calls in the retained transcript. |
+| `retainToolCalls` | — | `false` | Save the transcript as JSON messages instead of text. Tool inputs and results are not included in Cursor; see below. |
+
+**About `retainToolCalls`:** the plugin turns Cursor's transcript into plain text before it is retained, so tool inputs and tool results never reach Hindsight. A tool call shows up only as a `[tool_use:<name>]` marker and its result as a bare `[tool_result]`. Turning `retainToolCalls` on only switches the saved transcript from the text format to JSON messages; it adds no tool data. This also means the results of Hindsight's own MCP tools (`recall`, `reflect`, ...) are never retained, so recalled memories are not stored a second time.
 
 ---
 

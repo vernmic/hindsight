@@ -2,7 +2,12 @@
 
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import { cn } from "@/lib/utils";
+
+/** GFM, plus CommonMark's emphasis rule relaxed next to CJK text: `**结论。**下一句`
+ *  is bold instead of showing literal `**` (#6483). Every markdown view uses these. */
+export const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly];
 
 const TABLE_LINE_RE = /^\s*\|.*\|\s*$/;
 const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/;
@@ -14,7 +19,7 @@ const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/;
  *       Otherwise remark-gfm treats an indented pipe-table as a code block.
  *    2. Ensure a blank line precedes and follows each table so the parser
  *       enters table mode instead of folding rows into the prior paragraph. */
-function normalizeMarkdown(input: string): string {
+export function normalizeMarkdown(input: string): string {
   const lines = input.split("\n");
   const out: string[] = [];
   let i = 0;
@@ -46,7 +51,7 @@ export function CompactMarkdown({ children, className }: { children: string; cla
       )}
     >
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={REMARK_PLUGINS}
         components={{
           h1: (props) => (
             <div

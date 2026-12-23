@@ -1,5 +1,7 @@
 """Tests for structured-delta prompt input budgeting."""
 
+from zoneinfo import ZoneInfo
+
 from hindsight_api.engine.reflect.prompts import (
     STRUCTURED_DELTA_SYSTEM_PROMPT,
     _fit_structured_delta_prompt_parts,
@@ -104,18 +106,55 @@ def test_delta_prompt_asks_for_a_reread_of_the_opening_summary():
         source_query="topic?",
     )
     tail = prompt[prompt.index("## Task") :]
-    assert "opening summary (section id 'preamble')" in tail
+    # Most pages open with a heading and have no 'preamble' section (#7303).
+    assert "summary (section 'preamble' if there is one, else the first section)" in tail
     assert tail.index("re-read CURRENT DOCUMENT") < tail.index("Facts arrive out of date order")
 
 
-def test_refresh_context_asks_full_refresh_for_dates_and_delta_for_events():
-    """Full and delta refreshes get opposite advice about "current".
+def test_delta_fact_lines_show_their_dates():
+    """The rules decide by the later date, so each fact line must carry its dates (#7303)."""
+    prompt = build_structured_delta_prompt(
+        current_document_json='{"sections": []}',
+        supporting_facts=[
+            {
+                "id": "a",
+                "text": "HWC is 250 litres",
+                "type": "observation",
+                "occurred_start": "2014-03-01T00:00:00+00:00",
+                "occurred_end": "2014-03-02T00:00:00+00:00",
+                "mentioned_at": "2014-03-05T10:00:00+00:00",
+            },
+            {"id": "b", "text": "HWC is 180 litres", "type": "world", "mentioned_at": "2013-07-01T00:00:00+00:00"},
+            {"id": "c", "text": "no dates", "type": "world", "occurred_start": None, "mentioned_at": None},
+        ],
+        source_query="topic?",
+    )
+    assert (
+        "- [observation:a] (occurred 2014-03-01 to 2014-03-02; mentioned 2014-03-05 10:00) HWC is 250 litres" in prompt
+    )
+    assert "- [world:b] (mentioned 2013-07-01) HWC is 180 litres" in prompt
+    assert "- [world:c] no dates" in prompt
+    assert "``occurred`` is when the event" in STRUCTURED_DELTA_SYSTEM_PROMPT
+
+
+def test_delta_fact_dates_are_in_the_bank_zone():
+    """Like every other prompt, the fact dates read in the bank's zone (#6441)."""
+    prompt = build_structured_delta_prompt(
+        current_document_json='{"sections": []}',
+        supporting_facts=[{"id": "a", "text": "x", "type": "world", "mentioned_at": "2013-07-01T00:00:00+00:00"}],
+        source_query="topic?",
+        tz=ZoneInfo("Asia/Shanghai"),
+    )
+    assert "- [world:a] (mentioned 2013-07-01 08:00) x" in prompt
+
+
+def test_refresh_context_gives_time_advice_to_full_refresh_only():
+    """Only a full refresh is told how to treat time.
 
     A full refresh writes the page, so it must record since when each state holds —
     without that date a backfilled event cannot be ordered against it. A delta
-    synthesis sees only the new batch; asked the same thing it writes "X owns it as
-    of April 2024", which the delta step reads as superseding a newer owner. So the
-    delta synthesis reports dated events and never calls anything current.
+    synthesis never reaches the page, so any time rule there only fights the system
+    prompt's temporal and grounding rules (#7304).
     """
     full = build_mental_model_refresh_context("Ownership", delta=False)
     delta = build_mental_model_refresh_context("Ownership", delta=True)
@@ -123,9 +162,9 @@ def test_refresh_context_asks_full_refresh_for_dates_and_delta_for_events():
     for context in (full, delta):
         assert context.startswith('You are writing a document called "Ownership".')
     assert "say since when it has been true" in full
-    assert "Do NOT say what is current" not in full
-    assert "Do NOT say what is current" in delta
-    assert "say since when it has been true" not in delta
+    assert full.startswith(delta)
+    for phrase in ("current", "latest", "did not happen", "dated events"):
+        assert phrase not in delta.lower()
 
 
 def test_delta_prompt_carries_no_batch_synthesis():

@@ -9,13 +9,13 @@
 #   ./docker/test-image.sh <image> [target]
 #
 # Arguments:
-#   image   - Docker image to test (e.g., hindsight-api:test, ghcr.io/vectorize-io/hindsight:latest)
+#   image   - Docker image to test (e.g., hindsight-api:test, images.hindsight.ai/hindsight:latest)
 #   target  - Optional: 'cp-only' for control plane, otherwise assumes API image (default: api)
 #
 # Environment variables:
 #   HINDSIGHT_API_LLM_API_KEY                   - Required for API/standalone images (LLM verification)
 #   HINDSIGHT_API_LLM_PROVIDER                  - LLM provider (default: openai)
-#   HINDSIGHT_API_LLM_MODEL                     - LLM model (default: gpt-4o-mini)
+#   HINDSIGHT_API_LLM_MODEL                     - LLM model (default: gpt-6-luna)
 #   HINDSIGHT_API_EMBEDDINGS_PROVIDER           - Embeddings provider (optional, for slim images: openai, cohere, tei)
 #   HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY     - OpenAI API key for embeddings (optional)
 #   HINDSIGHT_API_RERANKER_PROVIDER             - Reranker provider (optional, for slim images: cohere, tei)
@@ -28,7 +28,7 @@
 #   ./docker/test-image.sh hindsight-api:test
 #
 #   # Test a released image
-#   ./docker/test-image.sh ghcr.io/vectorize-io/hindsight:latest
+#   ./docker/test-image.sh images.hindsight.ai/hindsight:latest
 #
 #   # Test control plane image
 #   ./docker/test-image.sh hindsight-control-plane:test cp-only
@@ -64,7 +64,7 @@ TARGET="${2:-api}"
 TIMEOUT="${SMOKE_TEST_TIMEOUT:-120}"
 CONTAINER_NAME="${SMOKE_TEST_CONTAINER_NAME:-hindsight-smoke-test}"
 LLM_PROVIDER="${HINDSIGHT_API_LLM_PROVIDER:-openai}"
-LLM_MODEL="${HINDSIGHT_API_LLM_MODEL:-gpt-4o-mini}"
+LLM_MODEL="${HINDSIGHT_API_LLM_MODEL:-gpt-6-luna}"
 
 # Validate arguments
 if [ -z "$IMAGE" ]; then
@@ -74,7 +74,7 @@ if [ -z "$IMAGE" ]; then
     echo ""
     echo "Examples:"
     echo "  $0 hindsight-api:test"
-    echo "  $0 ghcr.io/vectorize-io/hindsight:latest"
+    echo "  $0 images.hindsight.ai/hindsight:latest"
     echo "  $0 hindsight-control-plane:test cp-only"
     exit 2
 fi

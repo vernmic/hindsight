@@ -21,7 +21,7 @@
 services:
   # Hindsight (API + Control Plane + embedded pg0)
   hindsight:
-    image: ghcr.io/vectorize-io/hindsight:latest
+    image: images.hindsight.ai/hindsight:latest
     stop_grace_period: 75s  # outlasts start-all.sh's 60s shutdown wait
     ports:
       - "9999:9999"  # Control Plane (direct access, not proxied)
@@ -39,7 +39,7 @@ services:
       # Production examples (uncomment and set appropriate API key):
       # HINDSIGHT_API_LLM_PROVIDER: openai
       # HINDSIGHT_API_LLM_API_KEY: ${OPENAI_API_KEY}
-      # HINDSIGHT_API_LLM_MODEL: gpt-4o-mini
+      # HINDSIGHT_API_LLM_MODEL: gpt-6-luna
 
       # HINDSIGHT_API_LLM_PROVIDER: anthropic
       # HINDSIGHT_API_LLM_API_KEY: ${ANTHROPIC_API_KEY}

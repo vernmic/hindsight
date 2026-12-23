@@ -159,6 +159,9 @@ async def test_memory_reads_are_confined(memory, scoped_bank):
     rule = next(i for i in everything["items"] if "Fridays" in i["text"] and i["fact_type"] == "world")
     assert await memory.get_memory_unit(scoped_bank, private["id"], request_context=dan) is None
     assert await memory.get_memory_unit(scoped_bank, rule["id"], request_context=dan) is not None
+    # The by-id batch read hides the private fact the same way: missing, not refused.
+    found = await memory.get_memory_units(scoped_bank, [private["id"], rule["id"]], request_context=dan)
+    assert list(found.items) == [rule["id"]] and found.missing == [private["id"]]
     assert await memory.get_observation_history(scoped_bank, private["id"], request_context=dan) is None
 
     recalled = await memory.recall_async(
@@ -182,6 +185,10 @@ async def test_document_text_follows_the_document(memory, scoped_bank):
     dan = RequestContext(api_key="dan")
     docs = await memory.list_documents(scoped_bank, request_context=dan)
     assert [d["id"] for d in docs["items"]] == ["dan-notes"]
+    # The caller's own filter is AND-ed with the forced scope, never widening it (#6654).
+    asked_for_kate = [TagGroupLeaf(tags=["user:kate"], match="any_strict")]
+    kate_docs = await memory.list_documents(scoped_bank, tag_groups=asked_for_kate, request_context=dan)
+    assert kate_docs["items"] == [] and kate_docs["total"] == 0
     assert await memory.get_document("kate-sync", scoped_bank, request_context=dan) is None
     assert await memory.list_document_chunks(scoped_bank, "kate-sync", request_context=dan) is None
     assert await memory.get_document_history(scoped_bank, "kate-sync", request_context=dan) is None
@@ -201,19 +208,17 @@ async def test_document_text_follows_the_document(memory, scoped_bank):
             conn,
             scoped_bank,
             [rule["id"], private["id"]],
-            "document",
             tags=None,
             tags_match="any",
             tag_groups=DAN_SCOPE,
         )
-        unscoped = await tool_expand(
-            conn, scoped_bank, [rule["id"]], "document", tags=None, tags_match="any", tag_groups=None
-        )
+        unscoped = await tool_expand(conn, scoped_bank, [rule["id"]], tags=None, tags_match="any", tag_groups=None)
     by_id = {r["memory_id"]: r for r in expanded["results"]}
     assert "Fridays" in by_id[rule["id"]]["memory"]["text"]
-    assert "chunk" not in by_id[rule["id"]] and "document" not in by_id[rule["id"]]
+    assert "chunk" not in by_id[rule["id"]]
     assert "error" in by_id[private["id"]]
-    assert "interviewing" in unscoped["results"][0]["document"]["full_text"]
+    # Unscoped, the rule's chunk is the private note's text it was extracted from.
+    assert "interviewing" in unscoped["results"][0]["chunk"]["text"]
 
 
 @pytest.mark.asyncio

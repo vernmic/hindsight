@@ -167,7 +167,7 @@ describe("startCodebaseSurvey", () => {
     });
     const [bin, argv, options] = launched(spawn);
     expect(bin).toBe("codex");
-    expect(argv.slice(0, 3)).toEqual(["exec", "--sandbox", "read-only"]);
+    expect(argv.slice(0, 4)).toEqual(["exec", "--skip-git-repo-check", "--sandbox", "read-only"]);
     expect(argv).toContain(SURVEY_PROMPT);
     expect(argv).toContain(`mcp_servers.hindsight.command=${JSON.stringify(nodeBinary())}`);
     expect(argv).toContain(`mcp_servers.hindsight.args=[ "/x/mcp-server.js" ]`);
@@ -499,6 +499,7 @@ describe("startCodebaseSurvey", () => {
     const hook = `
       import { startCodebaseSurvey } from ${JSON.stringify(pathToFileURL(bundle).href)};
       import { spawn } from 'node:child_process';
+      import { writeFileSync } from 'node:fs';
       const started = await startCodebaseSurvey(${JSON.stringify(lockDir)}, {
         resolveBin: (b) => b,
         mcpServerPath: '/unused-mcp-server.js',
@@ -507,7 +508,10 @@ describe("startCodebaseSurvey", () => {
         // Swap the real agent for the stand-in; the supervisor itself runs for real.
         spawn: (_node, argv, options) => {
           const spec = { ...JSON.parse(options.env.${SURVEY_SPEC_ENV}), bin: process.execPath, args: ['-e', ${JSON.stringify(agent)}] };
-          return spawn(process.execPath, argv, { ...options, env: { ...options.env, ${SURVEY_SPEC_ENV}: JSON.stringify(spec) } });
+          const child = spawn(process.execPath, argv, { ...options, env: { ...options.env, ${SURVEY_SPEC_ENV}: JSON.stringify(spec) } });
+          // Record every supervisor, so cleanup can reach one whose agent has not started yet.
+          writeFileSync(${JSON.stringify(lockDir)} + '/sup-' + child.pid, '');
+          return child;
         },
       });
       console.log(JSON.stringify(started));
@@ -568,15 +572,20 @@ describe("startCodebaseSurvey", () => {
       await sleep(staleMs * 2);
       expect(await race()).toBe(1);
     } finally {
-      for (const { pid, ppid } of agents()) {
-        for (const p of [pid, ppid]) {
-          try {
-            process.kill(p, "SIGKILL");
-          } catch {
-            /* already exited */
-          }
+      // Each supervisor is spawned detached, so it leads a process group that holds its agent too.
+      // Kill every group and wait for it to empty: a survivor would write into lockDir while
+      // afterEach removes it (#6977).
+      const groups = readdirSync(lockDir)
+        .filter((name) => name.startsWith("sup-"))
+        .map((name) => -Number(name.slice("sup-".length)));
+      for (const group of groups) {
+        try {
+          process.kill(group, "SIGKILL");
+        } catch {
+          /* already exited */
         }
       }
+      await vi.waitFor(() => expect(groups.filter(alive)).toEqual([]), { timeout: 5_000 });
     }
   }, 30_000);
 });

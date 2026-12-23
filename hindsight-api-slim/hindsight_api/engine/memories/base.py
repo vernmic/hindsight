@@ -35,14 +35,17 @@ import that writes one), so they are the seams, not leaks.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
+
+from pydantic import BaseModel, Field
 
 from ...config import DEFAULT_RECENCY_ALPHA
 from ...extensions.base import Extension
@@ -168,6 +171,17 @@ DOC_META_ATTACHMENT_FILENAMES = "attachment_filenames"
 #: ``documents.file_storage_key`` holds for a bank whose documents live in SQL. The upload's name
 #: and content type ride on the record's own ``file_original_name`` / ``file_content_type``.
 DOC_META_FILE_STORAGE_KEY = "file_storage_key"
+#: The queued append operations whose text the stored body already holds, as a JSON list of
+#: operation ids. It is the store-owned twin of `async_operations.appended_document_ids`: a store
+#: writes the body outside any SQL transaction, so the mark that stops a re-run append from adding
+#: its text twice has to ride the record write that adds the text (#7522).
+DOC_META_APPLIED_APPENDS = "applied_append_operation_ids"
+#: The key the marks travel under in ``retain_params`` (and so on the retain item that becomes
+#: them) until :func:`document_record_metadata` moves them to :data:`DOC_META_APPLIED_APPENDS`. They
+#: ride there because every store-owned write path already builds its record metadata from
+#: ``retain_params``: a separate argument would have to be threaded to each of them, and a path that
+#: forgot it would write a record without the marks and fail nothing.
+RETAIN_PARAM_APPLIED_APPENDS = "_applied_append_operation_ids"
 CONSOLIDATED_NO = "0"
 CONSOLIDATED_YES = "1"
 
@@ -184,12 +198,35 @@ def document_record_metadata(
     placeholders) carry the names they read back with it.
     """
     out: dict[str, str] = {}
-    if retain_params:
-        out[DOC_META_RETAIN_PARAMS] = json.dumps(retain_params)
+    params = dict(retain_params or {})
+    # Not a replayable parameter: a reprocess replaying it would re-mark appends it never ran.
+    applied_appends = params.pop(RETAIN_PARAM_APPLIED_APPENDS, None)
+    if params:
+        out[DOC_META_RETAIN_PARAMS] = json.dumps(params)
     names = {str(k): str(v) for k, v in (attachment_filenames or {}).items() if k and v}
     if names:
         out[DOC_META_ATTACHMENT_FILENAMES] = json.dumps(names, sort_keys=True)
+    if applied_appends:
+        out[DOC_META_APPLIED_APPENDS] = json.dumps(sorted(set(applied_appends)))
     return out
+
+
+def document_applied_appends(record: "Mapping | None") -> list[str]:
+    """The append operation ids a store-owned document record says its body already holds.
+
+    Tolerant like :func:`document_attachment_filenames`: a record written before the key existed,
+    or one whose value does not parse, holds none — which re-runs an append exactly as before.
+    """
+    raw = ((record or {}).get("metadata") or {}).get(DOC_META_APPLIED_APPENDS)
+    if not raw:
+        return []
+    try:
+        decoded = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return []
+    if not isinstance(decoded, list):
+        return []
+    return [str(op_id) for op_id in decoded if op_id]
 
 
 def document_attachment_filenames(record: "Mapping | None") -> dict[str, str]:
@@ -241,6 +278,15 @@ class StatsSummaryAggregates:
     first_memory: SummaryMemory | None = None
 
 
+@dataclass(frozen=True)
+class RetainLinkCounts:
+    """How many links of each kind a retain wrote for its new memories."""
+
+    temporal: int = 0
+    semantic: int = 0
+    causal: int = 0
+
+
 # ------------------------------------------------------------------ document and chunk types
 
 
@@ -280,6 +326,56 @@ class DeletedDocument:
 
     deleted: bool
     file_storage_key: str | None
+
+
+@dataclass
+class DocumentSelector:
+    """Which of a bank's documents a bulk delete takes. Every given filter must hold (AND); one
+    that is ``None`` does not filter. ``metadata`` is exact string equality on every key of the
+    document metadata a retain recorded."""
+
+    document_ids: list[str] | None = None
+    id_prefix: str | None = None
+    tags: list[str] | None = None
+    tags_match: TagsMatch = "any_strict"
+    metadata: dict[str, str] | None = None
+    _id_set: frozenset[str] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.document_ids is not None:
+            self._id_set = frozenset(self.document_ids)
+
+    def is_empty(self) -> bool:
+        """True when no filter is given — which would select every document."""
+        return self.document_ids is None and self.id_prefix is None and not self.tags and not self.metadata
+
+    def matches(self, document_id: str, metadata: Mapping[str, Any] | None) -> bool:
+        """Whether one document passes the id and metadata filters, in Python. The tag filter is
+        left to the query that listed it, which already speaks every ``tags_match`` mode."""
+        if self._id_set is not None and document_id not in self._id_set:
+            return False
+        if self.id_prefix is not None and not document_id.startswith(self.id_prefix):
+            return False
+        have = metadata or {}
+        return all(k in have and str(have[k]) == v for k, v in (self.metadata or {}).items())
+
+
+@dataclass
+class DocumentsSourceUnits:
+    """A batch of documents' experience/world memory ids and their total memory count, read
+    before a bulk delete. :class:`DocumentSourceUnits` for many documents."""
+
+    unit_ids: list[str]
+    units_count: int
+
+
+@dataclass
+class DeletedDocuments:
+    """What deleting a batch of documents found: the ids that existed, and their uploaded files'
+    storage keys."""
+
+    deleted_ids: list[str]
+    file_storage_keys: list[str]
 
 
 @dataclass
@@ -445,6 +541,37 @@ class ScanPage:
     next_page_token: str = ""
 
 
+class DocumentCursor(BaseModel):
+    """Where a document-list walk resumes: the ``cursor`` a page hands back as ``next_cursor``.
+
+    Opaque to clients, and stateless: everything the next page needs rides inside it, so any API
+    instance can serve it. ``total`` is the first page's count, carried along so later pages do not
+    re-count the whole bank on every request — a walk of N documents used to count N rows once per
+    page (#7184). Like a scan cursor it is a position, not a snapshot: documents written mid-walk
+    can shift later pages, and ``total`` stays as of the first page.
+
+    ``after`` is the last row's sort key, for a store that seeks past it (Postgres). A store that
+    can only page by position resumes at ``served``, the rows handed out so far — which also keeps
+    a ``q`` search inside its match cap.
+    """
+
+    served: int = Field(ge=0)
+    total: int = Field(ge=0)
+    total_is_estimate: bool = False
+    after: list[str] | None = None
+
+    def encode(self) -> str:
+        return base64.urlsafe_b64encode(self.model_dump_json(exclude_none=True).encode()).decode()
+
+    @classmethod
+    def decode(cls, token: str) -> "DocumentCursor":
+        """Parse a client-supplied cursor; anything that is not one we issued is a ``ValueError``."""
+        try:
+            return cls.model_validate_json(base64.urlsafe_b64decode(token.encode()))
+        except ValueError as e:  # binascii.Error and pydantic's ValidationError are both ValueErrors
+            raise ValueError("Invalid cursor: pass back the next_cursor of the previous page") from e
+
+
 @dataclass
 class BankWriteTime:
     """When one bank was last written, as the store records it."""
@@ -495,6 +622,12 @@ class RetainDocumentPart:
     content_hash: str
     chunk_offset: int
     #: Empty on a facts-only part. A part never carries a PARTIAL chunk list for its offset.
+    #:
+    #: A document that has NO chunks at all (an imported document whose archive carries facts but
+    #: no chunk rows) is sent as a part at offset 0 with neither chunk texts nor facts, alongside the
+    #: parts carrying its facts. That empty part is how a store tells "this document has no chunks"
+    #: from "this document's chunks never arrived": it writes the facts of the first without a chunk
+    #: (as Postgres stores them, with no `chunk_id`), and may refuse facts in the second case.
     chunk_texts: list[str] = field(default_factory=list)
     facts: list["FactRecord"] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
@@ -1059,6 +1192,10 @@ class DocumentBase:
     original_text: str | None
     content_hash: str | None
     attachment_filenames: dict[str, str] = field(default_factory=dict)
+    #: The queued appends this body already holds, from a store-owned record
+    #: (:data:`DOC_META_APPLIED_APPENDS`). Empty for a Postgres document, whose marks live on the
+    #: operations instead (`async_operations.result_metadata.appended_document_ids`).
+    applied_append_operation_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1223,6 +1360,14 @@ class MemoriesExtension(Extension, ABC):
     #: Bank-scoped via :meth:`store_owned_for`, for a router whose banks live in different backends.
     store_owned: bool = False
 
+    def session_turn_store(self, bank_id: str) -> "TurnStore | None":
+        """The store that keeps this bank's session turns, when this store keeps them itself.
+
+        ``None`` (the default) keeps them in Postgres (``PostgresTurnStore``). A store that owns its
+        banks can keep a bank's turns beside its memories by returning its own ``TurnStore``; the
+        sessions service asks per call, so a router answers per bank."""
+        return None
+
     def store_owned_for(self, bank_id: str) -> bool:
         """Per-bank form of :attr:`store_owned`. Defaults to the class attribute, so a
         single-backend extension needs no override. A router whose banks live in different backends
@@ -1380,7 +1525,11 @@ class MemoriesExtension(Extension, ABC):
         tag_groups: list | None = None,
         exclude_ids: list[str] | None = None,
     ) -> list["PageMatch"]:
-        """Pure vector search over the bank's pages, for the reflect tool.
+        """Pure vector search over the bank's pages.
+
+        **No longer called by the engine**: reflect ranks pages with :meth:`search_pages` since
+        #6010, because a page vector alone only sees the start of the page. Kept for
+        extension-API compatibility. Remove in 2.x.
 
         Separate from :meth:`search_pages` because the two want different answers, not
         different tunings of one: this one reports ``score`` as a **similarity in [0, 1]**, which
@@ -2211,6 +2360,20 @@ class MemoriesExtension(Extension, ABC):
         ``updated_at`` alone (see :data:`META_UPDATED_AT`).
         """
 
+    async def record_consolidation_outage(
+        self, *, conn, fq_table, bank_id: str, unit_id: str, now: datetime, min_interval: timedelta
+    ) -> int:
+        """Count a consolidation run a provider outage stopped on ``unit_id``; return the total.
+
+        Counted at most once per ``min_interval`` (a run inside it returns the count unchanged),
+        and reset when the memory consolidates or is requeued. Consolidation marks the memory
+        failed once this reaches ``consolidation_max_outage_retries``, so one memory the provider
+        always errors on cannot hold its bank's consolidation back forever. Bookkeeping:
+        ``updated_at`` stays put. A store that does not track it returns 1: with the bound above
+        1 its memories never give up on an outage.
+        """
+        return 1
+
     @abstractmethod
     async def entity_memory_counts(
         self,
@@ -2245,7 +2408,13 @@ class MemoriesExtension(Extension, ABC):
 
         Like :meth:`entities_for_units` but carrying each entity's label, because
         recall shows the name on the fact. An observation with no direct postings
-        inherits its source memories' entities, so a hit reads the same either way.
+        inherits its source memories' entities, so a hit reads the same either way —
+        but only from sources whose tag set contains the observation's or is contained
+        by it. A source sent by an explicit scope to an audience it has no tag of
+        (private facts consolidated into ``audience:company``) lends the observation
+        its text, not its labels, or the private name surfaces in that scope's tree and
+        recall (#7380). A store that unions the entities when the observation is
+        written applies the same rule there.
         """
 
     @abstractmethod
@@ -2363,6 +2532,16 @@ class MemoriesExtension(Extension, ABC):
         A delta page refresh reads them to ask a decision model which could
         change the page, instead of searching for them. None means this store cannot
         list them, and the refresh searches as it always has.
+        """
+        return None
+
+    async def open_writes_floor(self, *, conn) -> datetime | None:
+        """A time every not-yet-visible memory write is stamped at or after, or None.
+
+        Read before :meth:`newest_memory_updated_at`, it lets a refresh keep its
+        watermark below a write that started earlier but commits later than the
+        newest row it saw (#7477). None — the default, for a store that cannot tell —
+        keeps the watermark at the newest row seen.
         """
         return None
 
@@ -2631,6 +2810,22 @@ class MemoriesExtension(Extension, ABC):
         Carries ``"attachment_ids"`` on the same terms as :meth:`list_memory_units`.
         """
 
+    async def get_memory_units(
+        self, *, conn, ops, fq_table, bank_id: str, unit_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Several memories rendered as :meth:`get_memory_unit` renders one, keyed by id. An id
+        with no memory is left out.
+
+        This default reads them one at a time. A store whose reads are round trips should override
+        it to read the whole set at once.
+        """
+        found: dict[str, dict[str, Any]] = {}
+        for unit_id in unit_ids:
+            unit = await self.get_memory_unit(conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, unit_id=unit_id)
+            if unit is not None:
+                found[unit_id] = unit
+        return found
+
     # ------------------------------------------------------------------ curation archive
     #
     # Invalidation is *structural*, not a flag: a memory the curator rejects is
@@ -2658,6 +2853,21 @@ class MemoriesExtension(Extension, ABC):
         :meth:`get_archived_memory` and restorable via :meth:`restore_memory`;
         ``reason`` is recorded alongside it.
         """
+
+    async def invalidate_memories(
+        self, *, conn, fq_table, bank_id: str, unit_ids: list[str], reason: str | None
+    ) -> list[str]:
+        """:meth:`invalidate_memory` for many memories at once; returns the ids that were live
+        and are now archived. Default: one :meth:`invalidate_memory` per id. A store whose
+        writes are round trips should override it; Postgres drops the batch's links and rows
+        in one statement each."""
+        moved: list[str] = []
+        for unit_id in unit_ids:
+            if await self.invalidate_memory(
+                conn=conn, fq_table=fq_table, bank_id=bank_id, unit_id=unit_id, reason=reason
+            ):
+                moved.append(unit_id)
+        return moved
 
     @abstractmethod
     async def set_invalidation_reason(self, *, conn, fq_table, bank_id: str, unit_id: str, reason: str | None) -> None:
@@ -2813,7 +3023,10 @@ class MemoriesExtension(Extension, ABC):
 
     @abstractmethod
     async def graph_entity_rows(self, *, conn, fq_table, bank_id: str, unit_ids: list[str]) -> list[dict[str, Any]]:
-        """``(unit_id, entity_id, canonical_name)`` rows for the graph view's entity edges."""
+        """``(unit_id, entity_id, canonical_name)`` rows for the graph view's entity edges.
+
+        An observation's rows are the ones it inherits, under the same scope rule as
+        :meth:`entity_map_for_units`: the engine no longer copies its sources' rows onto it."""
 
     @abstractmethod
     async def graph_direct_links(self, *, conn, fq_table, bank_id: str, unit_ids: list[str]) -> list[dict[str, Any]]:
@@ -2845,8 +3058,11 @@ class MemoriesExtension(Extension, ABC):
         This default composes the parts, which is right where they really are different queries
         (SQL joins different tables per question). A store that would re-read overrides it.
 
-        ``entity_rows`` covers the units AND their source memories, because an observation borrows
-        its sources' entities for the render.
+        The ids asked about are the units AND their source memories: an observation borrows its
+        sources' links for the render. ``entity_rows`` comes back for the same ids, so it holds the
+        sources' rows too, unused: an observation's own rows already carry what it inherits
+        (:meth:`graph_entity_rows`, #7380), and splitting the ids would change the one-pass
+        :meth:`graph_links_and_entities` every store overrides.
         """
         page = await self.graph_units(
             conn=conn,
@@ -3261,6 +3477,73 @@ class MemoriesExtension(Extension, ABC):
         await self.delete_document_record(bank_id=bank_id, document_id=document_id)
         return DeletedDocument(deleted=_record is not None, file_storage_key=file_storage_key)
 
+    async def select_document_ids(self, *, conn, fq_table, bank_id: str, selector: DocumentSelector) -> list[str]:
+        """The ids of the bank's documents ``selector`` matches, sorted — a bulk delete's set.
+
+        Default: pages :meth:`list_documents` (the store's own registry, tag-filtered there) and
+        applies the rest of the selector in Python. Postgres selects from `documents`."""
+        found: list[str] = []
+        offset = 0
+        while True:
+            page = await self.list_documents(
+                bank_id=bank_id,
+                **_tag_filter_kwargs(selector.tags, selector.tags_match, None),
+                limit=1000,
+                offset=offset,
+            )
+            items = page["items"]
+            for item in items:
+                if selector.matches(item["id"], item.get("document_metadata")):
+                    found.append(item["id"])
+            offset += len(items)
+            if len(items) < 1000:
+                return sorted(found)
+
+    async def lock_document_rows(self, *, conn, fq_table, bank_id: str, document_ids: list[str]) -> None:
+        """Row-lock a batch of documents in id order before touching their memories — the bulk
+        form of :meth:`lock_document_row`. Default: :meth:`lock_document_row` per id, in order."""
+        for document_id in sorted(document_ids):
+            await self.lock_document_row(conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id)
+
+    async def documents_source_units(
+        self, *, conn, fq_table, bank_id: str, document_ids: list[str]
+    ) -> DocumentsSourceUnits:
+        """:meth:`document_source_units` for a batch of documents.
+
+        Default: one :meth:`document_source_units` per document. A store whose reads are round
+        trips should override it to read the batch at once; Postgres reads `memory_units` once."""
+        unit_ids: list[str] = []
+        units_count = 0
+        for document_id in document_ids:
+            one = await self.document_source_units(
+                conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id
+            )
+            unit_ids.extend(one.unit_ids)
+            units_count += one.units_count
+        return DocumentsSourceUnits(unit_ids=unit_ids, units_count=units_count)
+
+    async def delete_documents_rows(
+        self, *, conn, ops, fq_table, bank_id: str, document_ids: list[str], unit_ids: list[str]
+    ) -> DeletedDocuments:
+        """Delete a batch of documents and their memories — the bulk document delete's write.
+
+        ``unit_ids`` are the batch's memories from :meth:`documents_source_units`. Default: one
+        :meth:`delete_document_rows` per document, each handed the batch's ids (the default
+        ignores them). A store whose writes are round trips should override it to delete the
+        batch in one write; Postgres drops the batch's links, then its `documents` rows in one
+        statement, whose FK cascade takes the memories."""
+        deleted_ids: list[str] = []
+        file_storage_keys: list[str] = []
+        for document_id in document_ids:
+            one = await self.delete_document_rows(
+                conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, document_id=document_id, unit_ids=unit_ids
+            )
+            if one.deleted:
+                deleted_ids.append(document_id)
+                if one.file_storage_key:
+                    file_storage_keys.append(one.file_storage_key)
+        return DeletedDocuments(deleted_ids=deleted_ids, file_storage_keys=file_storage_keys)
+
     async def current_document_tags(
         self, *, conn, fq_table, bank_id: str, document_id: str, for_update: bool = False
     ) -> DocumentTags:
@@ -3422,12 +3705,17 @@ class MemoriesExtension(Extension, ABC):
         end_date: datetime | None,
         limit: int,
         offset: int,
+        cursor: DocumentCursor | None = None,
     ) -> dict:
-        """A page of the bank's documents — ``{items, total, limit, offset, total_is_estimate}``.
+        """A page of the bank's documents — ``{items, total, limit, offset, total_is_estimate, next_cursor}``.
 
-        Default: :meth:`list_documents` on the store's own registry. Postgres pages the
-        `documents` table on a connection it acquires from ``backend``."""
-        return await self.list_documents(
+        ``cursor`` resumes a walk: the page starts where the previous one ended and carries its
+        ``total`` rather than counting again. ``next_cursor`` is set when the page came back full.
+
+        Default: :meth:`list_documents` on the store's own registry, which pages by position, so the
+        cursor resumes at its ``served`` count. Postgres pages the `documents` table on a connection
+        it acquires from ``backend`` and seeks past the cursor's last row instead."""
+        page = await self.list_documents(
             bank_id=bank_id,
             search_query=search_query,
             **_tag_filter_kwargs(tags, tags_match, tag_groups),
@@ -3435,8 +3723,21 @@ class MemoriesExtension(Extension, ABC):
             start_date=start_date,
             end_date=end_date,
             limit=limit,
-            offset=offset,
+            offset=cursor.served if cursor else offset,
         )
+        if cursor:
+            page["total"] = cursor.total
+            page["total_is_estimate"] = cursor.total_is_estimate
+        served = (cursor.served if cursor else offset) + len(page["items"])
+        full = limit > 0 and len(page["items"]) == limit
+        page["next_cursor"] = (
+            DocumentCursor(
+                served=served, total=page["total"], total_is_estimate=page.get("total_is_estimate", False)
+            ).encode()
+            if full
+            else None
+        )
+        return page
 
     async def get_chunk_row(self, *, conn, fq_table, bank_id: str | None, chunk_id: str) -> Mapping[str, Any] | None:
         """One chunk by id, or ``None``: ``chunk_id, document_id, bank_id, chunk_index, chunk_text,
@@ -3746,6 +4047,7 @@ class MemoriesExtension(Extension, ABC):
             original_text=record.get("original_text"),
             content_hash=record.get("content_hash"),
             attachment_filenames=document_attachment_filenames(record),
+            applied_append_operation_ids=document_applied_appends(record),
         )
 
     async def document_updated_at(self, *, backend, fq_table, bank_id: str, document_id: str) -> datetime | None:
@@ -3757,10 +4059,18 @@ class MemoriesExtension(Extension, ABC):
         return None
 
     async def recovery_chunk_hashes(
-        self, *, backend, fq_table, bank_id: str, document_id: str, content_hash: str
+        self,
+        *,
+        backend,
+        fq_table,
+        bank_id: str,
+        document_id: str,
+        content_hash: str,
+        chunk_indices: list[int] | None = None,
     ) -> set[str]:
         """Hashes of the chunks a crashed retain of this same content (``content_hash``) already
-        committed, so the retry can skip them. ``backend`` is the pool.
+        committed, so the retry can skip them. ``backend`` is the pool; ``chunk_indices``, when
+        given, limits the answer to the chunks at those positions.
 
         Empty here: a store that owns its memories commits a retain atomically, so there is no
         half-written retain to resume."""
@@ -4037,14 +4347,10 @@ class MemoriesExtension(Extension, ABC):
         log_buffer: list[str] | None = None,
     ) -> list[tuple]:
         """Semantic neighbours among the bank's existing memories, as link tuples, for
-        :meth:`create_semantic_links` / :meth:`insert_links`. None here: the store derives its own."""
+        :meth:`create_retain_links` / :meth:`insert_links`. None here: the store derives its own."""
         return []
 
-    async def create_temporal_links(self, *, conn, ops, bank_id: str, unit_ids: list[str]) -> int:
-        """Link each new memory to the memories close to it in time; how many links were written."""
-        return 0
-
-    async def create_semantic_links(
+    async def create_retain_links(
         self,
         *,
         conn,
@@ -4052,18 +4358,15 @@ class MemoriesExtension(Extension, ABC):
         bank_id: str,
         unit_ids: list[str],
         embeddings: Sequence[EmbeddingLike],
-        threshold: float,
-        pre_computed_ann_links: list[tuple] | None = None,
-    ) -> int:
-        """Link each new memory to similar ones — within the batch, plus the precomputed ANN
-        neighbours; how many links were written."""
-        return 0
-
-    async def create_causal_links(
-        self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
-    ) -> int:
-        """Write the new memories' ``caused_by`` edges; how many links were written."""
-        return 0
+        semantic_threshold: float | None,
+        pre_computed_ann_links: list[tuple] | None,
+        causal_relations_per_fact: list[list[CausalRelation]],
+    ) -> RetainLinkCounts:
+        """Link the new memories: to those close in time, to similar ones (within the batch, plus
+        the precomputed ANN neighbours; skipped when ``semantic_threshold`` is None, which leaves
+        them to the final ANN pass) and along their
+        ``caused_by`` edges. How many of each were written."""
+        return RetainLinkCounts()
 
     async def restore_legacy_causal_links(
         self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
@@ -4420,28 +4723,6 @@ class MemoriesExtension(Extension, ABC):
                 chunk_map[owner["chunk_id"]] = {**owner, "chunk_text": text}
         return chunk_map
 
-    async def expand_documents(self, *, conn, fq_table, bank_id: str, document_ids: list[str]) -> dict[str, Any]:
-        """document id -> ``id``, ``original_text``, ``retain_params`` for ``document_ids``."""
-        # One read per document: the store addresses a document by id and has no batch form here.
-        # The set is the documents behind the memories being expanded, which is bounded by the
-        # caller's own memory_ids rather than by corpus size.
-        doc_map: dict[str, Any] = {}
-        for did in document_ids:
-            record = await self.get_document_record(bank_id=bank_id, document_id=did, include_text=True)
-            if record is None:
-                continue
-            # The store has no `retain_params` column; it keeps the retain params inside the
-            # document record's metadata bag, under that key and serialised as JSON. So they are
-            # read back out of the bag rather than reconstructed — the expand tool's
-            # `_document_metadata_from_retain_params` already parses the JSON form, which is the
-            # same thing Postgres hands it from JSONB.
-            doc_map[did] = {
-                "id": did,
-                "original_text": record.get("original_text"),
-                "retain_params": (record.get("metadata") or {}).get("retain_params"),
-            }
-        return doc_map
-
     # ------------------------------------------------------------------ transfer, gauges and vector indexes
     #
     # Bank transfer (export / import), the consolidation gauges and the per-bank vector-index
@@ -4562,6 +4843,36 @@ class MemoriesExtension(Extension, ABC):
         :meth:`get_document_record` and takes no connection.
         """
         return await self.get_document_record(bank_id=bank_id, document_id=document_id) is not None
+
+    async def transfer_documents_existing(
+        self, *, backend, fq_table, bank_id: str, document_ids: list[str]
+    ) -> set[str]:
+        """Which of ``document_ids`` the bank already holds — the import's conflict check for a batch.
+
+        This default asks :meth:`transfer_document_exists` once per id, in order. A store whose reads
+        are round trips should override it to ask for the whole batch at once.
+        """
+        found: set[str] = set()
+        for document_id in document_ids:
+            if await self.transfer_document_exists(
+                backend=backend, fq_table=fq_table, bank_id=bank_id, document_id=document_id
+            ):
+                found.add(document_id)
+        return found
+
+    async def restore_documents_created_at(
+        self, *, conn, fq_table, bank_id: str, created_at_by_document: dict[str, datetime]
+    ) -> None:
+        """Stamp a batch of imported documents with the creation times their archive carries.
+
+        This default calls :meth:`restore_document_created_at` once per document (and so raises its
+        ``NotImplementedError`` for a store that keeps no creation time). A store whose writes are
+        round trips should override it to rewrite the batch in one write.
+        """
+        for document_id, created_at in created_at_by_document.items():
+            await self.restore_document_created_at(
+                conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id, created_at=created_at
+            )
 
     async def restore_document_created_at(
         self, *, conn, fq_table, bank_id: str, document_id: str, created_at: datetime

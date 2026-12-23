@@ -34,6 +34,7 @@ class _Client:
         self.scopes: list[str] = []
         self.max_request_tokens = 26_000
         self.tokenizer = None
+        self.max_questions = 700
 
     rerank_interface = DecisionModel.rerank_interface
 
@@ -275,6 +276,19 @@ class TestSharedState:
         await reranker.rerank("q", [_candidate("a"), _candidate("b")])
         after = datetime.now(UTC).date()
         assert client.asked[0][0] in {f"Current date: {day.isoformat()}\n\nQuestion: q" for day in (before, after)}
+
+    async def test_a_huge_per_memory_context_does_not_push_the_memory_out(self):
+        """#6717: retain contexts can reach 38k characters. Prefixed whole, the per-candidate cap cut
+        the memory text itself off, so the model ranked the context, not the memory."""
+        client = _Client()
+        reranker = CrossEncoderReranker(cross_encoder=_reranker(client))
+        huge = "transcript line\n" * 2_500
+        await reranker.rerank("q", [_candidate("THE MEMORY A", "a " + huge), _candidate("THE MEMORY B", "b " + huge)])
+        memories = [q.instructions["memory"] for q in client.asked[0][1].values()]
+        # Each keeps its own (cut) context, then its memory whole.
+        assert memories[0].startswith("a transcript") and memories[0].endswith("...: THE MEMORY A")
+        assert memories[1].startswith("b transcript") and memories[1].endswith("...: THE MEMORY B")
+        assert all(len(m) < 300 for m in memories)
 
 
 @contextmanager

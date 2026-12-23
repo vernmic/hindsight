@@ -185,6 +185,20 @@ def unlock_file(file_obj: IO[str]) -> None:
 _REPLACE_RETRY_BUDGET = 2.0
 
 
+def write_private_file(path: Path, text: str) -> None:
+    """Write `text` to `path`, readable by the owner only (0600).
+
+    These files hold API keys and tokens. `write_text()` then `chmod()` leaves the
+    file readable by everyone for a moment, so create it 0600 before any byte is
+    written (#7053). On Windows chmod only sets the read-only bit, so it is harmless.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # os.open only applies the mode to a new file; an existing one keeps its old mode.
+        os.chmod(path, 0o600)
+        f.write(text)
+
+
 def replace_file(src: Path, dst: Path) -> None:
     """`src.replace(dst)`, retrying briefly while Windows refuses it.
 
@@ -204,7 +218,7 @@ def replace_file(src: Path, dst: Path) -> None:
             delay = min(delay * 2, _LOCK_RETRY_MAX)
 
 
-from ._http_probe import probe_get
+from ._http_probe import is_hindsight_api_version, probe_get
 
 # Configuration paths
 CONFIG_DIR = Path.home() / ".hindsight"
@@ -472,7 +486,8 @@ class ProfileManager:
         # intact, so drop the temp file and let it raise.
         temp_path = config_path.with_name(f"{config_path.name}.{os.getpid()}.tmp")
         try:
-            temp_path.write_text(render_config(config), encoding="utf-8")
+            # The swap keeps the temp file's mode, so the profile ends up 0600 (#7053).
+            write_private_file(temp_path, render_config(config))
             replace_file(temp_path, config_path)
         except OSError:
             temp_path.unlink(missing_ok=True)
@@ -713,10 +728,13 @@ class ProfileManager:
             port: Port number to check.
 
         Returns:
-            True if daemon is responding.
+            True if the Hindsight API answers on the port.
         """
         response = probe_get(f"http://127.0.0.1:{port}/health", read_timeout=1.0)
-        return response is not None and response.status_code == 200
+        if response is None or response.status_code != 200:
+            return False
+        # A hindsight-worker answers /health too, but it is not a daemon (issue #7466).
+        return is_hindsight_api_version(probe_get(f"http://127.0.0.1:{port}/version", read_timeout=1.0))
 
     def _load_metadata(self) -> ProfileMetadata:
         """Load profile metadata from disk.

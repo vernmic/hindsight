@@ -13,16 +13,16 @@ import { PagesView } from "@/components/pages-view";
 import { HomeView } from "@/components/home-view";
 import { ThinkView } from "@/components/think-view";
 import { SearchDebugView } from "@/components/search-debug-view";
-import { BankProfileView } from "@/components/bank-profile-view";
 import { BankConfigView } from "@/components/bank-config-view";
 import { MemoryDefenseSection } from "@/components/memory-defense-section";
-import { BankStatsView } from "@/components/bank-stats-view";
+import { BankStatsView, BankOperationsSummary } from "@/components/bank-stats-view";
 import { BankOperationsView } from "@/components/bank-operations-view";
 import { MentalModelsView } from "@/components/mental-models-view";
 import { ObservationTreeView } from "@/components/observation-tree-view";
 import { WebhooksView } from "@/components/webhooks-view";
 import { AuditLogsView } from "@/components/audit-logs-view";
 import { LLMRequestsView } from "@/components/llm-requests-view";
+import { SessionsView } from "@/components/sessions-view";
 import { FeatureNotEnabled } from "@/components/feature-not-enabled";
 import { useFeatures } from "@/lib/features-context";
 import { useBank } from "@/lib/bank-context";
@@ -58,16 +58,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
-import {
-  Brain,
-  Copy,
-  Download,
-  Trash2,
-  MoreVertical,
-  Pencil,
-  RotateCcw,
-  Activity,
-} from "lucide-react";
+import { Copy, Download, Trash2, MoreVertical, RotateCcw } from "lucide-react";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { LlmHealthDialog } from "@/components/llm-health-dialog";
 
@@ -81,9 +73,11 @@ type NavItem =
   | "pages"
   | "profile";
 type DataSubTab = "world" | "experience" | "observations";
+type DocumentsTab = "documents" | "sessions";
 type PagesTab = "pages" | "models" | "tree";
 type BankConfigTab =
   | "general"
+  | "operations"
   | "memory-defense"
   | "configuration"
   | "webhooks"
@@ -112,7 +106,16 @@ export default function BankPage() {
 
   // "knowledge" / knowledgeTab are the tab's old names, still in bookmarked links.
   const rawView = searchParams.get("view") || "home";
-  const view = (rawView === "knowledge" ? "pages" : rawView) as NavItem;
+  // "sessions" was its own sidebar item before it became a tab of Documents.
+  const view = (
+    rawView === "knowledge" ? "pages" : rawView === "sessions" ? "documents" : rawView
+  ) as NavItem;
+  // Live sessions can be turned off on the server (HINDSIGHT_API_ENABLE_SESSIONS): it reports whether they are on.
+  const sessionsEnabled = features?.sessions ?? false;
+  const documentsTab: DocumentsTab =
+    sessionsEnabled && (rawView === "sessions" || searchParams.get("documentsTab") === "sessions")
+      ? "sessions"
+      : "documents";
   // Memories reopens on the sub-tab the user last picked, not always World —
   // unless the URL names one, so a shared link still wins. `undefined` until
   // storage has been read after mount (it can't be read during server render),
@@ -126,6 +129,10 @@ export default function BankPage() {
     searchParams.get("knowledgeTab") ||
     "pages") as PagesTab;
   const bankConfigTab = (searchParams.get("bankConfigTab") || "general") as BankConfigTab;
+  // The session open in the Sessions tab, in the URL so a link to it can be shared.
+  const sessionParam = searchParams.get("session");
+  // The turn a search hit opened the session at.
+  const seqParam = Number(searchParams.get("seq")) || null;
   const bankConfigEnabled = features?.bank_config_api ?? false;
   const llmTraceEnabled = features?.llm_trace ?? false;
   const llmHealthEnabled = features?.bank_llm_health ?? false;
@@ -198,6 +205,34 @@ export default function BankPage() {
     if (!bankId) return;
     router.push(bankRoute(bankId, `?view=${tab}`));
   };
+
+  const handleOpenSession = (sessionId: string | null, seq?: number) => {
+    if (!bankId) return;
+    const at = seq ? `&seq=${seq}` : "";
+    router.push(
+      bankRoute(
+        bankId,
+        sessionId
+          ? `?view=documents&documentsTab=sessions&session=${encodeURIComponent(sessionId)}${at}`
+          : "?view=documents&documentsTab=sessions"
+      )
+    );
+  };
+
+  const handleDocumentsTabChange = (tab: DocumentsTab) => {
+    if (!bankId) return;
+    router.push(bankRoute(bankId, `?view=documents&documentsTab=${tab}`));
+  };
+  const documentsTabs = !sessionsEnabled ? undefined : (
+    <UnderlineTabs
+      value={documentsTab}
+      onChange={handleDocumentsTabChange}
+      tabs={[
+        { id: "documents", label: t("documents") },
+        { id: "sessions", label: t("sidebar.sessions") },
+      ]}
+    />
+  );
 
   const handleDataSubTabChange = (newSubTab: DataSubTab) => {
     if (!bankId) return;
@@ -414,7 +449,7 @@ export default function BankPage() {
                         </DropdownMenuItem>
                         {llmHealthEnabled && (
                           <DropdownMenuItem onClick={() => setShowLlmHealthDialog(true)}>
-                            <Activity className="w-4 h-4 mr-2" />
+                            <FEATURE_ICONS.health className="w-4 h-4 mr-2" />
                             {t("health")}
                           </DropdownMenuItem>
                         )}
@@ -429,7 +464,7 @@ export default function BankPage() {
                           {isConsolidating ? (
                             <Spinner size="sm" className="mr-2" />
                           ) : (
-                            <Brain className="w-4 h-4 mr-2" />
+                            <FEATURE_ICONS.consolidation className="w-4 h-4 mr-2" />
                           )}
                           {isConsolidating ? t("consolidating") : t("runConsolidation")}
                           {!observationsEnabled && (
@@ -496,16 +531,36 @@ export default function BankPage() {
                     value={bankConfigTab}
                     onChange={handleBankConfigTabChange}
                     tabs={[
-                      { id: "general", label: t("general") },
+                      { id: "general", label: t("general"), icon: FEATURE_ICONS.general },
+                      { id: "operations", label: t("operations"), icon: FEATURE_ICONS.operations },
                       ...(bankConfigEnabled
                         ? [
-                            { id: "memory-defense" as const, label: t("memoryDefense") },
-                            { id: "configuration" as const, label: t("configuration") },
+                            {
+                              id: "memory-defense" as const,
+                              label: t("memoryDefense"),
+                              icon: FEATURE_ICONS.memoryDefense,
+                            },
                           ]
                         : []),
-                      { id: "webhooks", label: t("webhooks") },
-                      { id: "audit-logs", label: t("auditLogs"), off: !auditLogEnabled },
-                      { id: "llm-requests", label: t("llmRequests"), off: !llmTraceEnabled },
+                      // Always shown: directives live here and don't need the bank config API.
+                      {
+                        id: "configuration" as const,
+                        label: t("configuration"),
+                        icon: FEATURE_ICONS.configuration,
+                      },
+                      { id: "webhooks", label: t("webhooks"), icon: FEATURE_ICONS.webhooks },
+                      {
+                        id: "audit-logs",
+                        label: t("auditLogs"),
+                        icon: FEATURE_ICONS.auditLogs,
+                        off: !auditLogEnabled,
+                      },
+                      {
+                        id: "llm-requests",
+                        label: t("llmRequests"),
+                        icon: FEATURE_ICONS.llmRequests,
+                        off: !llmTraceEnabled,
+                      },
                     ]}
                   />
 
@@ -513,14 +568,14 @@ export default function BankPage() {
                   <div>
                     {bankConfigTab === "general" && (
                       <div>
-                        <p className="text-sm text-muted-foreground mb-4">
-                          {t("overviewAndOperations")}
-                        </p>
-                        <div className="space-y-6">
-                          <BankStatsView />
-                          <BankOperationsView />
-                          <BankProfileView hideReflectFields />
-                        </div>
+                        <p className="text-sm text-muted-foreground mb-4">{t("overview")}</p>
+                        <BankStatsView />
+                      </div>
+                    )}
+                    {bankConfigTab === "operations" && bankId && (
+                      <div className="space-y-6">
+                        <BankOperationsSummary bankId={bankId} />
+                        <BankOperationsView />
                       </div>
                     )}
                     {bankConfigTab === "memory-defense" && bankConfigEnabled && bankId && (
@@ -528,7 +583,7 @@ export default function BankPage() {
                         <MemoryDefenseSection bankId={bankId} />
                       </div>
                     )}
-                    {bankConfigTab === "configuration" && bankConfigEnabled && (
+                    {bankConfigTab === "configuration" && (
                       <div className="space-y-6">
                         <BankConfigView />
                       </div>
@@ -613,9 +668,14 @@ export default function BankPage() {
                     value={subTab}
                     onChange={handleDataSubTabChange}
                     tabs={[
-                      { id: "world", label: t("worldFacts") },
-                      { id: "experience", label: t("experience") },
-                      { id: "observations", label: t("observations"), off: !observationsEnabled },
+                      { id: "world", label: t("worldFacts"), icon: FEATURE_ICONS.worldFacts },
+                      { id: "experience", label: t("experience"), icon: FEATURE_ICONS.experience },
+                      {
+                        id: "observations",
+                        label: t("observations"),
+                        icon: FEATURE_ICONS.observations,
+                        off: !observationsEnabled,
+                      },
                     ]}
                   />
 
@@ -673,13 +733,37 @@ export default function BankPage() {
                 </div>
               )}
 
-              {/* Documents Tab — DocumentsView renders its own title row so the
-                Export/Import Actions menu can sit beside the heading. */}
-              {view === "documents" && (
-                <div>
-                  <DocumentsView />
-                </div>
-              )}
+              {/* Documents Tab — Documents | Sessions. DocumentsView renders its own
+                title row so the Export/Import Actions menu can sit beside the heading;
+                the tabs go under it. Sessions used to be its own sidebar item. */}
+              {view === "documents" &&
+                (documentsTab === "documents" ? (
+                  <DocumentsView
+                    tabs={documentsTabs}
+                    openDocumentId={searchParams.get("document")}
+                  />
+                ) : (
+                  <div>
+                    {/* An open session is a page of its own: its back link and its own tabs,
+                        not stacked under the Documents title and a second tab row. */}
+                    {!sessionParam && (
+                      <>
+                        <h1 className="text-3xl font-bold mb-2 text-foreground">
+                          {t("documents")}
+                        </h1>
+                        <p className="text-muted-foreground mb-6">{t("documentsDescription")}</p>
+                        {documentsTabs}
+                      </>
+                    )}
+                    {/* Keyed by bank so a bank switch drops the open session's state. */}
+                    <SessionsView
+                      key={bankId ?? "no-bank"}
+                      sessionId={sessionParam}
+                      focusSeq={seqParam}
+                      onOpenSession={handleOpenSession}
+                    />
+                  </div>
+                ))}
 
               {/* Entities Tab */}
               {view === "entities" && (
@@ -701,9 +785,13 @@ export default function BankPage() {
                     value={pagesTab}
                     onChange={handlePagesTabChange}
                     tabs={[
-                      { id: "pages", label: t("pages") },
-                      { id: "models", label: t("mentalModels") },
-                      { id: "tree", label: t("observationTree") },
+                      { id: "pages", label: t("pages"), icon: FEATURE_ICONS.pages },
+                      { id: "models", label: t("mentalModels"), icon: FEATURE_ICONS.mentalModels },
+                      {
+                        id: "tree",
+                        label: t("observationTree"),
+                        icon: FEATURE_ICONS.observationTree,
+                      },
                     ]}
                   />
 

@@ -138,7 +138,7 @@ Things to know:
 - **Lifecycle:** `on_startup()` runs when the memory engine initializes, before any model call; `on_shutdown()` when it closes, after the workers have stopped, so a buffer can be written out completely.
 - **It sees the same calls `llm_requests` tracing sees**, whether or not that table is written, and in the API and the worker alike. Load it in both.
 - **`input` and `output` are the call's content** (prompts and memories included). Treat what you store accordingly.
-- **Operation runs (optional):** override `record_operation(run)` to also receive an `OperationRun` when each retain, recall, reflect, consolidation or mental-model refresh ends, wherever it started (HTTP, MCP or a queued task). It carries the run's wall time, its success or error, the model calls it made (count, summed time and tokens), its calls into the memories store (count and summed time, measured at the store's interface), the engine's timed phases, and for a queued task its id and when it was queued. Every `ModelCall` made inside a run carries the run's id as `operation_id`, so the two join. A run opened inside another (a mental-model refresh's reflect pass) is its own run with `parent_id` set, and keeps only its own figures. Same rule as `record()`: buffer and return.
+- **Operation runs (optional):** override `record_operation(run)` to also receive an `OperationRun` when each retain, recall, reflect, consolidation or mental-model refresh ends, wherever it started (HTTP, MCP or a queued task). It carries the run's wall time, its success or error, the model calls it made (count, summed time and tokens), its calls into the memories store (count and summed time, measured at the store's interface), the engine's timed phases, and for a queued task its id and when it was queued. Every `ModelCall` made inside a run carries the run's id as `operation_id`, so the two join. A call made by a queued task also carries that task's background operation id as `metadata["operation_id"]`, the id the operations API and the request history use. A run opened inside another (a mental-model refresh's reflect pass) is its own run with `parent_id` set, and keeps only its own figures. Same rule as `record()`: buffer and return.
 - **`current_operation_id()`** (`hindsight_api.operation_runs`) returns the run in progress, for a memories store that wants to tag its own requests with it.
 
 ---
@@ -419,6 +419,25 @@ edit, invalidate, or revert) has its own pair of hooks, in addition to the
   re-embeds the memory and re-consolidates the bank, so this is the figure to
   meter if curation should cost the same as ingesting that text.
 
+#### Session metering hooks
+
+A session's own work reaches the validator so it can be gated and metered like
+any other operation. The post-operation hooks default to doing nothing and are
+best-effort: if one raises, the error is logged and the operation still succeeds.
+
+- A session's check is a reflect run with an internal context. `validate_reflect`
+  and `on_reflect_complete` see it with `ctx.operation == "session_check"` (a
+  caller's reflect is `"reflect"`), so a validator can refuse or meter checks
+  apart from the reflects callers ask for. A refused check is not a failure: the
+  moment is recorded as `skipped: <reason>` and the session goes on.
+- `on_session_turns_appended(result: SessionTurnsAppended)` runs after an append
+  commits new turns, with `result.turns`, their `from_seq`..`to_seq` range, and
+  `result.tokens`: what the turns keep (their text, and each tool call's name and
+  arguments). A retried append that adds nothing does not fire.
+- `on_session_search_complete(result: SessionSearchResult)` runs after a search
+  over a bank's session turns returns, with `result.result_count`. The read gate
+  (`validate_bank_read` with `SEARCH_SESSIONS`) runs before it.
+
 #### Knowledge bank metering hooks
 
 Knowledge banks have their own post-operation hooks, so an extension can meter
@@ -478,15 +497,20 @@ call this hook.
 
 Two optional hooks let a validator see what is about to be written and drop it
 or change its tags. Each returns one `MemoryReview(keep=True, tags=None)` per
-item, in order, or `None` to keep everything as is. `tags`, when set, replaces
-the item's tags. Text can't be changed.
+item, in order, or `None` to keep everything as is. `tags=None` leaves the
+item's tags as they are; a list replaces them, and `tags=[]` stores the item
+with no tags at all — note an untagged memory matches the non-strict tag filters
+(`any`, `all`), so clearing can widen who sees it. Text can't be changed.
 
 - `filter_retain_facts(ctx: RetainFactsContext)` runs after a retain extracts
   its memories and before they are embedded and stored. `ctx.facts` holds each
   memory's `text`, `fact_type`, `tags` and `entities`, and `ctx.document_id`
   names the document. A large document is extracted in batches, so one retain
   can call the hook several times. When a document is retained again, the
-  memories of its unchanged chunks are kept without passing through the hook.
+  memories of its unchanged chunks are kept without passing through the hook,
+  and they keep the tags the hook gave them. If the retain changes the
+  document's tags, those memories lose only the tags the document dropped and
+  gain the ones it added; a tags update on the document works the same way.
   The extraction dry run calls no validator hook, so its preview still lists
   the memories this hook would drop.
 - `filter_consolidation_actions(ctx: ConsolidationActionsContext)` runs after a
@@ -760,7 +784,7 @@ Calls are recorded in the API and in every worker, from whichever event loop mad
 Extensions are not bundled in the image. Build one on top of Hindsight that installs your extension's dependencies and copies it in. Install into the image's virtualenv explicitly — it was created by `uv sync` and ships no `pip` of its own, so a bare `pip install` lands where the server can't see it:
 
 ```dockerfile
-FROM ghcr.io/vectorize-io/hindsight:latest
+FROM images.hindsight.ai/hindsight:latest
 
 RUN uv pip install --python /app/api/.venv/bin/python --no-cache \
       'PyJWT[crypto]>=2.12.0' 'httpx>=0.27.0'

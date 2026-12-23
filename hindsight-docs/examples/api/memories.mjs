@@ -52,12 +52,17 @@ const memoryId = fact.id;
 
 // [docs:get-memory]
 // Fetch a single memory unit (metadata, entities, dates, state).
-const memory = await (
-    await fetch(`${HINDSIGHT_URL}/v1/default/banks/${BANK_ID}/memories/${memoryId}`)
-).json();
+const memory = await client.getMemory(BANK_ID, memoryId);
 console.log(`Text: ${memory.text}`);
 console.log(`Type: ${memory.type}  Entities: ${memory.entities}`);
 // [/docs:get-memory]
+
+// [docs:get-memories]
+// Fetch several memory units by ID in one request (up to 100), keyed by ID.
+// IDs that do not exist or that you cannot read come back in `missing`.
+const found = await client.getMemories(BANK_ID, [memoryId]);
+console.log(`Found: ${Object.keys(found.items)}  Missing: ${found.missing}`);
+// [/docs:get-memories]
 
 // [docs:edit-memory]
 // Correct the fact's text. Re-embeds, drops derived observations/links,
@@ -88,6 +93,17 @@ await patchMemory(memoryId, { state: 'invalidated', reason: 'server decommission
 // Restore a previously invalidated fact.
 await patchMemory(memoryId, { state: 'valid' });
 // [/docs:restore-memory]
+
+// [docs:invalidate-memories]
+// Retire many facts in one call (up to 1000 ids). Each id gets a status:
+// invalidated, already_invalidated, not_found or not_curatable.
+const bulk = await fetch(`${HINDSIGHT_URL}/v1/default/banks/${BANK_ID}/memories/invalidate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ memory_ids: [memoryId], reason: 'duplicate' }),
+}).then(r => r.json());
+for (const { memory_id, status } of bulk.results) console.log(memory_id, status);
+// [/docs:invalidate-memories]
 
 // An observation (derived) exposes how it evolved as sources arrived.
 const observation = memories.items.find(u => u.fact_type === 'observation');

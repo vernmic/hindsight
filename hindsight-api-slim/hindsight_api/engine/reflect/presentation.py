@@ -28,9 +28,12 @@ So, per reflect:
 * ``occurred_end`` is dropped when it equals ``occurred_start``; a list's
   constant ``fact_type`` (every observation is an observation) is dropped.
 * chunk ``chunk_index`` is dropped, and ``truncated`` kept only when true.
+* an ``expand`` result names its memory by the alias the model passed in, with the
+  same short dates as everywhere else (#7257).
 * an item already shown earlier in this reflect is listed by alias under
   ``already_shown`` instead of being written out again: the model has it, and
-  that a later search matched it too is still said.
+  that a later search matched it too is still said. A list left empty that way is
+  dropped, so a search that matched only seen items does not read as empty.
 """
 
 from __future__ import annotations
@@ -60,6 +63,12 @@ _DATE_FIELDS = ("mentioned_at", "occurred_start", "occurred_end", "updated_at", 
 _LISTS = {"memories": "f", "observations": "o", "mental_models": "p"}
 #: A list's constant type field, dropped because the list key already says it.
 _CONSTANT_TYPE = {"observations": "observation"}
+#: What a memory keeps when a caller asks for its text only: the text, the dates supersession is
+#: decided by, the alias, and the source facts an ``expand`` follows. Entities, tags and metadata were
+#: about 43% of a result in the session watcher's checks (2026-12-17), and its answers never used them.
+_TEXT_ONLY_FIELDS = frozenset(
+    {"id", "text", "name", "content", "snippet", "fact_type", "type", "source_fact_ids", *_DATE_FIELDS}
+)
 
 
 def compact_timestamp(value: Any, tz: tzinfo = UTC) -> Any:
@@ -76,9 +85,11 @@ def compact_timestamp(value: Any, tz: tzinfo = UTC) -> Any:
 class ToolResultPresenter:
     """Per-reflect state: the alias table and which items the model has already read."""
 
-    def __init__(self, tz: tzinfo = UTC) -> None:
+    def __init__(self, tz: tzinfo = UTC, *, text_only: bool = False) -> None:
         #: The bank's zone, the one every timestamp is shown in.
         self._tz = tz
+        #: Show a memory as its text and dates only (see _TEXT_ONLY_FIELDS).
+        self._text_only = text_only
         self._alias_by_id: dict[str, str] = {}
         self._id_by_alias: dict[str, str] = {}
         self._counters: dict[str, int] = {}
@@ -177,7 +188,11 @@ class ToolResultPresenter:
                         continue
                     self._shown.add(seen_key)
                     items.append(self._present_item(item, key, alias))
-                out[key] = items
+                # A search whose every match was already shown says so under
+                # `already_shown` alone: next to it, the model read an empty list as a
+                # search that returned no results.
+                if items or key not in shown:
+                    out[key] = items
             elif key == "chunks" and isinstance(value, dict):
                 out[key] = {self.alias(str(cid), "c"): self._present_chunk(chunk) for cid, chunk in value.items()}
             elif key == "source_facts" and isinstance(value, dict):
@@ -185,6 +200,9 @@ class ToolResultPresenter:
                     self.alias(str(fid), "f"): self._present_item(fact, "memories", self.alias(str(fid), "f"))
                     for fid, fact in value.items()
                 }
+            elif key == "results" and isinstance(value, list):
+                # expand's answer: the memory under the alias the model used for it (#7257).
+                out[key] = [self._present_expansion(r) if isinstance(r, dict) else r for r in value]
             elif key == "count":
                 continue  # the length of the list right below it
             else:
@@ -197,6 +215,8 @@ class ToolResultPresenter:
         out: dict[str, Any] = {}
         constant = _CONSTANT_TYPE.get(list_key)
         for field, value in item.items():
+            if self._text_only and field not in _TEXT_ONLY_FIELDS:
+                continue
             if field == "id":
                 out["id"] = alias
             elif field in ("fact_type", "type") and constant is not None and value == constant:
@@ -209,6 +229,25 @@ class ToolResultPresenter:
                 out[field] = value
         if "occurred_end" in out and out.get("occurred_end") == out.get("occurred_start"):
             del out["occurred_end"]
+        return out
+
+    def _present_expansion(self, result: dict[str, Any]) -> dict[str, Any]:
+        """One expand result: the memory as recall shows it, its chunk as recall shows chunks."""
+        out = dict(result)
+        # An error item too: the model asked for o1, so it is told about o1, not a UUID.
+        if "memory_id" in result:
+            out["memory_id"] = self._alias_by_id.get(str(result["memory_id"]), result["memory_id"])
+        memory = result.get("memory")
+        if isinstance(memory, dict) and "id" in memory:
+            prefix = "o" if memory.get("type") == "observation" else "f"
+            alias = self.alias(str(memory["id"]), prefix)
+            out["memory_id"] = alias
+            out["memory"] = self._present_item(memory, "memories", alias)
+        chunk = result.get("chunk")
+        if isinstance(chunk, dict):
+            out["chunk"] = self._present_chunk(chunk)
+            if "id" in chunk:
+                out["chunk"]["id"] = self.alias(str(chunk["id"]), "c")
         return out
 
     def _present_chunk(self, chunk: Any) -> Any:

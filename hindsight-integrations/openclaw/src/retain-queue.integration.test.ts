@@ -282,7 +282,11 @@ describe("retain queue idempotent replay", () => {
     const server = installFakeServer("unknown");
     const api = makeApi(queuePath, 1_000);
     const service = api.service();
-    await service.start();
+    // The start probe retries an unanswered /version (1 s apart) before it gives up, and our
+    // start() waits for init: run those timers while it is pending.
+    const starting = service.start();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await starting;
     const { event, ctx } = conversation("Remember this while /version is down.", "integration");
     await api.agentEnd()(event, ctx);
     expect(server.retainBodies).toHaveLength(0);

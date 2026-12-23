@@ -62,7 +62,7 @@ from hindsight_api.engine.cache_affinity import XAI_CONV_ID_HEADER, cache_affini
 from hindsight_api.engine.llm_interface import LLMInterface, ProviderContentPolicyError
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
 from hindsight_api.engine.llm_transport import build_aiohttp_timeout
-from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences, record_retried_attempt
+from hindsight_api.engine.providers.openai_compatible_llm import parse_json_reply, record_retried_attempt
 from hindsight_api.engine.providers.xai_oauth_auth import (
     DEFAULT_REFRESH_SKEW_SECONDS,
     LOGIN_COMMAND,
@@ -77,6 +77,7 @@ from hindsight_api.metrics import get_metrics_collector
 from hindsight_api.worker.stage import set_stage
 
 from ..response_models import LLMCallResult
+from .tools_via_schema import with_schema_on_turn
 
 logger = logging.getLogger(__name__)
 
@@ -722,10 +723,13 @@ class XaiOAuthLLM(LLMInterface):
             else:
                 schema_msg = (
                     "\n\nYou must respond with valid JSON matching this schema:\n"
-                    f"{json.dumps(schema, indent=2, ensure_ascii=False)}"
+                    f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
                 )
                 first = body["messages"][0] if body["messages"] else None
-                if isinstance(first, dict) and isinstance(first.get("content"), str):
+                on_turn = with_schema_on_turn(body["messages"], schema_msg)
+                if on_turn is not None:
+                    body["messages"] = on_turn
+                elif isinstance(first, dict) and isinstance(first.get("content"), str):
                     first["content"] = f"{first['content']}{schema_msg}"
                 else:
                     body["messages"].append({"role": "system", "content": schema_msg.strip()})
@@ -756,7 +760,14 @@ class XaiOAuthLLM(LLMInterface):
 
                 if response_format is not None:
                     try:
-                        json_data = json.loads(_strip_code_fences(content))
+                        # A small slip is repaired rather than retried (#7231); a reply the
+                        # token cap cut ("length") is parsed strictly, never repaired.
+                        result = parse_json_reply(
+                            content,
+                            response_format,
+                            skip_validation=skip_validation,
+                            complete=completion_content.finish_reason != "length",
+                        )
                     except json.JSONDecodeError as json_err:
                         logger.warning(
                             "xai-oauth JSON parse error (attempt %d/%d, scope=%s, %d chars): %s",
@@ -767,11 +778,18 @@ class XaiOAuthLLM(LLMInterface):
                             json_err,
                         )
                         if attempt < max_retries:
+                            record_retried_attempt(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                messages=messages,
+                                error=json_err,
+                                started=attempt_started,
+                            )
                             await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                             last_exception = json_err
                             continue
                         raise
-                    result = json_data if skip_validation else response_format.model_validate(json_data)
                 else:
                     result = content
 

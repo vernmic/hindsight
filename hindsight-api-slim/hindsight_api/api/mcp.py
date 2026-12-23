@@ -145,6 +145,7 @@ def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True, knowledge_b
             "recall",
             "reflect",
             "list_mental_models",
+            "search_mental_models",
             "get_mental_model",
             "create_mental_model",
             "update_mental_model",
@@ -160,6 +161,7 @@ def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True, knowledge_b
             "invalidate_memory",
             "list_documents",
             "get_document",
+            "update_document",
             "delete_document",
             "list_operations",
             "get_operation",
@@ -176,6 +178,9 @@ def create_mcp_server(memory: MemoryEngine, multi_bank: bool = True, knowledge_b
             "create_page",
             "update_page_node",
             "delete_page_node",
+            "list_sessions",
+            "search_sessions",
+            "get_session",
         }
     )
     base_tools: frozenset[str] | None = None if multi_bank else _SINGLE_BANK_TOOLS
@@ -487,12 +492,23 @@ class MCPMiddleware:
         auth_api_key_id: str | None = None
         mcp_pre_authenticated = False
         if MCP_AUTH_TOKEN:
-            # Legacy authentication mode - validate against static token
+            # Legacy authentication mode - validate against static token.
+            # A 401 must carry a Bearer challenge (RFC 6750 §3), or MCP clients abort
+            # instead of falling back to discovery (#6497). No resource_metadata: this
+            # mode serves no /.well-known/oauth-protected-resource to point at. The header
+            # name is lowercase because ASGI requires it and _send_error passes names as given.
             if not auth_token:
-                await self._send_error(send, 401, "Authorization header required")
+                await self._send_error(
+                    send, 401, "Authorization header required", extra_headers={"www-authenticate": "Bearer"}
+                )
                 return
             if auth_token != MCP_AUTH_TOKEN:
-                await self._send_error(send, 401, "Invalid authentication token")
+                await self._send_error(
+                    send,
+                    401,
+                    "Invalid authentication token",
+                    extra_headers={"www-authenticate": 'Bearer error="invalid_token"'},
+                )
                 return
             # Legacy mode: mark as pre-authenticated so tenant extension won't re-validate
             tenant_context = None

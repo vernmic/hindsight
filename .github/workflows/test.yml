@@ -91,7 +91,7 @@ jobs:
     steps:
     - uses: actions/checkout@v6
 
-    - uses: dorny/paths-filter@v4
+    - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
       id: filter
       with:
         filters: |
@@ -340,7 +340,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
 
@@ -380,7 +380,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
 
@@ -404,6 +404,23 @@ jobs:
         VIRTUAL_ENV=.venv-smoke uv pip install .
         .venv-smoke/bin/python -m compileall -q hindsight_api
         .venv-smoke/bin/python -c "import hindsight_api, hindsight_api.main, hindsight_api.config; from hindsight_api.engine import memory_engine, llm_wrapper; print('import OK')"
+
+    # uv.lock pins openai 2.x for the test suite, but `openai>=1.66` lets users
+    # install 3.x, which runs on httpx2 and rejected the httpx.Timeout we handed it,
+    # so the server failed at startup (#7065). Build both OpenAI clients on 3.x here.
+    - name: Build the OpenAI clients with openai 3.x on Python ${{ matrix.python-version }}
+      working-directory: ./hindsight-api-slim
+      run: |
+        VIRTUAL_ENV=.venv-smoke uv pip install 'openai>=3'
+        .venv-smoke/bin/python - <<'EOF'
+        import openai
+        from hindsight_api.engine.providers.openai_compatible_llm import OpenAICompatibleLLM
+        from hindsight_api.engine.providers.openai_responses_llm import OpenAIResponsesLLM
+
+        OpenAICompatibleLLM(provider="openai", api_key="k", base_url="", model="m", timeout=150.0)
+        OpenAIResponsesLLM(provider="openai-responses", api_key="k", base_url="", model="m", timeout=150.0)
+        print(f"openai {openai.__version__}: clients built OK")
+        EOF
 
     # Each interpreter resolves its own PyAV major (3.11 gets 18; 19 needs 3.12),
     # and 19 broke every audio/video ingest while the test suite, on 3.11, stayed
@@ -647,9 +664,9 @@ jobs:
       working-directory: ./hindsight-integrations/coding-agents
       run: npm run build
 
-    - name: Compaction E2E (built hooks, stub server)
+    - name: Built-entry E2E (compaction hooks with a stub server, MCP server through a symlink)
       working-directory: ./hindsight-integrations/coding-agents
-      run: npx vitest run src/compaction.e2e.test.ts
+      run: npx vitest run src/compaction.e2e.test.ts src/entry-symlink.e2e.test.ts
 
   test-cursor-integration:
     needs: [detect-changes]
@@ -744,7 +761,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -837,7 +854,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Set up Deno
-      uses: denoland/setup-deno@v2
+      uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
       with:
         deno-version: v2.x
 
@@ -1086,7 +1103,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -1123,7 +1140,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -1160,7 +1177,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -1193,7 +1210,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -1254,7 +1271,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -1404,15 +1421,29 @@ jobs:
     - name: Check integrations (single source of truth)
       run: node hindsight-docs/scripts/check-integrations.mjs
 
+    - name: Test scheduled blog posts
+      run: node --test hindsight-docs/scripts/scheduled-posts.test.mjs
+
     - name: Install dependencies
       run: npm ci --workspace=hindsight-docs
 
-    # Include the unreleased docs/ tree too: without it CI only builds the released
-    # snapshots, and a broken page under docs/ would surface only at release time.
+    # Exit 13 is Node saying the build's top-level await never settled: the
+    # Rspack compiler dropped its callback a few seconds in, printing nothing
+    # (#7078). It is not our pages, and a rerun passes, so say what happened and
+    # build once more. Any other failure fails right away.
     - name: Build docs
-      run: npm run build --workspace=hindsight-docs
+      run: |
+        npm run build --workspace=hindsight-docs && exit 0 || code=$?
+        [ "$code" -eq 13 ] || exit "$code"
+        echo "::warning::Docusaurus build exited 13 with no error (the bundler never answered, #7078); building once more"
+        npm run build --workspace=hindsight-docs
       env:
+        # Include the unreleased docs/ tree too: without it CI only builds the released
+        # snapshots, and a broken page under docs/ would surface only at release time.
         INCLUDE_CURRENT_VERSION: 'true'
+        # Rspack's experimental disk cache starts cold here and is thrown away
+        # with the runner, so it saves nothing; off, it is one suspect less for #7078.
+        DOCUSAURUS_NO_PERSISTENT_CACHE: 'true'
 
   test-rust-cli:
     needs: [detect-changes]
@@ -1430,7 +1461,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -1454,7 +1486,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Cache cargo
       uses: actions/cache@v5
@@ -1466,7 +1498,7 @@ jobs:
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
     - name: Install cargo-about
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
       with:
         tool: cargo-about@0.9.1
 
@@ -1505,7 +1537,7 @@ jobs:
         retention-days: 1
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -1601,7 +1633,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install Helm
-      uses: azure/setup-helm@v5
+      uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       with:
         version: 'latest'
 
@@ -1660,6 +1692,43 @@ jobs:
         test "$(grep -c 'terminationGracePeriodSeconds: 60' <<<"$out")" = 2
         out=$(helm template rel helm/hindsight -s templates/api-deployment.yaml --set api.terminationGracePeriodSeconds=90)
         grep -q 'terminationGracePeriodSeconds: 90' <<<"$out"
+
+    - name: Render topologySpreadConstraints
+      run: |
+        # Unset by default.
+        if helm template rel helm/hindsight --set worker.enabled=true | grep -q topologySpreadConstraints; then exit 1; fi
+        # The global value reaches every workload, each with its own selector;
+        # the worker's own value wins over it.
+        out=$(helm template rel helm/hindsight --set worker.enabled=true \
+          --set tei.reranker.enabled=true --set tei.embedding.enabled=true \
+          --set-json 'topologySpreadConstraints=[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"ScheduleAnyway"}]' \
+          --set-json 'worker.topologySpreadConstraints=[{"maxSkew":2,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"DoNotSchedule"}]')
+        echo "$out"
+        test "$(grep -c 'topologySpreadConstraints:' <<<"$out")" = 5
+        test "$(grep -c 'topologyKey: kubernetes.io/hostname' <<<"$out")" = 4
+        for c in api control-plane tei-reranker tei-embedding worker; do
+          grep -A3 'labelSelector:' <<<"$out" | grep -q "app.kubernetes.io/component: $c"
+        done
+        grep -q 'topologyKey: topology.kubernetes.io/zone' <<<"$out"
+
+    - name: Render DB password and tenant API key from separate Secrets
+      run: |
+        # Default external DB: password from the chart Secret, key postgres-password.
+        out=$(helm template rel helm/hindsight --set postgresql.enabled=false -s templates/api-deployment.yaml)
+        grep -A4 'name: POSTGRES_PASSWORD' <<<"$out" | grep -q 'key: postgres-password'
+        out=$(helm template rel helm/hindsight --set postgresql.enabled=false --set worker.enabled=true \
+          --set postgresql.external.existingSecret=db-secret --set postgresql.external.existingSecretPasswordKey=db-pass \
+          --set-json 'api.extraEnv=[{"name":"HINDSIGHT_API_TENANT_API_KEY","valueFrom":{"secretKeyRef":{"name":"tenant-secret","key":"api-key"}}}]' \
+          --set-json 'worker.extraEnv=[{"name":"WORKER_EXTRA","value":"1"}]' \
+          -s templates/api-deployment.yaml -s templates/worker-statefulset.yaml)
+        echo "$out"
+        if grep -q envFrom <<<"$out"; then exit 1; fi
+        test "$(grep -c 'name: db-secret' <<<"$out")" = 2
+        test "$(grep -c 'key: db-pass' <<<"$out")" = 2
+        # The password is defined before the URL that references it.
+        grep -A8 'name: POSTGRES_PASSWORD' <<<"$out" | grep -q 'HINDSIGHT_API_DATABASE_URL'
+        grep -A4 'name: HINDSIGHT_API_TENANT_API_KEY' <<<"$out" | grep -q 'name: tenant-secret'
+        grep -q 'name: WORKER_EXTRA' <<<"$out"
 
   test-standalone-start-script:
     needs: [detect-changes]
@@ -1752,7 +1821,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Free Disk Space
-      uses: jlumbroso/free-disk-space@main
+      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
       with:
         tool-cache: true
         android: true
@@ -1763,10 +1832,10 @@ jobs:
         swap-storage: true
 
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v4
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
     - name: Build ${{ matrix.name }} image (${{ matrix.variant }})
-      uses: docker/build-push-action@v7
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
         context: .
         file: docker/standalone/Dockerfile
@@ -1797,7 +1866,8 @@ jobs:
         HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
         HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
         # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-        HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+        # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+        HINDSIGHT_API_LLM_MAX_RETRIES: "14"
         HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
         HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
         HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -1848,7 +1918,8 @@ jobs:
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY: /tmp/gcp-credentials.json
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -1873,7 +1944,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -1951,6 +2022,8 @@ jobs:
       run: |
         mkdir -p pg-server-log
         cp -r ~/.pg0/instances/*/data/log/. pg-server-log/ 2>/dev/null || true
+        # The test suite keeps its server's data in the checkout (tests/conftest.py).
+        cp -r "$GITHUB_WORKSPACE"/.local-db/*/log/. pg-server-log/ 2>/dev/null || true
         ls -la pg-server-log/ || true
 
     - name: Upload Postgres server log on failure
@@ -1981,7 +2054,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       # json_object mode makes Gemma open with an empty key ({"": "", "facts": []})
       # about 1 time in 3; schema-in-prompt only was 20/20 on the temporal test.
@@ -2010,7 +2084,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -2082,7 +2156,9 @@ jobs:
             model: openai/gpt-oss-20b
             api_key_secret: GROQ_API_KEY
           - provider: bedrock
-            model: us.amazon.nova-2-lite-v1:0
+            # Was us.amazon.nova-2-lite-v1:0; swapped for Claude so Claude-only reply paths
+            # (#6671 reflect cache shape) run in CI — #6956 shipped because none did (#7076).
+            model: us.anthropic.claude-haiku-5-5
           - provider: litellmrouter
             model: gpt-6-luna
             # Single-deployment chain over OpenAI — verifies the Router-backed
@@ -2113,7 +2189,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -2182,7 +2258,8 @@ jobs:
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY: /tmp/gcp-credentials.json
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -2222,7 +2299,7 @@ jobs:
     #   - docker-images is pointless here (the Oracle service container is already
     #     running, so its image is in use and cannot be pruned anyway).
     - name: Free Disk Space
-      uses: jlumbroso/free-disk-space@main
+      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
       with:
         tool-cache: false
         android: true
@@ -2268,7 +2345,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -2328,7 +2405,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -2350,7 +2428,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -2431,7 +2509,9 @@ jobs:
 
     - name: Run Python client tests
       working-directory: ./hindsight-clients/python
-      run: uv run pytest tests -v
+      # 960s, above pyproject's 300s: the server retries a busy (429) CI LLM for about
+      # 10 minutes, and the client waits 900s (#7333, #7344).
+      run: uv run pytest tests -v --timeout 960
 
     - name: Show API server logs
       if: always()
@@ -2455,7 +2535,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -2477,7 +2558,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -2600,7 +2681,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -2641,7 +2723,7 @@ jobs:
     #   - docker-images is pointless here (the Oracle service container is already
     #     running, so its image is in use and cannot be pruned anyway).
     - name: Free Disk Space
-      uses: jlumbroso/free-disk-space@main
+      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
       with:
         tool-cache: false
         android: true
@@ -2684,7 +2766,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -2771,8 +2853,9 @@ jobs:
       working-directory: ./hindsight-clients/python
       # -n0 overrides the "-n auto" default in pyproject.toml. Oracle's
       # row-level locking deadlocks (ORA-00060) under concurrent retain
-      # cleanup — same reason test-api-oracle runs sequentially.
-      run: uv run pytest tests -v -n0
+      # cleanup — same reason test-api-oracle runs sequentially. --timeout 960: see
+      # test-python-client (#7333, #7344).
+      run: uv run pytest tests -v -n0 --timeout 960
 
     - name: Show API server logs
       if: always()
@@ -2796,7 +2879,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -2837,7 +2921,7 @@ jobs:
     #   - docker-images is pointless here (the Oracle service container is already
     #     running, so its image is in use and cannot be pruned anyway).
     - name: Free Disk Space
-      uses: jlumbroso/free-disk-space@main
+      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
       with:
         tool-cache: false
         android: true
@@ -2880,7 +2964,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -2992,7 +3076,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -3013,7 +3098,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3031,7 +3116,7 @@ jobs:
         cache-dependency-path: package-lock.json
 
     - name: Set up Deno
-      uses: denoland/setup-deno@v2
+      uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
       with:
         deno-version: v2.x
 
@@ -3129,7 +3214,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       with:
         targets: aarch64-unknown-linux-gnu
 
@@ -3162,7 +3247,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Cache cargo
       uses: actions/cache@v5
@@ -3204,7 +3289,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -3226,7 +3312,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3237,7 +3323,7 @@ jobs:
         python-version-file: ".python-version"
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Cache cargo
       uses: actions/cache@v5
@@ -3335,7 +3421,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -3357,7 +3444,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3440,7 +3527,8 @@ jobs:
 
     - name: Run Go client tests
       working-directory: ./hindsight-clients/go
-      run: go test -v -tags=integration
+      # go test's default 10m cap is shorter than a busy shared LLM's retries can run (#7114).
+      run: go test -v -tags=integration -timeout 25m
 
     - name: Show API server logs
       if: always()
@@ -3465,7 +3553,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -3487,7 +3576,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3610,7 +3699,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -3631,7 +3721,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3738,7 +3828,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3791,7 +3881,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3824,7 +3914,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3861,7 +3951,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3900,7 +3990,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3939,7 +4029,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -3982,7 +4072,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4021,7 +4111,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4059,7 +4149,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4159,7 +4249,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4203,7 +4293,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4250,7 +4340,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4297,7 +4387,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4337,7 +4427,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4375,7 +4465,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4412,7 +4502,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4451,7 +4541,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4483,6 +4573,11 @@ jobs:
       needs.detect-changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # uv.lock pins 1.x; the oldest supported (1.71.0) and 2.x are overlaid on top of it.
+        pydantic-ai: ["locked", "pydantic-ai-slim==1.71.0", "pydantic-ai-slim>=2,<3"]
 
     steps:
     - uses: actions/checkout@v6
@@ -4490,7 +4585,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4510,7 +4605,14 @@ jobs:
 
     - name: Run tests
       working-directory: ./hindsight-integrations/pydantic-ai
-      run: uv run pytest tests -v
+      env:
+        PYDANTIC_AI: ${{ matrix.pydantic-ai }}
+      run: |
+        if [ "$PYDANTIC_AI" = "locked" ]; then
+          uv run pytest tests -v
+        else
+          uv run --with "$PYDANTIC_AI" pytest tests -v
+        fi
 
   test-hermes-integration:
     needs: [detect-changes]
@@ -4527,7 +4629,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4560,7 +4662,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4599,7 +4701,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4638,7 +4740,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4677,7 +4779,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4716,7 +4818,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4755,7 +4857,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4793,7 +4895,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4832,7 +4934,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4869,7 +4971,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -4891,7 +4994,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -4990,8 +5093,12 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
+      # The CLI gives up on a request after 120s by default; the server above retries a
+      # busy LLM for ~10 min, so let the CLI wait it out (#7333).
+      HINDSIGHT_TIMEOUT: "900"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
       HINDSIGHT_API_VLM_MODEL: google/gemini-2.5-flash-lite
@@ -5010,7 +5117,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -5066,8 +5173,12 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
+      # The CLI gives up on a request after 120s by default; the server above retries a
+      # busy LLM for ~10 min, so let the CLI wait it out (#7333).
+      HINDSIGHT_TIMEOUT: "900"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
       HINDSIGHT_API_VLM_MODEL: google/gemini-2.5-flash-lite
@@ -5095,7 +5206,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> "$GITHUB_ENV"
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -5127,12 +5238,12 @@ jobs:
       run: uv run pytest tests/ -v
 
     # Smoke test's retain/recall commands delegate to the Rust hindsight CLI.
-    # On POSIX, hindsight-embed auto-installs the CLI via curl|bash; on
-    # Windows that installer isn't available (and `bash` on windows-latest
-    # routes to WSL which isn't provisioned). Build the CLI from source and
-    # drop it into ~/.local/bin where find_cli_binary() looks first.
+    # hindsight-embed would download the released .exe (the pytest step above
+    # checks that path for real, #6532), but the smoke test must run the CLI
+    # built from this commit. Build it and drop it into ~/.local/bin where
+    # find_cli_binary() looks first.
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Cache cargo build
       uses: actions/cache@v5
@@ -5266,7 +5377,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -5317,7 +5428,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -5342,7 +5454,7 @@ jobs:
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -5401,6 +5513,14 @@ jobs:
       working-directory: ./hindsight-all
       run: uv run pytest tests/ -v
 
+    - name: Show embedded daemon logs
+      if: failure()
+      run: |
+        for f in $(find ~/.hindsight -name '*.log' 2>/dev/null); do
+          echo "=== $f ==="
+          tail -n 200 "$f"
+        done
+
   test-doc-examples:
     needs: [detect-changes]
     if: >-
@@ -5426,8 +5546,12 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
+      # The CLI gives up on a request after 120s by default; the server above retries a
+      # busy LLM for ~10 min, so let the CLI wait it out (#7333).
+      HINDSIGHT_TIMEOUT: "900"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
       HINDSIGHT_API_VLM_MODEL: google/gemini-2.5-flash-lite
@@ -5451,7 +5575,7 @@ jobs:
 
     - name: Install Rust
       if: matrix.language == 'cli'
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Cache cargo
       if: matrix.language == 'cli'
@@ -5471,7 +5595,7 @@ jobs:
         cp target/release/hindsight /usr/local/bin/hindsight
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -5540,6 +5664,8 @@ jobs:
         HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE=${{ env.HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE }}
         HINDSIGHT_API_VLM_PROVIDER=${{ env.HINDSIGHT_API_VLM_PROVIDER }}
         HINDSIGHT_API_VLM_MODEL=${{ env.HINDSIGHT_API_VLM_MODEL }}
+        # Sessions are off by default; the sessions page examples need them.
+        HINDSIGHT_API_ENABLE_SESSIONS=true
         EOF
 
     - name: Start API server
@@ -5588,7 +5714,8 @@ jobs:
       HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
       HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
       # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      HINDSIGHT_API_LLM_MAX_RETRIES: "8"
+      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
+      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
       HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
       HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
       HINDSIGHT_API_VLM_PROVIDER: vertexai
@@ -5612,7 +5739,7 @@ jobs:
       run: git fetch --tags
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
         prune-cache: false
@@ -5691,7 +5818,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
 
@@ -5736,7 +5863,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
 
@@ -5753,7 +5880,7 @@ jobs:
         cache-dependency-path: package-lock.json
 
     - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
     - name: Cache cargo
       uses: actions/cache@v5
@@ -5823,7 +5950,7 @@ jobs:
         fetch-depth: 0  # Fetch full git history to access base branch
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
 
@@ -5889,7 +6016,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
 
@@ -5930,7 +6057,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
 
@@ -5967,7 +6094,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
       with:
         enable-cache: true
 

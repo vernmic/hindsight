@@ -51,6 +51,12 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'doc',
+          id: 'developer/sessions',
+          label: 'Sessions',
+          customProps: { icon: 'lu-activity' },
+        },
+        {
+          type: 'doc',
           id: 'developer/decision-models',
           label: 'Decision Models',
           customProps: { icon: 'lu-network' },
@@ -115,6 +121,12 @@ const sidebars: SidebarsConfig = {
           id: 'developer/api/reflect',
           label: 'Reflect',
           customProps: { icon: 'lu-message' },
+        },
+        {
+          type: 'doc',
+          id: 'developer/api/sessions',
+          label: 'Sessions',
+          customProps: { icon: 'lu-message-circle' },
         },
         {
           type: 'doc',
@@ -406,25 +418,25 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'link',
-          href: 'https://vectorize.io/slack',
+          href: 'https://hindsight.ai/slack',
           label: 'Community',
           customProps: { icon: 'si-slack', iconAfter: 'lu-arrow-up-right' },
         },
         {
           type: 'link',
-          href: 'https://github.com/vectorize-io/hindsight',
+          href: 'https://github.com/hindsightai/hindsight',
           label: 'GitHub',
           customProps: { icon: 'si-github', iconAfter: 'lu-arrow-up-right' },
         },
         {
           type: 'link',
-          href: 'https://benchmarks.hindsight.vectorize.io/',
+          href: 'https://benchmarks.hindsight.ai/',
           label: 'Benchmarks',
           customProps: { icon: 'lu-chart-bar', iconAfter: 'lu-arrow-up-right' },
         },
         {
           type: 'link',
-          href: 'https://benchmarks.hindsight.vectorize.io/',
+          href: 'https://benchmarks.hindsight.ai/',
           label: 'Which Model Should I Use?',
           customProps: { icon: 'lu-cpu', iconAfter: 'lu-arrow-up-right' },
         },

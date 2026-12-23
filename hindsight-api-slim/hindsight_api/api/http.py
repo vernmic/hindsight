@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 from urllib.parse import quote, unquote
 
 import orjson
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Path as FastAPIPath
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from hindsight_api.api.admission import admit_for, build_controller_from_config
@@ -45,8 +46,27 @@ from hindsight_api.engine.audit import (
     AuditLogStatsResponse,
 )
 from hindsight_api.engine.document_history import DocumentHistoryResponse
-from hindsight_api.engine.llm_trace import LLMCallType, LLMRequestListResponse, LLMRequestStatsResponse, LLMStatsSplit
+from hindsight_api.engine.llm_trace import (
+    LLMCallType,
+    LLMRequestEntry,
+    LLMRequestListResponse,
+    LLMRequestStatsResponse,
+    LLMStatsSplit,
+)
 from hindsight_api.engine.observation_tree import TreeFolder
+from hindsight_api.engine.sessions import SessionNotFoundError
+from hindsight_api.engine.sessions.models import (
+    SessionActivity,
+    SessionAppendRequest,
+    SessionAppendResponse,
+    SessionDetail,
+    SessionListResponse,
+    SessionSearchResponse,
+    SessionSummary,
+    SessionTurnsResponse,
+    SessionUpdateRequest,
+)
+from hindsight_api.engine.sessions.turns import TurnSearch
 from hindsight_api.extensions import AuthenticationError, PrecheckContext, PrecheckOperation
 from hindsight_api.pagination import TRIM_TO_GRAPH, TRIM_TO_PAGE, trim_to
 
@@ -201,7 +221,7 @@ from hindsight_api.engine.bank_templates import (
 )
 from hindsight_api.engine.embeddings import is_embedding_model_mismatch
 from hindsight_api.engine.llm_interface import ProviderContentPolicyError
-from hindsight_api.engine.memories.base import StoreWriteUnavailable
+from hindsight_api.engine.memories.base import DocumentSelector, StoreWriteUnavailable
 from hindsight_api.engine.memory_engine import (
     KEEP_PARENT,
     PageTagFilter,
@@ -217,15 +237,19 @@ from hindsight_api.engine.reflect import ReflectNoAnswerError, ReflectToolCallEr
 from hindsight_api.engine.response_models import (
     DIRECTIVE_PRIORITY_MAX,
     DIRECTIVE_PRIORITY_MIN,
+    MAX_MEMORY_IDS_PER_INVALIDATE,
     VALID_RECALL_FACT_TYPES,
     Budget,
     ConsolidationStrategiesPreview,
     ConsolidationStrategySpec,
+    DocumentDeleteCounts,
     DryRunExtractionResult,
     FieldWithDefault,
     MemoryFact,
+    MemoryInvalidateResult,
     MentalModelTrigger,
     MinScores,
+    PageSearchScores,
     RecallScores,
     ReflectDefaultOptions,
     RerankOptions,
@@ -297,6 +321,14 @@ from hindsight_api.models import RequestContext
 from hindsight_api.schema_context import _current_schema
 
 logger = logging.getLogger(__name__)
+
+
+def _require_sessions() -> None:
+    """Live sessions' routes answer 404 when HINDSIGHT_API_ENABLE_SESSIONS is off (clients then fall back
+    to retaining per turn). Read per request, as the knowledge-bank routes do, so the flag can flip
+    without a restart."""
+    if not get_config().enable_sessions:
+        raise HTTPException(status_code=404, detail="Sessions are not enabled on this server")
 
 
 def _internal_error(exc: Exception, where: str) -> HTTPException:
@@ -711,10 +743,12 @@ class RecallRequest(BaseModel):
     @field_validator("query")
     @classmethod
     def validate_query_not_empty(cls, v: str) -> str:
-        from ..engine.search.retrieval import tokenize_query
-
-        if not tokenize_query(v):
-            raise ValueError("query must contain at least one word character after normalization")
+        # Blank is a broken request. A query with no words ("?", "...", emoji) is a normal chat
+        # message, so the engine answers it with no results instead (#7274). This used to reject
+        # wordless queries too (#632), as a guard for a keyword-search crash #632 fixed in the
+        # engine; the guard outlived the crash and turned agents' "?" messages into HTTP 422.
+        if not v.strip():
+            raise ValueError("query must not be blank")
         return v
 
     @model_validator(mode="after")
@@ -1728,6 +1762,17 @@ class ReflectRequest(ReflectDefaultOptions):
         default=None,
         description="Exclude specific mental models by ID from the reflect loop.",
     )
+    abstain: bool = Field(
+        default=False,
+        description="Allow an empty answer. When memory holds nothing that answers the query, the response "
+        "has an empty `text` and `abstained: true`, instead of reflect searching on or failing. With a "
+        "decision model, it is asked the query itself about the `context` and the best memories found: "
+        "when it sees nothing the answer depends on, reflect returns with no LLM call; otherwise the answer "
+        'reads only the memories it picked. Word the query as the question to decide ("does my change go '
+        'against a recorded decision?"); `context` is what it is about. For callers that act on any text '
+        "they get back, such as a live session that should speak only when memory has "
+        "something to say.",
+    )
 
     @field_validator("fact_types")
     @classmethod
@@ -1895,6 +1940,10 @@ class ReflectResponse(BaseModel):
 
     text: str = Field(
         description="The reflect response as well-formatted markdown (headers, lists, bold/italic, code blocks, etc.)"
+    )
+    abstained: bool = Field(
+        default=False,
+        description="True when the request set `abstain` and memory held nothing that answers it: `text` is empty.",
     )
     based_on: ReflectBasedOn | None = Field(
         default=None,
@@ -2572,6 +2621,130 @@ class MemoryUnitListItem(OpenRowModel):
     )
 
 
+class MemoryUnitState(StrEnum):
+    """Curation state of a memory unit. A named enum, not a Literal, so generated clients
+    don't name it after the field (see ``ObservationTreeFileKind``)."""
+
+    VALID = "valid"
+    INVALIDATED = "invalidated"
+
+
+class MemoryUnitSourceMemory(OpenRowModel):
+    """A source fact an observation was consolidated from, as the detail view shows it."""
+
+    id: str = Field(description="Source memory unit ID")
+    text: str = Field(default="", description="The source fact text")
+    type: str | None = Field(default=None, description="Fact type of the source fact")
+    context: str | None = Field(default=None, description="Context the source fact was captured in")
+    occurred_start: str | None = Field(default=None, description="Start of the event interval (ISO 8601)")
+    mentioned_at: str | None = Field(default=None, description="When the source fact was mentioned (ISO 8601)")
+
+
+class MemoryUnitResponse(OpenRowModel):
+    """One memory unit, as GET and PATCH /memories/{memory_id} return it.
+
+    The routes answer with the store's dict as-is: they are served with
+    ``response_model_exclude_unset``, so a key the store did not emit (``history``,
+    ``source_memory_ids``, ``source_memories``, ``attachments``) stays absent rather than
+    turning into a null, and ``extra="allow"`` keeps any key not declared here.
+    """
+
+    # Only the id is required: a store that owns its rows renders this dict itself and may
+    # leave out keys, and validating the response must not turn that into a 500.
+    id: str = Field(description="Memory unit ID")
+    text: str = Field(default="", description="The fact text")
+    context: str = Field(default="", description="Context the memory was captured in")
+    date: str = Field(default="", description="Event date (ISO 8601), empty when unknown")
+    type: str | None = Field(default=None, description="Fact type: world, experience or observation")
+    mentioned_at: str | None = Field(default=None, description="When the memory was mentioned (ISO 8601)")
+    occurred_start: str | None = Field(default=None, description="Start of the event interval (ISO 8601)")
+    occurred_end: str | None = Field(default=None, description="End of the event interval (ISO 8601)")
+    entities: list[str] = FieldWithDefault(list, description="Canonical names of the entities the memory mentions")
+    document_id: str | None = Field(default=None, description="Source document ID")
+    chunk_id: str | None = Field(default=None, description="Source chunk ID")
+    tags: list[str] = FieldWithDefault(list, description="Tags on this memory unit")
+    metadata: dict[str, Any] = FieldWithDefault(dict, description="Arbitrary metadata stored with the memory")
+    observation_scopes: str | list[list[str]] | None = Field(
+        default=None, description="Observation scopes the memory was retained with"
+    )
+    state: MemoryUnitState = Field(
+        default=MemoryUnitState.VALID, description="Curation state: 'valid' or 'invalidated'"
+    )
+    invalidation_reason: str | None = Field(default=None, description="Why the fact was invalidated, if it was")
+    invalidated_at: str | None = Field(default=None, description="When the fact was invalidated (ISO 8601)")
+    edited_at: str | None = Field(default=None, description="When the fact was last edited by hand (ISO 8601)")
+    consolidated_at: str | None = Field(default=None, description="When consolidation last succeeded (ISO 8601)")
+    consolidation_failed_at: str | None = Field(
+        default=None, description="When consolidation last failed permanently (ISO 8601)"
+    )
+    history: list[Any] | None = Field(
+        default=None,
+        deprecated=True,
+        description="Deprecated, always empty, observations only. Use GET /memories/{memory_id}/history.",
+    )
+    source_memory_ids: list[str] | None = Field(
+        default=None, description="An observation's source facts. Absent for a source fact."
+    )
+    source_memories: list[MemoryUnitSourceMemory] | None = Field(
+        default=None, description="An observation's source facts, resolved. Absent for a source fact."
+    )
+    attachments: list[ChunkAttachment] | None = Field(
+        default=None, description="Attachments the memory came from. Omitted when there are none."
+    )
+
+
+MAX_MEMORY_IDS_PER_GET = 100
+
+
+class GetMemoryUnitsRequest(BaseModel):
+    """Request body for fetching several memory units by ID."""
+
+    ids: list[str] = Field(
+        min_length=1,
+        max_length=MAX_MEMORY_IDS_PER_GET,
+        description=f"Memory unit IDs to fetch, at most {MAX_MEMORY_IDS_PER_GET}. Duplicates are fetched once.",
+    )
+
+
+class InvalidateMemoriesRequest(BaseModel):
+    """Request body for invalidating several memories at once."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "memory_ids": ["0b6e1d2a-6f0c-4a51-9d7e-3c2f4f1a9b10", "5c9a7e44-2b1d-4c3e-8f6a-1d2e3f4a5b6c"],
+                "reason": "duplicate",
+            }
+        }
+    )
+
+    memory_ids: list[str] = Field(
+        min_length=1,
+        max_length=MAX_MEMORY_IDS_PER_INVALIDATE,
+        description=f"World/experience memory IDs to invalidate, at most {MAX_MEMORY_IDS_PER_INVALIDATE}. "
+        "Duplicates count once.",
+    )
+    reason: str | None = Field(default=None, description="Optional free-text reason recorded on every memory.")
+
+
+class InvalidateMemoriesResponse(BaseModel):
+    """One result per distinct requested ID, in request order."""
+
+    results: list[MemoryInvalidateResult]
+
+
+class GetMemoryUnitsResponse(BaseModel):
+    """Memory units fetched by ID, keyed by ID, plus the IDs that were not returned."""
+
+    items: dict[str, MemoryUnitResponse] = Field(
+        description="Each found memory unit keyed by its ID, with the same fields GET /memories/{memory_id} returns."
+    )
+    missing: list[str] = Field(
+        description="IDs not returned: they do not exist in this bank or are outside the caller's access, "
+        "the cases where GET /memories/{memory_id} answers 404."
+    )
+
+
 class ListMemoryUnitsResponse(BaseModel):
     """Response model for list memory units endpoint."""
 
@@ -2852,6 +3025,13 @@ class ListDocumentsResponse(BaseModel):
             "exact count. Always false without `q`."
         ),
     )
+    next_cursor: str | None = Field(
+        default=None,
+        description=(
+            "Pass as `cursor` to get the next page; absent on the last page. On pages fetched with a cursor, "
+            "`total` is the count from the first page."
+        ),
+    )
 
 
 class TagItem(BaseModel):
@@ -3093,6 +3273,41 @@ class DeleteDocumentResponse(BaseModel):
     message: str
     document_id: str
     memory_units_deleted: int
+
+
+class DeleteDocumentsRequest(BaseModel):
+    """Selects the documents a bulk delete removes. Every filter given must match (AND); at least
+    one is required."""
+
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"id_prefix": "git:", "metadata": {"source": "git-diff"}, "dry_run": True}}
+    )
+
+    document_ids: list[str] | None = Field(default=None, description="Delete only these document ids.")
+    id_prefix: str | None = Field(
+        default=None, min_length=1, description="Delete documents whose id starts with this (case-sensitive)."
+    )
+    tags: list[str] | None = Field(default=None, description="Delete documents matching these tags.")
+    tags_match: TagsMatch = Field(
+        default="any_strict", description="How to match tags: 'any', 'all', 'any_strict', 'all_strict', 'exact'."
+    )
+    metadata: dict[str, str] | None = Field(
+        default=None, description="Delete documents whose retain metadata has every one of these key/value pairs."
+    )
+    dry_run: bool = Field(default=False, description="Only count what would be deleted; change nothing.")
+
+
+class DeleteDocumentsResponse(BaseModel):
+    """A bulk delete's dry-run counts, or the operation that runs it."""
+
+    dry_run: bool
+    counts: DocumentDeleteCounts | None = Field(
+        default=None, description="What the delete would remove (dry run only)."
+    )
+    operation_id: str | None = Field(
+        default=None,
+        description="The queued delete (not on a dry run). Its result_metadata carries the same counts as it runs.",
+    )
 
 
 class ChunkResponse(BaseModel):
@@ -3755,11 +3970,15 @@ class PageSearchResult(BaseModel):
             "produced on the way out; the stored body stays empty and out of the search index."
         )
     )
-    score: float = Field(
+    scores: PageSearchScores = Field(
         description=(
-            "Rank-fusion score in 0..1, where 1.0 means every search arm placed this page first. "
-            "It reflects where the page ranked for this query, not how well its text matched, so "
-            "it is only comparable within one result set."
+            "Per-hit scores, named like recall's. `final` is the rank-fusion score in 0..1 the "
+            "results are ordered by, where 1.0 means every search arm placed this page first; it "
+            "reflects where it ranked for this query, not how well its text matched, so it is only "
+            "comparable within one result set. `semantic` (vector similarity, 0-1) and `keyword` (raw "
+            "BM25 score, scale depends on the text-search backend) are what `min_scores.semantic` / "
+            "`min_scores.keyword` compare against, null when that arm did not find it. No `reranker`: "
+            "page search runs none."
         )
     )
     updated_at: str | None = None
@@ -3769,6 +3988,39 @@ class PageSearchResponse(BaseModel):
     """Ranked page search results (BM25 + vector, RRF-fused)."""
 
     results: list[PageSearchResult]
+    total: int
+
+
+class MentalModelSearchResult(BaseModel):
+    """One hybrid-search hit: a mental model and its fused relevance score."""
+
+    id: str
+    name: str
+    source_query: str | None = Field(default=None, description="The question the mental model answers.")
+    snippet: str = Field(
+        description=(
+            "The mental model's opening text. One whose body is still empty says so in words — "
+            "'No content yet.' — rather than coming back blank."
+        )
+    )
+    scores: PageSearchScores = Field(
+        description=(
+            "Per-hit scores, named like recall's. `final` is the rank-fusion score in 0..1 the "
+            "results are ordered by, where 1.0 means every search arm placed this mental model first; it "
+            "reflects where it ranked for this query, not how well its text matched, so it is only "
+            "comparable within one result set. `semantic` (vector similarity, 0-1) and `keyword` (raw "
+            "BM25 score, scale depends on the text-search backend) are what `min_scores.semantic` / "
+            "`min_scores.keyword` compare against, null when that arm did not find it. No `reranker`: "
+            "page search runs none."
+        )
+    )
+    updated_at: str | None = None
+
+
+class MentalModelSearchResponse(BaseModel):
+    """Ranked mental model search results (BM25 + vector, RRF-fused)."""
+
+    results: list[MentalModelSearchResult]
     total: int
 
 
@@ -3812,6 +4064,26 @@ def _page_tag_filter(
     entity routes, ``tags`` and ``tag_groups`` may be combined here (AND-ed)."""
     groups = _decode_tag_groups_query(tag_groups)
     return PageTagFilter(tags=tags or None, tags_match=tags_match, tag_groups=groups)
+
+
+def _page_min_scores(
+    min_scores: str | None = Query(
+        None,
+        description="JSON-encoded score floors, same shape as recall's `min_scores`, e.g. "
+        '`{"semantic":0.5}`. Only `semantic` (minimum vector similarity, 0-1) and `keyword` '
+        "(minimum BM25 score) apply here, and each prunes only its own search arm: a page the "
+        "other arm found still comes back. Page search runs no reranker, so `reranker` or `final` "
+        "is a 400. Omit for no score filtering.",
+    ),
+) -> MinScores | None:
+    """Decode the ``min_scores`` query parameter of page and mental-model search (#6253).
+    A GET cannot carry a body, so it arrives JSON-encoded, like ``tag_groups``."""
+    if min_scores is None or not min_scores.strip():
+        return None
+    try:
+        return MinScores.model_validate_json(min_scores)
+    except ValidationError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid min_scores: {e.errors(include_url=False)}")
 
 
 def _build_page_tree(nodes: list[dict[str, Any]]) -> list[PageNode]:
@@ -3985,6 +4257,19 @@ class OperationResponse(BaseModel):
         default=None,
         description="When this operation's row last changed (claim, progress heartbeat, or completion).",
     )
+    started_at: str | None = Field(
+        default=None,
+        description=(
+            "When a worker picked the operation up for its current or last attempt. A retry or a "
+            "deferral clears it, so it describes the last attempt, not the first. Null while the "
+            "operation waits in the queue. Null for a parent batch operation in this list: a worker runs "
+            "its sub-batches, never the parent itself; the single-operation read derives it from them."
+        ),
+    )
+    completed_at: str | None = Field(
+        default=None,
+        description="When the operation ended: set when it completes, fails or is cancelled. Null while it runs.",
+    )
     status: str
     error_message: str | None
     retry_count: int | None = Field(
@@ -4135,6 +4420,7 @@ class OperationStatusResponse(BaseModel):
                 "operation_type": "refresh_mental_model",
                 "created_at": "2024-01-15T10:30:00Z",
                 "updated_at": "2024-01-15T10:31:30Z",
+                "started_at": "2024-01-15T10:30:05Z",
                 "completed_at": "2024-01-15T10:31:30Z",
                 "error_message": None,
             }
@@ -4154,6 +4440,15 @@ class OperationStatusResponse(BaseModel):
     )
     created_at: str | None = None
     updated_at: str | None = None
+    started_at: str | None = Field(
+        default=None,
+        description=(
+            "When a worker picked the operation up for its current or last attempt. A retry or a "
+            "deferral clears it, so it describes the last attempt, not the first. Null while the "
+            "operation waits in the queue. For a parent batch operation, which a worker never runs "
+            "itself, it is the earliest start among its sub-batches."
+        ),
+    )
     completed_at: str | None = None
     error_message: str | None = None
     retry_count: int | None = Field(
@@ -4225,6 +4520,7 @@ class FeaturesInfo(BaseModel):
     document_export_api: bool = Field(description="Whether the document export endpoint is enabled")
     document_import_api: bool = Field(description="Whether the document import endpoint is enabled")
     knowledge_banks: bool = Field(default=False, description="Whether knowledge banks are enabled")
+    sessions: bool = Field(default=False, description="Whether live sessions are enabled")
     audit_log: bool = Field(description="Whether audit logging is enabled by default (overridable per bank)")
     llm_trace: bool = Field(description="Whether per-bank LLM request tracing is enabled")
     store_document_text: bool = Field(
@@ -5139,6 +5435,7 @@ def _register_routes(app: FastAPI):
                 document_export_api=config.enable_document_export_api,
                 document_import_api=config.enable_document_import_api,
                 knowledge_banks=config.enable_kb,
+                sessions=config.enable_sessions,
                 audit_log=config.audit_log_enabled,
                 llm_trace=config.llm_trace_enabled,
                 store_document_text=config.store_document_text,
@@ -5466,11 +5763,90 @@ def _register_routes(app: FastAPI):
         except Exception as e:
             raise _internal_error(e, f"/v1/default/banks/{bank_id}/prompts/preview")
 
+    @app.post(
+        "/v1/default/banks/{bank_id}/memories/get",
+        summary="Get memory units by ID",
+        description=(
+            f"Get up to {MAX_MEMORY_IDS_PER_GET} memory units by ID in one request, each with the same fields "
+            "GET /memories/{memory_id} returns, keyed by ID. An ID that does not exist or is outside the "
+            "caller's access is listed in `missing` and does not stop the others. A malformed ID fails the "
+            "request with 400."
+        ),
+        operation_id="get_memories",
+        response_model=GetMemoryUnitsResponse,
+        response_model_exclude_unset=True,
+        tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_get_memories(
+        bank_id: str,
+        request: GetMemoryUnitsRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Get several memory units by ID."""
+        try:
+            found = await app.state.memory.get_memory_units(
+                bank_id=bank_id,
+                memory_ids=request.ids,
+                request_context=request_context,
+            )
+            await _attach_to_memories(app.state.memory, bank_id, list(found.items.values()), request_context)
+            return {"items": found.items, "missing": found.missing}
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories/get")
+
+    @app.post(
+        "/v1/default/banks/{bank_id}/memories/invalidate",
+        summary="Invalidate memory units",
+        description=(
+            f"Invalidate up to {MAX_MEMORY_IDS_PER_INVALIDATE} world/experience memories in one request, each "
+            "exactly as PATCH /memories/{memory_id} with state 'invalidated' does (archived, excluded from "
+            "recall, reversible one at a time with state 'valid'). The work runs in one transaction and "
+            "queues consolidation and graph maintenance once. Each ID gets a status; an unknown ID does not "
+            "stop the others. A malformed ID fails the request with 400."
+        ),
+        operation_id="invalidate_memories",
+        response_model=InvalidateMemoriesResponse,
+        tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    @audited("invalidate_memories")
+    async def api_invalidate_memories(
+        bank_id: str,
+        request: InvalidateMemoriesRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Invalidate several memory units by ID."""
+        try:
+            results = await app.state.memory.invalidate_memory_units(
+                bank_id=bank_id,
+                memory_ids=request.memory_ids,
+                reason=request.reason,
+                request_context=request_context,
+            )
+            return InvalidateMemoriesResponse(results=results)
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories/invalidate")
+
     @app.get(
         "/v1/default/banks/{bank_id}/memories/{memory_id}",
         summary="Get memory unit",
         description="Get a single memory unit by ID with all its metadata including entities and tags. Note: the 'history' field is deprecated and always returns an empty list - use GET /memories/{memory_id}/history instead.",
         operation_id="get_memory",
+        response_model=MemoryUnitResponse,
+        response_model_exclude_unset=True,
         tags=["Memory"],
     )
     async def api_get_memory(
@@ -5506,6 +5882,8 @@ def _register_routes(app: FastAPI):
         "consolidation, and graph maintenance but kept for audit (reversible). "
         "Only world/experience facts can be curated; observations are derived.",
         operation_id="update_memory",
+        response_model=MemoryUnitResponse,
+        response_model_exclude_unset=True,
         tags=["Memory"],
     )
     @audited("update_memory")
@@ -5865,9 +6243,12 @@ def _register_routes(app: FastAPI):
         metrics = get_metrics_collector()
 
         try:
-            # Handle deprecated context field by concatenating with query
-            query = request.query
-            if request.context:
+            # Handle deprecated context field by concatenating with query. An abstain request keeps
+            # it apart: its decision model is asked the question itself, about that context.
+            query, context = request.query, None
+            if request.context and request.abstain:
+                context = request.context
+            elif request.context:
                 query = f"{request.query}\n\nAdditional context: {request.context}"
 
             # Use the memory system's reflect_async method (record metrics)
@@ -5883,7 +6264,7 @@ def _register_routes(app: FastAPI):
                         bank_id=bank_id,
                         query=query,
                         budget=request.budget,
-                        context=None,  # Deprecated, now concatenated with query
+                        context=context,  # concatenated with query, except for abstain
                         max_tokens=request.max_tokens,
                         response_schema=request.response_schema,
                         request_context=request_context,
@@ -5896,6 +6277,7 @@ def _register_routes(app: FastAPI):
                         exclude_mental_model_ids=request.exclude_mental_model_ids,
                         reflect_search_observations_max_tokens_override=request.reflect_search_observations_max_tokens,
                         reflect_search_observations_include_entities_override=request.reflect_search_observations_include_entities,
+                        abstain=request.abstain,
                         reflect_search_mental_models_max_tokens_override=request.reflect_search_mental_models_max_tokens,
                     ),
                     operation="reflect",
@@ -5980,6 +6362,7 @@ def _register_routes(app: FastAPI):
 
             return ReflectResponse(
                 text=core_result.text,
+                abstained=core_result.abstained,
                 based_on=based_on_result,
                 structured_output=core_result.structured_output,
                 structured_output_error=core_result.structured_output_error,
@@ -6312,6 +6695,7 @@ def _register_routes(app: FastAPI):
         responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_get_observation_tree(
+        http_request: Request,
         bank_id: str,
         tags: list[str] | None = Query(
             default=None,
@@ -6323,13 +6707,23 @@ def _register_routes(app: FastAPI):
     ):
         """Return the observation tree for a bank, optionally for one tag scope."""
         try:
-            tree = await app.state.memory.get_observation_tree(
-                bank_id,
-                tags=tags,
-                tags_match=tags_match,
-                tag_groups=_parse_tag_groups_query(tag_groups, tags),
-                request_context=request_context,
+            # Abandoned when the user leaves the tab: stop reading the bank for a reader that left.
+            tree = await run_task_cancellable_on_disconnect(
+                http_request,
+                app.state.memory.get_observation_tree(
+                    bank_id,
+                    tags=tags,
+                    tags_match=tags_match,
+                    tag_groups=_parse_tag_groups_query(tag_groups, tags),
+                    request_context=request_context,
+                ),
+                operation="observation_tree",
+                bank_id=bank_id,
             )
+            # Built, but the client left while it was: skip serializing it.
+            token = get_scope_cancellation_token(http_request.scope)
+            if token is not None and token.cancelled:
+                raise HTTPException(status_code=_CLIENT_CLOSED_REQUEST_STATUS_CODE, detail=token.reason)
             # Validated and encoded off the event loop, like the build: for a large bank this is
             # seconds of CPU that would otherwise hold every other request on this worker. Returned
             # as a ready body so FastAPI does not validate and encode it a second time on the loop.
@@ -6552,6 +6946,57 @@ def _register_routes(app: FastAPI):
             raise
         except Exception as e:
             raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/mental-models")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/mental-models/search",
+        response_model=MentalModelSearchResponse,
+        summary="Hybrid search over mental models (BM25 + vector)",
+        description=(
+            "Hybrid search across all of a bank's mental models, including the ones that back pages: "
+            "a full-text (BM25) match and a vector-similarity match, Reciprocal-Rank-Fusion fused. "
+            "No reranker — tuned for latency."
+        ),
+        operation_id="search_mental_models",
+        tags=["Mental Models"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_search_mental_models(
+        http_request: Request,
+        bank_id: str,
+        q: str = Query(..., description="Search query", min_length=1),
+        limit: Annotated[
+            int, Query(ge=1, description="Maximum results to return. Values above 50 are trimmed to 50."), trim_to(50)
+        ] = 10,
+        tag_filter: PageTagFilter = Depends(_page_tag_filter),
+        min_scores: MinScores | None = Depends(_page_min_scores),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Return mental models ranked by fused BM25 + vector relevance."""
+        try:
+            results = await run_cancellable_on_disconnect(
+                http_request,
+                request_context,
+                app.state.memory.search_mental_models(
+                    bank_id=bank_id,
+                    query=q,
+                    limit=limit,
+                    tag_filter=tag_filter,
+                    min_scores=min_scores,
+                    request_context=request_context,
+                ),
+                operation="search_mental_models",
+                bank_id=bank_id,
+            )
+            return MentalModelSearchResponse(
+                results=[MentalModelSearchResult(**r) for r in results],
+                total=len(results),
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/mental-models/search")
 
     @app.get(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
@@ -6979,6 +7424,7 @@ def _register_routes(app: FastAPI):
         # Old path, kept for existing callers. Remove in 2.x.
         deprecated=True,
     )
+    @audited("create_page_folder", request_param="body")
     async def api_create_page_folder(
         bank_id: str,
         body: CreateFolderRequest,
@@ -7024,6 +7470,7 @@ def _register_routes(app: FastAPI):
         # Old path, kept for existing callers. Remove in 2.x.
         deprecated=True,
     )
+    @audited("create_page", request_param="body")
     async def api_create_page(
         bank_id: str,
         body: CreatePageRequest,
@@ -7145,18 +7592,31 @@ def _register_routes(app: FastAPI):
         responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_search_pages(
+        http_request: Request,
         bank_id: str,
         q: str = Query(..., description="Search query", min_length=1),
         limit: Annotated[
             int, Query(ge=1, description="Maximum results to return. Values above 50 are trimmed to 50."), trim_to(50)
         ] = 10,
         tag_filter: PageTagFilter = Depends(_page_tag_filter),
+        min_scores: MinScores | None = Depends(_page_min_scores),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """Return pages ranked by fused BM25 + vector relevance."""
         try:
-            results = await app.state.memory.search_pages(
-                bank_id=bank_id, query=q, limit=limit, tag_filter=tag_filter, request_context=request_context
+            results = await run_cancellable_on_disconnect(
+                http_request,
+                request_context,
+                app.state.memory.search_pages(
+                    bank_id=bank_id,
+                    query=q,
+                    limit=limit,
+                    tag_filter=tag_filter,
+                    min_scores=min_scores,
+                    request_context=request_context,
+                ),
+                operation="search_pages",
+                bank_id=bank_id,
             )
             return PageSearchResponse(
                 results=[PageSearchResult(**r) for r in results],
@@ -7229,6 +7689,7 @@ def _register_routes(app: FastAPI):
         # Old path, kept for existing callers. Remove in 2.x.
         deprecated=True,
     )
+    @audited("update_page_node", request_param="body")
     async def api_update_page_node(
         bank_id: str,
         node_id: str,
@@ -7303,6 +7764,7 @@ def _register_routes(app: FastAPI):
         # Old path, kept for existing callers. Remove in 2.x.
         deprecated=True,
     )
+    @audited("delete_page_node", request_param=None)
     async def api_delete_page_node(
         bank_id: str,
         node_id: str,
@@ -7547,11 +8009,14 @@ def _register_routes(app: FastAPI):
         tags_match: TagsMatch = Query(
             "any_strict", description="How to match tags: 'any', 'all', 'any_strict', 'all_strict', 'exact'"
         ),
+        tag_groups: str | None = Query(default=None, description=_TAG_GROUPS_QUERY_DESCRIPTION),
         time_field: DocumentTimeField | None = Query(
             default=None,
             description=(
                 "Time axis to filter and order by: `created_at` (when the document first arrived) or "
-                "`updated_at` (its last write, the default ordering). " + _TIME_WINDOW_NOTE
+                "`updated_at` (its last write, the default ordering). Every write, a tag change included, moves a document up the "
+                "`updated_at` order, so page by `created_at` (or `cursor`) for an order that holds still. "
+                + _TIME_WINDOW_NOTE
             ),
         ),
         start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
@@ -7562,6 +8027,14 @@ def _register_routes(app: FastAPI):
             TRIM_TO_PAGE,
         ] = 100,
         offset: int = Query(default=0, ge=0),
+        cursor: str | None = Query(
+            None,
+            description=(
+                "The previous page's `next_cursor`: resumes right after it, with the same filters, instead of "
+                "counting `offset` rows from the start. Use it to walk every page of a large bank. Not combined "
+                "with `offset`."
+            ),
+        ),
         request_context: RequestContext = Depends(get_request_context),
     ):
         """
@@ -7572,11 +8045,13 @@ def _register_routes(app: FastAPI):
             q: Case-insensitive substring filter on document ID or text (unindexed, for browsing)
             tags: Filter documents by tags
             tags_match: How to match tags (any, all, any_strict, all_strict, exact)
+            tag_groups: JSON compound tag filter (same shape as recall); not with tags
             time_field: Time axis to filter and order by (created_at, updated_at)
             start_date: Inclusive lower bound on time_field (ISO-8601)
             end_date: Exclusive upper bound on time_field (ISO-8601)
             limit: Maximum number of results (default: 100)
             offset: Offset for pagination (default: 0)
+            cursor: The previous page's next_cursor
         """
         try:
             data = await app.state.memory.list_documents(
@@ -7584,11 +8059,13 @@ def _register_routes(app: FastAPI):
                 search_query=q,
                 tags=tags,
                 tags_match=tags_match,
+                tag_groups=_parse_tag_groups_query(tag_groups, tags),
                 time_field=time_field,
                 start_date=_parse_iso_datetime(start_date, "start_date"),
                 end_date=_parse_iso_datetime(end_date, "end_date"),
                 limit=limit,
                 offset=offset,
+                cursor=cursor,
                 request_context=request_context,
             )
             return data
@@ -7660,6 +8137,281 @@ def _register_routes(app: FastAPI):
             raise
         except Exception as e:
             raise _internal_error(e, f"/v1/default/banks/{bank_id}/documents/{document_id}/chunks")
+
+    @app.post(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}",
+        response_model=SessionAppendResponse,
+        summary="Append to a live session",
+        description=(
+            "Send the messages of a live session since the last append, and get back Hindsight's thoughts. "
+            "The session is created on its first append.\n\n"
+            "Safe to retry: each message carries the client's own `id`, and a message already stored is "
+            "skipped. Messages are stored in the order sent, after the session's earlier ones.\n\n"
+            "Each message is stored as a turn of the session, numbered by `seq`. "
+            "With `thoughts` on, each moment (a user's request, or a batch of the agent's work) is checked "
+            "against memory in the background. The append never waits for it: a thought comes back with a "
+            "later append (one with no messages only fetches thoughts). `acked_thought` is the `seq` of the last "
+            "thought this client delivered; the response carries the thoughts after it."
+        ),
+        operation_id="append_session",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_append_session(
+        bank_id: str,
+        session_id: str = FastAPIPath(min_length=1, max_length=256),
+        request: SessionAppendRequest = Body(...),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        # GET .../sessions/search is the search route, so a session by that name could never be read.
+        if session_id == "search":
+            raise HTTPException(status_code=400, detail="'search' is reserved; pick another session id")
+        try:
+            return await app.state.memory.sessions.append(bank_id, session_id, request, request_context=request_context)
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions",
+        response_model=SessionListResponse,
+        summary="List sessions",
+        description="The bank's sessions, most recently active first.",
+        operation_id="list_sessions",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_list_sessions(
+        bank_id: str,
+        q: str | None = Query(
+            default=None,
+            description='Case-insensitive match on the session id; a note number ("#123" or "123") '
+            "also finds the session that got that note",
+        ),
+        limit: Annotated[
+            int, Query(ge=0, description="Max sessions to return. Values above 500 are trimmed to 500."), trim_to(500)
+        ] = 50,
+        offset: int = Query(default=0, ge=0),
+        start_date: str | None = Query(
+            None,
+            description="Keep the sessions last updated (new messages, a check, a settings change) from this ISO datetime (inclusive)",
+        ),
+        end_date: str | None = Query(None, description="Keep the sessions last updated before this ISO datetime"),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.list(
+                bank_id,
+                limit=limit,
+                offset=offset,
+                q=q,
+                start=_parse_iso_datetime(start_date, "start_date"),
+                end=_parse_iso_datetime(end_date, "end_date"),
+                request_context=request_context,
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions/search",
+        response_model=SessionSearchResponse,
+        summary="Search sessions",
+        description="The turns of the bank's sessions whose words match `q`, best first (BM25 on the server's "
+        "text-search backend), each with the words around the match. Read the turns around a hit with "
+        "`GET .../sessions/{session_id}/turns`. Text search only: no embeddings.",
+        operation_id="search_sessions",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_search_sessions(
+        bank_id: str,
+        q: str = Query(min_length=1, max_length=2000, description="The words to find."),
+        session_ids: list[str] | None = Query(default=None, description="Only these sessions."),
+        start_date: datetime | None = Query(default=None, description="Only turns from this time on (inclusive)."),
+        end_date: datetime | None = Query(default=None, description="Only turns before this time."),
+        role: Literal["user", "assistant"] | None = Query(
+            default=None, description="Only what the user said, or only what the assistant said."
+        ),
+        limit: Annotated[
+            int, Query(ge=1, description="Max hits to return. Values above 100 are trimmed to 100."), trim_to(100)
+        ] = 25,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.search(
+                bank_id,
+                TurnSearch(query=q, limit=limit, session_ids=session_ids, start=start_date, end=end_date, role=role),
+                request_context=request_context,
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/search")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions/activity",
+        response_model=SessionActivity,
+        summary="Session activity over time",
+        description="How many turns were said (the user's prompts by default, `role=any` for every turn) and "
+        "how many thoughts were written, by the agent's verdict, per time bucket, across the bank's sessions "
+        "or one of them: what a chart of the days needs, in one call. Only buckets with something in them "
+        "are listed.",
+        operation_id="get_session_activity",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_session_activity(
+        bank_id: str,
+        session_id: str | None = Query(default=None, description="Only this session."),
+        role: Literal["user", "assistant", "tool", "any"] = Query(
+            default="user", description="Whose turns to time: `user` (the prompts) or `any` for every turn."
+        ),
+        start_date: datetime | None = Query(default=None, description="From this time on (inclusive)."),
+        end_date: datetime | None = Query(default=None, description="Before this time."),
+        bucket_minutes: int = Query(default=5, ge=1, le=60, description="Each bucket's length, in minutes."),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.activity(
+                bank_id,
+                session_id=session_id,
+                role=None if role == "any" else role,
+                start=start_date,
+                end=end_date,
+                bucket_minutes=bucket_minutes,
+                request_context=request_context,
+            )
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/activity")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}",
+        response_model=SessionDetail,
+        summary="Get a session",
+        description="The session's summary, the request the agent is working on, its latest moments, and its "
+        "thoughts with what the agent made of each.",
+        operation_id="get_session",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_get_session(
+        bank_id: str,
+        session_id: str,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.get(bank_id, session_id, request_context=request_context)
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}/turns",
+        response_model=SessionTurnsResponse,
+        summary="Read a session's turns",
+        description="The session's turns in `seq` order, each typed by its role: what the user said, what the "
+        "assistant said and the tools it called, and each tool's output. Turns a save deleted "
+        "(`drop_saved_turns`) are not there.",
+        operation_id="list_session_turns",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_list_session_turns(
+        bank_id: str,
+        session_id: str,
+        from_seq: int = Query(default=1, ge=1, description="The first turn to return."),
+        to_seq: int | None = Query(default=None, ge=1, description="The last turn to return."),
+        limit: Annotated[
+            int, Query(ge=1, description="Max turns to return. Values above 1000 are trimmed to 1000."), TRIM_TO_PAGE
+        ] = 100,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.read_turns(
+                bank_id, session_id, from_seq=from_seq, to_seq=to_seq, limit=limit, request_context=request_context
+            )
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}/turns")
+
+    @app.patch(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}",
+        response_model=SessionSummary,
+        summary="Change a session's flags",
+        description="Turn `document`, `thoughts`, `drop_saved_turns` or `index_tool_output` on or off. The flags "
+        "left out stay as they are.",
+        operation_id="update_session",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_update_session(
+        bank_id: str,
+        session_id: str,
+        request: SessionUpdateRequest = Body(...),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            return await app.state.memory.sessions.update(bank_id, session_id, request, request_context=request_context)
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}")
+
+    @app.delete(
+        "/v1/default/banks/{bank_id}/sessions/{session_id}",
+        response_model=DeleteResponse,
+        summary="Delete a session",
+        description="Delete the session, with its moments, thoughts and turns. The document it saved into "
+        "the bank stays (delete it as a document); memories extracted from it are not touched.",
+        operation_id="delete_session",
+        tags=["Sessions"],
+        dependencies=[Depends(_require_sessions)],
+    )
+    async def api_delete_session(
+        bank_id: str,
+        session_id: str,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        try:
+            await app.state.memory.sessions.delete(bank_id, session_id, request_context=request_context)
+            return DeleteResponse(success=True, message=f"Session '{session_id}' deleted")
+        except SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/sessions/{session_id}")
 
     @app.get(
         "/v1/default/banks/{bank_id}/documents/{document_id:path}/history",
@@ -7960,6 +8712,59 @@ def _register_routes(app: FastAPI):
             raise
         except Exception as e:
             raise _internal_error(e, f"PATCH /v1/default/banks/{bank_id}/documents/{document_id}")
+
+    @app.post(
+        "/v1/default/banks/{bank_id}/documents/delete",
+        response_model=DeleteDocumentsResponse,
+        summary="Delete documents in bulk",
+        description="Delete every document that matches a filter — `document_ids`, `id_prefix`, `tags` and/or "
+        "`metadata` (all given filters must match; at least one is required) — with the same cascade as "
+        "deleting one document: its memory units, their links, and the observations built on them.\n\n"
+        "With `dry_run: true` nothing changes and the response carries the counts the delete would remove: "
+        "documents, memory units, observations, and surviving facts from other documents that go back to "
+        "consolidation. Counts are over the whole selection, so an observation built on two selected documents "
+        "counts once.\n\n"
+        "Otherwise the delete runs as one background operation: it returns an `operation_id` to poll at "
+        "GET /v1/default/banks/{bank_id}/operations/{operation_id}, whose result_metadata carries the same counts "
+        "as batches complete. It works through the documents in batches and queues one graph maintenance at "
+        "the end, instead of one per document. Re-sending the request is safe: documents already gone are "
+        "skipped. This operation cannot be undone.",
+        operation_id="delete_documents",
+        tags=["Documents"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    @audited("delete_documents", request_param="body")
+    async def api_delete_documents(
+        bank_id: str,
+        body: DeleteDocumentsRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Preview or queue a bulk document delete."""
+        selector = DocumentSelector(
+            document_ids=body.document_ids,
+            id_prefix=body.id_prefix,
+            tags=body.tags,
+            tags_match=body.tags_match,
+            metadata=body.metadata,
+        )
+        if selector.is_empty():
+            raise HTTPException(status_code=422, detail="Select documents by document_ids, id_prefix, tags or metadata")
+        try:
+            if body.dry_run:
+                counts = await app.state.memory.preview_delete_documents(
+                    bank_id, selector, request_context=request_context
+                )
+                return DeleteDocumentsResponse(dry_run=True, counts=counts)
+            submission = await app.state.memory.submit_delete_documents_async(
+                bank_id, selector, request_context=request_context
+            )
+            return DeleteDocumentsResponse(dry_run=False, operation_id=submission["operation_id"])
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"POST /v1/default/banks/{bank_id}/documents/delete")
 
     @app.delete(
         "/v1/default/banks/{bank_id}/documents/{document_id:path}",
@@ -10153,7 +10958,10 @@ def _register_routes(app: FastAPI):
                 raise unavailable
             import traceback
 
-            # Create a summary of the input for debugging
+            # Create a summary of the input for debugging. The content and context are the
+            # caller's own text (personal data, not yet redacted), so they are logged only at
+            # DEBUG; by default the summary carries the content length (issue #7067).
+            with_preview = logger.isEnabledFor(logging.DEBUG)
             input_summary = []
             for i, item in enumerate(request.items):
                 # Summarize the block form structurally: the raw content may be a
@@ -10166,10 +10974,11 @@ def _register_routes(app: FastAPI):
                         block.text if isinstance(block, TextContentBlock) else f"<{block.source.media_type}>"
                         for block in item.content
                     )
-                content_preview = raw_preview[:100] + "..." if len(raw_preview) > 100 else raw_preview
-                input_summary.append(
-                    f"  [{i}] content={content_preview!r}, context={item.context}, timestamp={item.timestamp}"
-                )
+                line = f"  [{i}] content_length={len(raw_preview)}, timestamp={item.timestamp}"
+                if with_preview:
+                    content_preview = raw_preview[:100] + "..." if len(raw_preview) > 100 else raw_preview
+                    line += f", content={content_preview!r}, context={item.context}"
+                input_summary.append(line)
             input_debug = "\n".join(input_summary)
 
             error_detail = (
@@ -10503,6 +11312,10 @@ def _register_routes(app: FastAPI):
         summary="List LLM request traces",
         description="List traced LLM requests for a bank, ordered by most recent first. "
         "Requires LLM request tracing to be enabled (HINDSIGHT_API_LLM_TRACE_ENABLED). "
+        "Each item's `input` and `output` are only a short preview, never the full text: a value longer than "
+        "2000 bytes of JSON is replaced by "
+        '`{"_truncated": true, "_original_bytes": N, "preview": "<first 2000 bytes>"}`. '
+        "Use GET /v1/default/banks/{bank_id}/llm-requests/{request_id} to read one request in full. "
         "Requests older than HINDSIGHT_API_LLM_TRACE_RETENTION_DAYS are deleted; `retention_days` "
         "in the response says how many days are kept (null = forever).",
         operation_id="list_llm_requests",
@@ -10525,6 +11338,17 @@ def _register_routes(app: FastAPI):
         document_id: str | None = Query(None, description="Filter to LLM calls that processed a given document"),
         memory_id: str | None = Query(
             None, description="Filter to the operation run(s) that produced or consumed a given memory_unit"
+        ),
+        operation_id: str | None = Query(
+            None,
+            description="Filter to calls made by a background operation (and, for a batch, its sub-batches). "
+            "Calls traced before operation stamping existed carry no operation id.",
+        ),
+        otel_trace_id: str | None = Query(
+            None,
+            description="Filter to calls made inside a distributed (OpenTelemetry) trace, by its 32-character "
+            "hex trace id, e.g. the trace id of a W3C traceparent the request carried. Recorded on calls "
+            "made while a valid trace context was active, sampled or not.",
         ),
         group: bool = Query(
             False, description="Paginate by operation run (trace) instead of by call; returns whole runs"
@@ -10550,6 +11374,8 @@ def _register_routes(app: FastAPI):
                 trace_id=trace_id,
                 document_id=document_id,
                 memory_id=memory_id,
+                operation_id=operation_id,
+                otel_trace_id=otel_trace_id,
                 group=group,
                 start_date=_parse_iso_datetime(start_date, "start_date"),
                 end_date=_parse_iso_datetime(end_date, "end_date"),
@@ -10608,3 +11434,31 @@ def _register_routes(app: FastAPI):
             raise
         except Exception as e:
             raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/llm-requests/stats")
+
+    @app.get(
+        "/v1/default/banks/{bank_id}/llm-requests/{request_id}",
+        summary="Get LLM request trace",
+        description="Get one traced LLM request with its full `input` and `output` (the list endpoint returns "
+        "only a preview of them). Same fields as an item of the list.",
+        operation_id="get_llm_request",
+        tags=["LLM Traces"],
+        response_model=LLMRequestEntry,
+        responses={404: {"description": "Bank or LLM request not found"}},
+    )
+    async def api_get_llm_request(
+        bank_id: str,
+        request_id: str,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Get one traced LLM request with its full input and output."""
+        try:
+            result = await app.state.memory.get_llm_request(bank_id, request_id, request_context=request_context)
+            if result is None:
+                raise HTTPException(status_code=404, detail=f"LLM request '{request_id}' not found")
+            return result
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/llm-requests/{request_id}")

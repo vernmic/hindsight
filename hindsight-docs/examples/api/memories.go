@@ -73,6 +73,14 @@ func main() {
 		fmt.Printf("Memory: %v\n", memory)
 		// [/docs:get-memory]
 
+		// [docs:get-memories]
+		// Fetch several memory units by ID in one request (up to 100), keyed by ID.
+		// IDs that do not exist or that you cannot read come back in Missing.
+		found, _, _ := client.MemoryAPI.GetMemories(ctx, memBankID).
+			GetMemoryUnitsRequest(*hindsight.NewGetMemoryUnitsRequest([]string{memoryID})).Execute()
+		fmt.Printf("Found: %d  Missing: %v\n", len(found.Items), found.Missing)
+		// [/docs:get-memories]
+
 		// [docs:edit-memory]
 		// Correct the fact's text. Re-embeds, drops derived observations/links,
 		// re-consolidates, and recomputes the graph automatically.
@@ -114,6 +122,19 @@ func main() {
 				State: *hindsight.NewNullableString(hindsight.PtrString("valid")),
 			}).Execute()
 		// [/docs:restore-memory]
+
+		// [docs:invalidate-memories]
+		// Retire many facts in one call (up to 1000 ids). Each id gets a status:
+		// invalidated, already_invalidated, not_found or not_curatable.
+		result, _, _ := client.MemoryAPI.InvalidateMemories(ctx, memBankID).
+			InvalidateMemoriesRequest(hindsight.InvalidateMemoriesRequest{
+				MemoryIds: []string{memoryID},
+				Reason:    *hindsight.NewNullableString(hindsight.PtrString("duplicate")),
+			}).Execute()
+		for _, item := range result.GetResults() {
+			fmt.Println(item.GetMemoryId(), item.GetStatus())
+		}
+		// [/docs:invalidate-memories]
 	}
 
 	// An observation (derived) exposes how it evolved as sources arrived.

@@ -14,11 +14,7 @@ import {
   Download,
   Eye,
   FileQuestion,
-  FileText,
-  Layers,
   MoreVertical,
-  Settings,
-  Tag,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -36,7 +32,7 @@ import {
 import { cn } from "@/lib/utils";
 import { InfoCard, MetadataRow } from "@/components/documents-view";
 import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { REMARK_PLUGINS } from "@/components/compact-markdown";
 import {
   KindIcon,
   PassageLocation,
@@ -66,6 +62,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 const POLL_MS = 3000;
 
@@ -264,7 +261,7 @@ function OriginalPreview({ doc }: { doc: KnowledgeDocumentDetail }) {
       // Full markdown under prose, not CompactMarkdown: that one shrinks every heading to a
       // small uppercase caption, which suits a chat answer but not a whole document.
       <div className="prose prose-sm dark:prose-invert max-w-none rounded-lg border border-border bg-muted/20 p-6">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{text}</ReactMarkdown>
       </div>
     ) : (
       <pre className="whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/20 p-4 font-mono text-xs">
@@ -388,17 +385,24 @@ export function KnowledgeDocumentDialog({
           ) : (
             <Tabs defaultValue="passages" className="flex-1 flex flex-col overflow-hidden">
               <div className="flex items-center justify-between gap-2">
-                <TabsList className="grid grid-cols-3 w-full max-w-md">
+                <TabsList
+                  className={cn(
+                    "grid w-full max-w-md",
+                    doc.has_original === false ? "grid-cols-2" : "grid-cols-3"
+                  )}
+                >
                   <TabsTrigger value="general" className="flex items-center gap-1.5">
-                    <Settings className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.general className="w-3.5 h-3.5" />
                     {t("tabGeneral")}
                   </TabsTrigger>
-                  <TabsTrigger value="original" className="flex items-center gap-1.5">
-                    <Eye className="w-3.5 h-3.5" />
-                    {t("tabOriginal")}
-                  </TabsTrigger>
+                  {doc.has_original !== false && (
+                    <TabsTrigger value="original" className="flex items-center gap-1.5">
+                      <Eye className="w-3.5 h-3.5" />
+                      {t("tabOriginal")}
+                    </TabsTrigger>
+                  )}
                   <TabsTrigger value="passages" className="flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5" />
+                    <FEATURE_ICONS.chunks className="w-3.5 h-3.5" />
                     {t("tabPassages", { count: doc.passage_count })}
                   </TabsTrigger>
                 </TabsList>
@@ -414,16 +418,20 @@ export function KnowledgeDocumentDialog({
                     </Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
-                    <DropdownMenuItem asChild>
-                      <a
-                        href={proxiedMediaUrl(doc.document_url)}
-                        download={doc.filename ?? undefined}
-                      >
-                        <Download className="h-4 w-4 mr-2" />
-                        {t("download")}
-                      </a>
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
+                    {doc.has_original !== false && (
+                      <>
+                        <DropdownMenuItem asChild>
+                          <a
+                            href={proxiedMediaUrl(doc.document_url)}
+                            download={doc.filename ?? undefined}
+                          >
+                            <Download className="h-4 w-4 mr-2" />
+                            {t("download")}
+                          </a>
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                      </>
+                    )}
                     <DropdownMenuItem
                       onClick={() => setConfirmDelete(true)}
                       className="text-red-600 focus:text-red-600 dark:text-red-400 dark:focus:text-red-400 focus:bg-red-500/10"
@@ -450,7 +458,7 @@ export function KnowledgeDocumentDialog({
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <InfoCard
                         title={t("documentCard")}
-                        icon={<FileText className="w-3.5 h-3.5" />}
+                        icon={<FEATURE_ICONS.documents className="w-3.5 h-3.5" />}
                       >
                         {doc.filename && <MetadataRow label={t("filename")} value={doc.filename} />}
                         <MetadataRow
@@ -478,7 +486,10 @@ export function KnowledgeDocumentDialog({
                           />
                         )}
                       </InfoCard>
-                      <InfoCard title={t("tagsCard")} icon={<Tag className="w-3.5 h-3.5" />}>
+                      <InfoCard
+                        title={t("tagsCard")}
+                        icon={<FEATURE_ICONS.tags className="w-3.5 h-3.5" />}
+                      >
                         <MetadataRow
                           label={t("tags")}
                           value={doc.tags.length > 0 ? <TagList tags={doc.tags} /> : <span>-</span>}
@@ -487,9 +498,11 @@ export function KnowledgeDocumentDialog({
                     </div>
                   </div>
                 </TabsContent>
-                <TabsContent value="original" className="mt-0">
-                  <OriginalPreview doc={doc} />
-                </TabsContent>
+                {doc.has_original !== false && (
+                  <TabsContent value="original" className="mt-0">
+                    <OriginalPreview doc={doc} />
+                  </TabsContent>
+                )}
                 <TabsContent value="passages" className="mt-0">
                   {doc.status === "failed" ? (
                     <Alert variant="destructive">

@@ -1,3 +1,4 @@
+import { LIVE_DECLARATION } from "./live";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -14,9 +15,15 @@ import { startCodebaseSurvey, SURVEY_MAX_ATTEMPTS } from "./survey";
 import { releaseLease, SURVEY_SPEC_ENV } from "./survey-lease";
 import { resolveConfig } from "./config";
 import { repoNameOf } from "./git";
+import { bankProjectName } from "./bank";
 import { HOOK_HARNESSES } from "../harness/hook-lifecycle";
 import type { RawConfig } from "./config";
-import { readSessionCache, sessionCacheFile, writeSessionCache } from "./session-cache";
+import {
+  readSessionCache,
+  sessionCacheFile,
+  takePendingContext,
+  writeSessionCache,
+} from "./session-cache";
 
 /** The SessionStart event `runSessionStartHook` reads from fd 0; every other read stays real. */
 let stdin = "";
@@ -46,6 +53,25 @@ vi.mock("./config", async (importOriginal) => {
 const listPagesOk = async () => ({ items: [{ id: "p1", name: "Component map" }] });
 
 describe("buildSessionStartContext", () => {
+  it("can hide the bank banner while keeping context and actionable warnings", async () => {
+    const args = {
+      cwd: "/repo/dir",
+      bankId: "bank-1",
+      cfg: resolveConfig({ autoSeed: false, showHookNotices: false }),
+      client: { listDocumentIds: async () => new Set(["git:a"]), listPages: listPagesOk },
+    };
+    const out = await buildSessionStartContext({ ...args, harness: "codex" });
+    expect(out.systemMessage).toBeUndefined();
+    expect(out.additionalContext).toContain("<hindsight_pages>");
+
+    const legacy = await buildSessionStartContext({
+      ...args,
+      detectLegacyPlugin: () => "hindsight-memory@hindsight",
+    });
+    expect(legacy.systemMessage).toContain("claude plugin uninstall");
+    expect(legacy.systemMessage).not.toContain("bank-1");
+  });
+
   it("warns in the user-visible banner when the old Claude Code plugin is still active", async () => {
     const client = { listDocumentIds: async () => new Set(["git:a"]), listPages: listPagesOk };
     const detectLegacyPlugin = vi.fn().mockReturnValue("hindsight-memory@hindsight");
@@ -182,6 +208,24 @@ describe("buildSessionStartContext", () => {
     expect(out.additionalContext).not.toContain("memory bank");
     expect(out.additionalContext).not.toContain("is learning this repo");
     expect(out.deferInitialReflect).toBe(true);
+  });
+
+  it("a live session gets only the live declaration — no tool guide, no page roster", async () => {
+    const listPages = vi.fn(listPagesOk);
+    const out = await buildSessionStartContext({
+      cwd: "/repo/dir",
+      bankId: "bank-1",
+      cfg: resolveConfig({ harness: "claude-code", autoInject: "thoughts" }),
+      client: {
+        listDocumentIds: async () => new Set<string>(["x"]),
+        listPages,
+        hasDocuments: async () => true,
+      },
+      hasGit: () => false,
+      detectLegacyPlugin: () => undefined,
+    });
+    expect(out.additionalContext).toBe(LIVE_DECLARATION);
+    expect(listPages).not.toHaveBeenCalled();
   });
 
   it("threads the ASKING harness to the background seed (not the config loader's default) — #3247", async () => {
@@ -435,7 +479,7 @@ describe("buildSessionStartContext", () => {
       const { out, documentTags, canonical } = await banner("second", "first");
 
       expect(out.systemMessage).toContain("git in sync");
-      expect(documentTags).toHaveBeenCalledWith(canonical);
+      expect(documentTags).toHaveBeenCalledWith(canonical, "source:git-log");
     });
 
     it("still reports catching up when HEAD has a commit the document lacks", async () => {
@@ -588,6 +632,51 @@ describe("runSessionStartHook after a compaction", () => {
   });
 });
 
+/** The prompt hook skips the turn-1 tool guide only when this session's SessionStart sent it (#7222). */
+describe("runSessionStartHook preamble marker", () => {
+  let repo: string;
+  beforeEach(() => {
+    repo = mkdtempSync(join(tmpdir(), "hs-ss-7222-"));
+    execFileSync("git", ["init", "-q", repo]);
+  });
+  afterEach(() => {
+    rawConfig = undefined;
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  const run = async (harness: "claude-code" | "grok-build", sessionId: string) => {
+    rawConfig = { autoSeed: false, autoUpdate: false };
+    stdin = JSON.stringify({ cwd: repo, session_id: sessionId, sessionId });
+    const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    try {
+      await runSessionStartHook(
+        HOOK_HARNESSES[harness].sessionStart,
+        () => ({ listPages: listPagesOk }) as never
+      );
+    } finally {
+      write.mockRestore();
+    }
+  };
+
+  it("records the delivery and keeps a resumed session's turn count", async () => {
+    const sessionId = `marker-${Date.now()}`;
+    const file = sessionCacheFile("claude-code", sessionId);
+    writeSessionCache(file, { turns: 3 });
+    await run("claude-code", sessionId);
+    expect(readSessionCache(file)).toMatchObject({ turns: 3, preambleDelivered: true });
+    rmSync(file, { force: true });
+  });
+
+  it("records nothing when the context is stashed for a tool hook (Grok)", async () => {
+    const sessionId = `marker-grok-${Date.now()}`;
+    await run("grok-build", sessionId);
+    expect(takePendingContext("grok-build", sessionId)).toContain("<hindsight_pages>");
+    expect(readSessionCache(sessionCacheFile("grok-build", sessionId)).preambleDelivered).toBe(
+      undefined
+    );
+  });
+});
+
 /** A host's per-repo MCP registration (TraeCode's) runs only once memory is live for the repo, and
  *  its hint reaches the user through the session banner. */
 describe("runSessionStartHook host MCP registration", () => {
@@ -646,6 +735,57 @@ describe("runSessionStartHook client", () => {
       rmSync(dir, { recursive: true, force: true });
     }
     expect(makeClient).toHaveBeenCalledWith(expect.objectContaining({ pageScope: "" }));
+  });
+
+  // Session start seeds the pages when deepen does not run, deepen when it does. Both write each
+  // page's scope sentence from `project`; when session start passed none, the two rewrote every
+  // page back and forth, and each rewrite re-queued a refresh of every page (#7051).
+  describe("scopes the pages to the same project deepen does (#7051)", () => {
+    let root: string;
+    beforeEach(() => {
+      root = mkdtempSync(join(tmpdir(), "hs-ss-project-"));
+    });
+    afterEach(() => {
+      rawConfig = undefined;
+      rmSync(root, { recursive: true, force: true });
+    });
+    const projectFor = async (cwd: string, cfg: RawConfig = {}) => {
+      rawConfig = { autoSeed: false, autoUpdate: false, ...cfg };
+      stdin = JSON.stringify({ cwd, session_id: `sess-${Date.now()}-${Math.random()}` });
+      const makeClient = vi.fn((_o: { project?: string }) => ({ listPages: listPagesOk }) as never);
+      const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+      try {
+        await runSessionStartHook(HOOK_HARNESSES["claude-code"].sessionStart, makeClient);
+      } finally {
+        write.mockRestore();
+      }
+      expect(makeClient).toHaveBeenCalledOnce();
+      return makeClient.mock.calls[0][0].project;
+    };
+
+    it("a git repository: the repository's name, as deepen.ts computes it", async () => {
+      const repo = join(root, "my-repo");
+      execFileSync("git", ["init", "-q", repo]);
+      expect(await projectFor(repo)).toBe("my-repo");
+      expect(await projectFor(repo)).toBe(bankProjectName(resolveConfig({}), repo));
+    });
+
+    it("a folder with no git history: its own name, as deepen.ts computes it", async () => {
+      const dir = join(root, "plain-folder");
+      execFileSync("mkdir", ["-p", dir]);
+      expect(await projectFor(dir)).toBe("plain-folder");
+      expect(await projectFor(dir)).toBe(bankProjectName(resolveConfig({}), dir));
+    });
+
+    // Several repositories may share these banks, so none of them may claim to name it (#4490).
+    it("a bank reached through mapPathToBank or a banks.<id>.bank rename: no project", async () => {
+      const repo = join(root, "mapped");
+      execFileSync("git", ["init", "-q", repo]);
+      expect(await projectFor(repo, { mapPathToBank: { [repo]: "team" } })).toBeUndefined();
+      expect(
+        await projectFor(repo, { banks: { "coding-agent::mapped": { bank: "team" } } })
+      ).toBeUndefined();
+    });
   });
 });
 
@@ -1024,7 +1164,7 @@ describe("buildSessionStartContext — server not answering", () => {
     const out = await buildSessionStartContext({
       cwd: "/repo/dir",
       bankId: "bank-1",
-      cfg: resolveConfig({ autoSeed: false }),
+      cfg: resolveConfig({ autoSeed: false, showHookNotices: false }),
       client,
       detectLegacyPlugin: () => undefined,
     });

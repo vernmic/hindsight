@@ -17,11 +17,16 @@ from typing import Any
 
 from ...search.tags import TagsMatch, build_tag_filter_clause, tag_filter_active
 from ..base import BankContentCounts, MemoryLocation, StoredMemory, TypedMemoryScope
+from . import writes
 from .curation import visible_entity_mentions_sql, visible_entity_stats_sql
 from .graph import _ops_for
 
 # Ids per DELETE in the bulk delete, so one statement's parameter array stays bounded.
 _DELETE_CHUNK_SIZE = 10_000
+
+# Ids per UPDATE when requeueing failed consolidation, so each statement ends well inside the
+# query timeout even while consolidation holds rows of the same bank (#6020).
+REQUEUE_BATCH_SIZE = 1_000
 
 
 async def locate_memory(*, conn, fq_table: Callable[[str], str], unit_id: str) -> MemoryLocation | None:
@@ -46,8 +51,10 @@ async def locate_memories(*, conn, fq_table: Callable[[str], str], unit_ids: lis
 
 async def delete_memory(*, conn, ops, fq_table: Callable[[str], str], bank_id: str | None, unit_id: str) -> str | None:
     """Delete one memory (its links first, in lock order); the deleted id, or None."""
-    # Links in lock order before the cascade reaches them (see delete_unit_links).
+    # The row, then its links in lock order, before the cascade reaches them (see
+    # lock_memory_ids_for_delete and delete_unit_links).
     if bank_id:
+        await writes.lock_memory_ids_for_delete(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=[unit_id])
         await ops.delete_unit_links(conn, fq_table("memory_links"), bank_id, [unit_id])
     deleted = await conn.fetchval(f"DELETE FROM {fq_table('memory_units')} WHERE id = $1 RETURNING id", unit_id)
     return str(deleted) if deleted is not None else None
@@ -55,7 +62,9 @@ async def delete_memory(*, conn, ops, fq_table: Callable[[str], str], bank_id: s
 
 async def delete_memories(*, conn, ops, fq_table: Callable[[str], str], bank_id: str, unit_ids: list[str]) -> int:
     """Delete one bank's ``unit_ids`` (links first, then chunked); how many rows went."""
-    # Links in lock order before the cascade reaches them (see delete_unit_links).
+    # The rows, then their links in lock order, before the cascade reaches them (see
+    # lock_memory_ids_for_delete and delete_unit_links).
+    await writes.lock_memory_ids_for_delete(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=unit_ids)
     await ops.delete_unit_links(conn, fq_table("memory_links"), bank_id, unit_ids)
 
     # Chunked delete. Cascade handles unit_entities / memory_links / observation history via FK.
@@ -100,7 +109,11 @@ async def delete_bank_memories_of_type(
     *, conn, ops, fq_table: Callable[[str], str], bank_id: str, fact_type: str, unit_ids: list[str]
 ) -> None:
     """Delete a bank's live and archived memories of one fact_type (links first)."""
-    # Links in lock order before the cascade reaches them (see delete_unit_links).
+    # The rows, then their links in lock order, before the cascade reaches them (see
+    # lock_memory_ids_for_delete and delete_unit_links).
+    await writes.lock_memories_for_delete(
+        conn=conn, fq_table=fq_table, bank_id=bank_id, where="fact_type = $2", arg=fact_type
+    )
     await ops.delete_unit_links(conn, fq_table("memory_links"), bank_id, unit_ids)
     await conn.execute(
         f"DELETE FROM {fq_table('memory_units')} WHERE bank_id = $1 AND fact_type = $2",
@@ -195,27 +208,41 @@ async def clear_observations_and_requeue(*, conn, fq_table: Callable[[str], str]
 
 
 async def requeue_failed_consolidation(*, conn, fq_table: Callable[[str], str], bank_id: str) -> int:
-    """Clear the failure (and consolidated) marker on a bank's failed sources; how many."""
-    count = await conn.fetchval(
+    """Clear the failure (and consolidated) marker on a bank's failed sources; how many.
+
+    One lock-free read finds the ids, then short updates clear them a slice at a time. A single
+    bank-wide UPDATE outlived the query timeout on big or busy banks (it waits on every row an
+    in-flight consolidation holds) and answered 500 after it had committed (#6020). Each slice
+    commits on its own, so a timeout part-way leaves the cleared rows cleared and a retry
+    finishes the rest."""
+    rows = await conn.fetch(
         f"""
-        SELECT COUNT(*) FROM {fq_table("memory_units")}
+        SELECT id FROM {fq_table("memory_units")}
         WHERE bank_id = $1
           AND consolidation_failed_at IS NOT NULL
           AND fact_type IN ('experience', 'world')
+        ORDER BY id
         """,
         bank_id,
     )
-    # Bookkeeping only: `updated_at` stays put (see META_UPDATED_AT).
-    await conn.execute(
-        f"""
-        UPDATE {fq_table("memory_units")}
-        SET consolidation_failed_at = NULL, consolidated_at = NULL
-        WHERE bank_id = $1
-          AND consolidation_failed_at IS NOT NULL
-          AND fact_type IN ('experience', 'world')
-        """,
-        bank_id,
-    )
+    ids = [r["id"] for r in rows]
+    count = 0
+    for start in range(0, len(ids), REQUEUE_BATCH_SIZE):
+        # Bookkeeping only: `updated_at` stays put (see META_UPDATED_AT). The re-check of
+        # `consolidation_failed_at` skips a row a concurrent run cleared since the read.
+        status = await conn.execute(
+            f"""
+            UPDATE {fq_table("memory_units")}
+            SET consolidation_failed_at = NULL, consolidated_at = NULL,
+                consolidation_outage_failures = NULL, consolidation_outage_at = NULL
+            WHERE bank_id = $1
+              AND id = ANY($2::uuid[])
+              AND consolidation_failed_at IS NOT NULL
+            """,
+            bank_id,
+            ids[start : start + REQUEUE_BATCH_SIZE],
+        )
+        count += int(status.split()[-1])
     return count
 
 
