@@ -73,6 +73,8 @@ type PluginHost = {
   /** The host's state directory: with it (and `durableTurns`) turns are durable work items. */
   stateRoot?: string;
   register?: typeof registerPlugin;
+  /** Collects what the plugin logs through the host logger (info lines). */
+  logs?: string[];
 };
 
 function tempDir(): string {
@@ -145,7 +147,13 @@ async function loadPlugin(extraConfig: Record<string, unknown> = {}, host: Plugi
     on: (name: string, handler: unknown) => {
       hooks.set(name, handler as Handler);
     },
-    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    logger: {
+      info: (message: string) => {
+        host.logs?.push(String(message));
+      },
+      warn: () => {},
+      error: () => {},
+    },
   } as unknown as MoltbotPluginAPI;
   (host.register ?? registerPlugin)(api);
   await service!.start();
@@ -348,6 +356,41 @@ describe("durable turns keep the document of the window they ran in", () => {
     );
     expect(retained.map((r) => r.document_id)).toEqual([`${sessionDoc}:reset:e2`]);
     expect(loadSessionState(root, key).pendingLegacy.map((item) => item.id)).toEqual(["run-1"]);
+  });
+
+  it("settles a window the quality gate rejects as skipped, with one log line", async () => {
+    const root = tempDir();
+    const logs: string[] = [];
+    const { hooks, retained } = await loadPlugin(
+      { ...durable, retainEveryNTurns: 3, retainQualityGate: true, logLevel: "info" },
+      { stateRoot: root, logs }
+    );
+    const history: unknown[] = [];
+    const chitchat = [
+      { role: "user", content: "thanks!" },
+      { role: "assistant", content: "you're welcome" },
+    ];
+    transcript.append(...chitchat);
+    history.push(...chitchat);
+    await hooks.get("agent_end")!({ success: true, messages: [...history] }, {
+      ...ctx,
+      runId: "run-g1",
+    } as PluginHookAgentContext);
+    expect(loadSessionState(root, key).pendingLegacy.map((item) => item.id)).toEqual(["run-g1"]);
+
+    // /new closes the window; the next turn delivers it, and the quality gate rejects it.
+    transcript.reset();
+    await runTurn(hooks, history, "2");
+
+    await vi.waitFor(() =>
+      expect(loadSessionState(root, key).pendingLegacy.map((item) => item.id)).toEqual(["run-2"])
+    );
+    const state = loadSessionState(root, key);
+    expect(state.deliveredCaptureIds).toEqual(["run-g1"]);
+    expect(retained).toHaveLength(0);
+    const gateLines = logs.filter((line) => line.includes("quality gate"));
+    expect(gateLines).toHaveLength(1);
+    expect(gateLines[0]).toContain("short chitchat");
   });
 
   it("commits a turn into the window it ran in, also when the commit arrives after /new", async () => {

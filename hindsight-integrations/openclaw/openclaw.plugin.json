@@ -286,8 +286,8 @@
       },
       "durableTurns": {
         "type": "boolean",
-        "description": "Durable engine-owned turns: the context engine commits each accepted turn and retain delivers the committed work, marking it done only when the server confirms. Requires a host with the agent-end-context-engine-turn-v1 capability (the engine is refused otherwise). Only read when plugins.slots.contextEngine selects hindsight-openclaw.",
-        "default": false
+        "description": "Durable engine-owned turns: the context engine commits each accepted turn and retain delivers the committed work, marking it done only when the server confirms. Requires a host with the agent-end-context-engine-turn-v1 capability (the engine is refused otherwise). Only read when plugins.slots.contextEngine selects hindsight-openclaw. Default: true (since 2026-12-22).",
+        "default": true
       },
       "turnMiddleAgeTurns": {
         "type": "integer",
@@ -574,8 +574,8 @@
       },
       "retainReleaseFailedHeads": {
         "type": "boolean",
-        "description": "When true, a retain row that failed terminally stops holding its session's delivery slot: it stays queued (never resubmitted) and newer retains for that session submit. Default: false (a failed row blocks its session).",
-        "default": false
+        "description": "When true (default since 2026-12-22), a retain row that failed terminally stops holding its session's delivery slot: it stays queued (never resubmitted) and newer retains for that session submit. Default: true.",
+        "default": true
       },
       "retainQueueMaxAgeMs": {
         "type": "number",
@@ -608,8 +608,8 @@
       },
       "retainQualityGate": {
         "type": "boolean",
-        "description": "When true, skip retain for low-signal turns (chitchat, memory-meta, procedural/narrative noise, pure tool calls) via a lightweight regex classifier. Default: false (disabled).",
-        "default": false
+        "description": "When true (default since 2026-12-22), skip retain for low-signal turns (chitchat, memory-meta, procedural/narrative noise, pure tool calls) via a lightweight regex classifier.",
+        "default": true
       },
       "skipOperationalSessions": {
         "type": "boolean",
@@ -628,8 +628,8 @@
       },
       "promptCapture": {
         "type": "boolean",
-        "description": "Capture the engine view (pre-mark and post-mark lists) of each turn's first model call; keeps the last two turns per session under the plugin state directory",
-        "default": false
+        "description": "Capture the engine view (pre-mark and post-mark lists) of each turn's first model call; keeps the last two turns per session under the plugin state directory. Default: true (since 2026-12-22).",
+        "default": true
       },
       "injectFolder": {
         "type": "object",
@@ -874,8 +874,8 @@
       },
       "deriveHeartbeatFromSessionKey": {
         "type": "boolean",
-        "description": "Derive isHeartbeat from the session key (agent:<id>:(cron|heartbeat):...) when the host does not send it. For hosts that send isHeartbeat, leave off. On hosts that never send it, setting this true preserves prior heartbeat behaviour; false makes those turns ordinary.",
-        "default": false
+        "description": "Derive isHeartbeat from the session key (agent:<id>:(cron|heartbeat):...) when the host does not send it. Default: true (since 2026-12-22); false makes those turns ordinary.",
+        "default": true
       },
       "astinusMarks": {
         "type": "object",
@@ -1190,7 +1190,7 @@
     },
     "promptCapture": {
       "label": "Prompt Capture",
-      "placeholder": "false"
+      "placeholder": "true (default)"
     },
     "injectFolder": {
       "label": "Inject Folder",
@@ -1226,7 +1226,7 @@
     },
     "deriveHeartbeatFromSessionKey": {
       "label": "Derive Heartbeat From Session Key",
-      "placeholder": "false"
+      "placeholder": "true (default)"
     },
     "retainQueuePath": {
       "label": "Retain Queue File Path",
@@ -1245,7 +1245,7 @@
     },
     "retainReleaseFailedHeads": {
       "label": "Release Failed Retain Heads",
-      "placeholder": "false (default)"
+      "placeholder": "true (default)"
     },
     "ignoreSessionPatterns": {
       "label": "Ignore Session Patterns",
@@ -1261,7 +1261,7 @@
     },
     "retainQualityGate": {
       "label": "Retain Quality Gate",
-      "placeholder": "false (default)"
+      "placeholder": "true (default)"
     },
     "skipOperationalSessions": {
       "label": "Skip Operational Sessions",

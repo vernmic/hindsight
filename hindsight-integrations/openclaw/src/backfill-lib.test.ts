@@ -238,6 +238,42 @@ describe("backfill planning", () => {
     expect(stateless.skippedFiltered).toBe(3);
   });
 
+  it("agrees with the live rule on a subagent session (R36.3, trap 8)", () => {
+    const live = (key: string) =>
+      resolveAndCacheIdentity({
+        sessionKey: key,
+        ctx: {
+          agentId: "main",
+          sessionKey: key,
+          messageProvider: "telegram",
+          channelId: "direct:u1",
+          senderId: "u1",
+        },
+        pluginConfig: { retainRoles: ["user", "assistant"] },
+      }).skipReason;
+    const session = (key: string, id: string) => ({
+      filePath: `gateway:${id}`,
+      agentId: "main",
+      sessionId: id,
+      sessionKey: key,
+      messages: [
+        { role: "user" as const, content: "The subagent verified the deployment dependencies." },
+        { role: "assistant" as const, content: "All dependencies match." },
+      ],
+    });
+    const opts = { openclawRoot: "/nowhere", includeArchive: true, bankStrategy: "agent" as const };
+    const subagent = "agent:main:subagent:agree-1";
+    const cron = "agent:main:cron:agree-2";
+    expect(live(subagent)).toBeUndefined();
+    expect(live(cron)?.kind).toBe("final");
+    const plan = buildBackfillPlan({ retainRoles: ["user", "assistant"] }, opts, [
+      session(subagent, "subagent-agree"),
+      session(cron, "cron-agree"),
+    ]);
+    expect(plan.entries.map((e) => e.sessionId)).toEqual(["subagent-agree"]);
+    expect(plan.skippedFiltered).toBe(1);
+  });
+
   describe("puts each session in the bank live saving uses (#6892)", () => {
     // User turns as chat.history returns them: a chat.send turn records the
     // client it came from; a CLI `openclaw agent` run records none.

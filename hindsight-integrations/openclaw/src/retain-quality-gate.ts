@@ -1,4 +1,4 @@
-// Retain quality gate (opt-in `retainQualityGate`, default off). Carried from production
+// Retain quality gate (opt-out `retainQualityGate`, default on since 2026-12-22). Carried from production
 // fa8cd7a5d0 (2026-09-01) onto the stack: a lightweight regex classifier that skips retain for
 // low-signal turns. Runs in under a millisecond, no LLM call.
 

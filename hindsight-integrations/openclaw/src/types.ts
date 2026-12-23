@@ -181,7 +181,7 @@ export interface PluginConfig {
   // existing configs that set it still pass the strict manifest schema.
   enableKnowledgeTools?: boolean;
   // Engine-view prompt capture (token-accounting P2): the pre-mark and post-mark view of
-  // each turn's first model call, last two turns per session. Default: false.
+  // each turn's first model call, last two turns per session. Default: true (since 2026-12-22).
   promptCapture?: boolean;
   // Suit router: per-desk AGENTS.md/SOUL.md, tools.json and MODEL.md from a session-key
   // registry. Default on.
@@ -241,7 +241,7 @@ export interface PluginConfig {
   recallMinScores?: MinScores; // Optional per-stage score floors. Missing fields impose no floor; missing/null result scores pass.
   recallRoles?: Array<"user" | "assistant" | "system" | "tool">; // Roles to include when composing contextual recall query. Default: ['user', 'assistant']
   retainEveryNTurns?: number; // Retain every Nth turn (1 = every turn, default: 1). Values > 1 enable chunked retention.
-  /** Durable engine-owned turns (commitTurn + owned-work retain). Default false. */
+  /** Durable engine-owned turns (commitTurn + owned-work retain). Default true (since 2026-12-22). */
   durableTurns?: boolean;
   /** turn_middle age in newer turns: pass cutoff and apply tail floor (default 6). */
   turnMiddleAgeTurns?: number;
@@ -259,10 +259,10 @@ export interface PluginConfig {
   ignoreSessionPatterns?: string[]; // Session key glob patterns to skip entirely (no recall, no retain). E.g. ["agent:main:**", "agent:*:cron:**"]
   statelessSessionPatterns?: string[]; // Session key glob patterns for read-only sessions (recall allowed, retain skipped). E.g. ["agent:*:subagent:**"]
   skipStatelessSessions?: boolean; // When true (default), stateless sessions also skip recall. When false, they recall but never retain.
-  retainQualityGate?: boolean; // When true, skip retain for low-signal turns via a regex classifier (retain-quality-gate.ts). Default: false.
+  retainQualityGate?: boolean; // When true (default since 2026-12-22), skip retain for low-signal turns via a regex classifier (retain-quality-gate.ts).
   skipOperationalSessions?: boolean; // When true (default), cron and heartbeat sessions (agent:<id>:(cron|heartbeat):...) skip recall and retain. When false, they are handled like any other session.
   skipInternalSessions?: boolean; // When true (default), host-internal sessions (agent:<id>:internal-session-effects:...) skip recall, Jev and enrich. Desk, DM and subagent sessions are unaffected.
-  /** Derive isHeartbeat from the session key when the host does not send it. Leave off for hosts that send isHeartbeat; set true where the host never sends it. */
+  /** Derive isHeartbeat from the session key when the host does not send it. Default true (since 2026-12-22); set false to disable. */
   deriveHeartbeatFromSessionKey?: boolean;
   debug?: boolean; // Enable debug logging (default: false)
   logLevel?: "off" | "error" | "warning" | "info" | "debug"; // Console log verbosity (default: 'info').
@@ -270,7 +270,7 @@ export interface PluginConfig {
   retainQueuePath?: string; // Path to JSONL file for buffering failed retains. Default: ~/.openclaw/data/hindsight-retain-queue.jsonl
   /** @deprecated Ignored. agent_end always returns once the retain is durably queued; delivery runs in the background. */
   retainNonBlocking?: boolean;
-  retainReleaseFailedHeads?: boolean; // When true, a terminally failed retain row stops holding its session's delivery slot. Default: false.
+  retainReleaseFailedHeads?: boolean; // When true (default since 2026-12-22), a terminally failed retain row stops holding its session's delivery slot.
   retainQueueMaxAgeMs?: number; // Max age in ms for queued items. -1 = keep forever (default: -1)
   retainQueueFlushIntervalMs?: number; // How often to attempt flushing the queue in ms. Default: 60000 (1 min)
   /**

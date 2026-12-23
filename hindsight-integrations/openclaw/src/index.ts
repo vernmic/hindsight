@@ -17,6 +17,7 @@ import { isTurnOwnedByEngine } from "./engine-compat.js";
 import {
   appendPendingLegacy,
   applyCompletedRetain,
+  applySkippedRetain,
   loadSessionState,
   updateSessionState,
 } from "./session-state.js";
@@ -558,7 +559,7 @@ function initRetainQueue(
     const queueFlushInterval = pluginConfig.retainQueueFlushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
     const queueMaxAge = pluginConfig.retainQueueMaxAgeMs ?? -1;
     lifecycle.queue = new RetainQueue({ filePath: queuePath, maxAgeMs: queueMaxAge });
-    lifecycle.releaseFailedRetainHeads = pluginConfig.retainReleaseFailedHeads === true;
+    lifecycle.releaseFailedRetainHeads = pluginConfig.retainReleaseFailedHeads !== false;
     const pending = lifecycle.queue.size();
     if (pending > 0) {
       log.info(`retain queue: ${pending} items pending from previous session, will flush shortly`);
@@ -601,7 +602,7 @@ export async function flushRetainQueue(
     if (!activeQueue.size()) return;
     const capability =
       capabilityOverride ?? (await refreshQueueOperationIdCapability(expectedGeneration, signal));
-    if (!isCurrent() || (!activeClient && !transportOverride)) return;
+    if (!isCurrent()) return;
     if (capability === "unknown") {
       if (lifecycle.capabilityWarningGeneration !== expectedGeneration) {
         lifecycle.capabilityWarningGeneration = expectedGeneration;
@@ -2708,9 +2709,9 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
       typeof config.retainEveryNTurns === "number" && config.retainEveryNTurns >= 1
         ? config.retainEveryNTurns
         : 1,
-    durableTurns: config.durableTurns === true,
-    // Engine-view prompt capture (token-accounting P2): default off.
-    promptCapture: config.promptCapture === true,
+    durableTurns: config.durableTurns !== false,
+    // Engine-view prompt capture (token-accounting P2): default on since 2026-12-22.
+    promptCapture: config.promptCapture !== false,
     suitRouter:
       config.suitRouter && typeof config.suitRouter === "object"
         ? {
@@ -2822,12 +2823,12 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
       ? config.statelessSessionPatterns
       : [],
     skipStatelessSessions: config.skipStatelessSessions !== false,
-    retainQualityGate: config.retainQualityGate === true,
-    retainReleaseFailedHeads: config.retainReleaseFailedHeads === true,
+    retainQualityGate: config.retainQualityGate !== false,
+    retainReleaseFailedHeads: config.retainReleaseFailedHeads !== false,
     skipOperationalSessions: config.skipOperationalSessions !== false,
     skipInternalSessions: config.skipInternalSessions !== false,
-    // New host: commitTurn carries no isHeartbeat, so derive it from the session key when asked.
-    deriveHeartbeatFromSessionKey: config.deriveHeartbeatFromSessionKey === true,
+    // New host: commitTurn carries no isHeartbeat, so derive it from the session key unless off.
+    deriveHeartbeatFromSessionKey: config.deriveHeartbeatFromSessionKey !== false,
     debug: config.debug ?? false,
     debugPerfTiming: config.debugPerfTiming === true,
     // Both were missing from this whitelist, so the logger always ran at
@@ -2931,13 +2932,13 @@ export default function (api: MoltbotPluginAPI) {
       log,
       engineStateRoot,
       () => marksPolicyFromConfig(lifecycle.config),
-      pluginConfig.durableTurns === true,
+      pluginConfig.durableTurns !== false,
       {
         turnMiddleAgeTurns: pluginConfig.turnMiddleAgeTurns,
-        deriveHeartbeatFromSessionKey: pluginConfig.deriveHeartbeatFromSessionKey === true,
+        deriveHeartbeatFromSessionKey: pluginConfig.deriveHeartbeatFromSessionKey !== false,
         passProviders: pluginConfig.passProviders,
         retainScope: pluginConfig.retainScope,
-        getPromptCapture: () => lifecycle.config?.promptCapture === true,
+        getPromptCapture: () => lifecycle.config?.promptCapture !== false,
         // Capture ids already drained into a queued retain: a commit for one of them records
         // the durable position without queueing the same turn a second time.
         heldLegacyIds: (sessionKey: string) =>
@@ -4362,9 +4363,9 @@ export default function (api: MoltbotPluginAPI) {
           }
         }
 
-        // Durable turns (default OFF): every un-retained turn is a durable work item in the
-        // session state, so a session_end with no transcript can still deliver it.
-        const durableStateRoot = pluginConfig.durableTurns === true ? lifecycle.stateRoot : null;
+        // Durable turns (default ON since 2026-12-22): every un-retained turn is a durable work
+        // item in the session state, so a session_end with no transcript can still deliver it.
+        const durableStateRoot = pluginConfig.durableTurns !== false ? lifecycle.stateRoot : null;
         const markerSessionKey = durableStateRoot ? effectiveCtx?.sessionKey : undefined;
         if (!markerSessionKey && (!Array.isArray(eventMessages) || eventMessages.length === 0)) {
           debug("[Hindsight Hook] No messages in event, skipping retention");
@@ -4733,7 +4734,16 @@ export default function (api: MoltbotPluginAPI) {
             try {
               const skipReason = qualityGateSkipReason(transcript);
               if (skipReason) {
-                debug(`[Hindsight] Skipping retain - quality gate: ${skipReason}`);
+                log.info(
+                  `[Hindsight] retain skipped by quality gate: ${skipReason} (session ${markerSessionKey ?? effectiveCtxForRetain?.sessionKey ?? "unknown"})`
+                );
+                if (batch.marker && durableStateRoot && markerSessionKey) {
+                  try {
+                    applySkippedRetain(durableStateRoot, markerSessionKey, batch.marker);
+                  } catch (e) {
+                    debug(`[Hindsight Hook] skipped-retain state write failed: ${e}`);
+                  }
+                }
                 continue;
               }
             } catch (e) {

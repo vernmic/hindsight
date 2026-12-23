@@ -46,9 +46,9 @@ describe("context engine registration", () => {
   });
 });
 
-describe("engine info (non-durable)", () => {
+describe("engine info (durableTurns: false)", () => {
   it("never claims durable turns or compaction ownership", () => {
-    const engine = createContextEngine(log()) as Record<string, unknown> & {
+    const engine = createContextEngine(log(), { durableTurns: false }) as Record<string, unknown> & {
       info: Record<string, unknown>;
     };
     expect(engine.info.ownsCompaction).toBe(false);

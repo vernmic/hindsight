@@ -334,7 +334,7 @@ export type ContextEngineOptions = {
   /** node:sqlite availability probe (tests); default probes the real builtin once per process. */
   probeSqlite?: () => Promise<string | null>;
   /**
-   * Durable turns (config `durableTurns`, default OFF). When on, the engine declares the
+   * Durable turns (config `durableTurns`, default ON since 2026-12-22). When on, the engine declares the
    * atomic-idempotent turn contract and commitTurn, and requires the host capability
    * agent-end-context-engine-turn-v1, so a host that would also capture owned turns at
    * agent_end refuses the engine.
@@ -349,7 +349,7 @@ export type ContextEngineOptions = {
   retainScope?: RetainScopeConfig;
   /**
    * Derive `isHeartbeat` from the session key when the host does not send it (config
-   * `deriveHeartbeatFromSessionKey`, default off). Uses the same pattern as
+   * `deriveHeartbeatFromSessionKey`, default on since 2026-12-22). Uses the same pattern as
    * skipOperationalSessions: agent:<id>:(cron|heartbeat):...
    */
   deriveHeartbeatFromSessionKey?: boolean;
@@ -444,7 +444,7 @@ export function createContextEngine(log: Logger, options: ContextEngineOptions =
   let runtimeError = adaptiveContextRuntimeError(options.nodeVersion ?? process.versions.node);
   const probeSqlite = options.probeSqlite ?? cachedSqliteProbe;
   let runtimeErrorReported = false;
-  const durable = options.durableTurns === true;
+  const durable = options.durableTurns !== false;
   const info = Object.freeze({
     id: ENGINE_ID,
     name: "Hindsight Context Engine",
@@ -820,7 +820,7 @@ async function commitTurn(
   const messages = Array.isArray(params.messages) ? withoutPluginSteering(params.messages) : [];
   const heartbeat =
     params.isHeartbeat === true ||
-    (options.deriveHeartbeatFromSessionKey === true && isOperationalSessionKey(key));
+    (options.deriveHeartbeatFromSessionKey !== false && isOperationalSessionKey(key));
   const startSeq = typeof params.admission?.rawSeq === "number" ? params.admission.rawSeq : null;
   const endSeq = typeof params.terminal?.rawSeq === "number" ? params.terminal.rawSeq : null;
   const generation =
@@ -992,7 +992,7 @@ export function registerHindsightContextEngine(
   log: Logger,
   hostStateRoot?: string,
   getPolicy?: () => Partial<PrunePolicy> | undefined,
-  durableTurns = false,
+  durableTurns = true,
   pass: Pick<
     ContextEngineOptions,
     "turnMiddleAgeTurns" | "passProviders" | "retainScope" | "getPromptCapture" |

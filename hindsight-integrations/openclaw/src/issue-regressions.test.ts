@@ -182,6 +182,8 @@ describe("OpenClaw issue regressions", () => {
   it("never sends an unresolved SecretRef token, and queues the turn instead (#6201, #6196)", async () => {
     const { hooks, seen, queuePath } = await loadPlugin({
       hindsightApiToken: { source: "env", provider: "default", id: "HINDSIGHT_TOKEN" },
+      // This turn is about the token and the queue, not the quality gate's opinion of "remember".
+      retainQualityGate: false,
     });
     const ctx = newCtx();
     await hooks.get("agent_end")!(

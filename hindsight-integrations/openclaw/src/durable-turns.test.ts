@@ -66,8 +66,20 @@ afterEach(() => {
 });
 
 describe("engine declaration", () => {
-  it("is non-durable by default: no turn contract, no commitTurn, no host requirement", () => {
+  it("is durable by default: declares the turn contract and commitTurn", () => {
     const engine = createContextEngine(quiet, { hostStateRoot: root }) as any;
+    expect(engine.info.transcriptSemantics).toEqual({
+      currentTurnFence: "before-current-turn-entry-v1",
+      turnAdvancementIdempotency: "atomic-idempotent-v1",
+    });
+    expect(engine.info.hostRequirements).toEqual({
+      "agent-run": { requiredCapabilities: ["agent-end-context-engine-turn-v1"] },
+    });
+    expect(typeof engine.commitTurn).toBe("function");
+  });
+
+  it("durableTurns: false gives the non-durable shell: no contract, no commitTurn, no host requirement", () => {
+    const engine = createContextEngine(quiet, { hostStateRoot: root, durableTurns: false }) as any;
     expect(engine.info.transcriptSemantics).toBeUndefined();
     expect(engine.info.hostRequirements).toBeUndefined();
     expect(engine.commitTurn).toBeUndefined();
@@ -171,19 +183,19 @@ describe("commitTurn", () => {
     expect(s.lastLedgerFailed).toBe(true);
   });
 
-  it("derives heartbeat from the session key only when the config asks for it", async () => {
+  it("derives heartbeat from the session key unless the config turns it off", async () => {
     const rows: any[] = [];
     const cronKey = "agent:main:cron:nightly";
     const plain = createContextEngine(quiet, {
       hostStateRoot: root,
       durableTurns: true,
+      deriveHeartbeatFromSessionKey: false,
       loadLedger: okLedger(rows),
     }) as any;
     await plain.commitTurn(commit(1, { sessionKey: cronKey }));
     const derived = createContextEngine(quiet, {
       hostStateRoot: root,
       durableTurns: true,
-      deriveHeartbeatFromSessionKey: true,
       loadLedger: okLedger(rows),
     }) as any;
     await derived.commitTurn(commit(2, { sessionKey: cronKey }));
@@ -476,8 +488,8 @@ const turn = {
 };
 
 describe("faked host: owned-work retain", () => {
-  it("durable OFF (default): the engine commits nothing and agent_end rows carry no completion", async () => {
-    const h = await plugin({});
+  it("durable OFF (durableTurns: false): the engine commits nothing and agent_end rows carry no completion", async () => {
+    const h = await plugin({ durableTurns: false });
     try {
       expect(h.engine.commitTurn).toBeUndefined();
       h.setStatus("pending");

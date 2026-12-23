@@ -300,7 +300,7 @@ describe("retain queue idempotent replay", () => {
     vi.useFakeTimers();
     const queuePath = makeQueuePath();
     const server = installFakeServer("unknown");
-    const api = makeApi(queuePath, 1_000);
+    const api = makeApi(queuePath, 1_000, { retainQualityGate: false });
     const service = api.service();
     await service.start();
     const { event, ctx } = conversation("Remember this while /version is down.", "integration");
@@ -504,6 +504,33 @@ describe("rows queued while append support is unknown pick their document at del
       [sessionDoc(ctx), "append"],
       [sessionDoc(ctx), "append"],
     ]);
+    expect(items[0].content).toContain("Said while the API was down.");
+    await service.stop();
+  });
+
+  it("the flush timer alone reconnects and delivers after an outage at start", async () => {
+    vi.useFakeTimers();
+    const queuePath = makeQueuePath();
+    const server = installFakeServer("supported");
+    server.setDown(true);
+    const api = makeApi(queuePath, 1_000);
+    const service = api.service();
+    const started = service.start().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await started).toBeInstanceOf(Error);
+
+    const { event, ctx } = conversation("Said while the API was down.", "timer-only");
+    const queueing = api.agentEnd()(event, ctx);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await queueing;
+    expect(readQueue(queuePath)).toHaveLength(1);
+
+    server.setDown(false);
+    // No new turn: the timer must try lazyReinit itself, then deliver the queued row.
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(readQueue(queuePath)).toHaveLength(0));
+    const items = retainedItems(server);
+    expect(items).toHaveLength(1);
     expect(items[0].content).toContain("Said while the API was down.");
     await service.stop();
   });

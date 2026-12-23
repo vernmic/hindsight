@@ -324,6 +324,26 @@ export function applyCompletedRetain(hostStateRoot: string, item: QueuedRetain):
   });
 }
 
+/**
+ * Settle durable work the quality gate rejected: the turns are marked settled (dropped from the
+ * pending queues, capture ids recorded) without adding chunk hashes or charging segment units.
+ */
+export function applySkippedRetain(
+  hostStateRoot: string,
+  sessionKey: string,
+  marker: { seq: number; ranges: Array<{ start: number; end: number; key?: string }>; legacyIds?: string[] }
+): void {
+  updateSessionState(hostStateRoot, sessionKey, (state) => ({
+    ...state,
+    ...(marker.seq > 0 ? { lastRetainedSeq: Math.max(state.lastRetainedSeq, marker.seq) } : {}),
+    pendingRetain: state.pendingRetain.filter(
+      (range) => !marker.ranges.some((covered) => sameCommittedWork(covered, range))
+    ),
+    pendingLegacy: state.pendingLegacy.filter((legacy) => !marker.legacyIds?.includes(legacy.id)),
+    deliveredCaptureIds: [...state.deliveredCaptureIds, ...(marker.legacyIds ?? [])],
+  }));
+}
+
 // PERF (e8cb 2026-09-21): cache by (path, mtime); writers use tmp+rename, so a changed mtime is
 // the invalidation signal. The path includes the host root, so roots never share an entry.
 const sessionStateCache = new Map<string, { mtimeMs: number; state: SessionState }>();
