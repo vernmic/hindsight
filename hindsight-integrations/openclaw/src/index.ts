@@ -181,6 +181,8 @@ import {
   runEnrichSidecar,
   type EnrichServed,
 } from "./enrich-sidecar.js";
+import { rangeDocumentSuffix, topicTagsForRanges } from "./retain-topic-tags.js";
+import { registerRememberTrigger } from "./remember-trigger.js";
 import {
   ledgerEligible,
   ledgerPathUnder,
@@ -2463,6 +2465,30 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
       config.turnNote && typeof config.turnNote === "object"
         ? { enabled: config.turnNote.enabled === true }
         : undefined,
+    retainTopicTags:
+      config.retainTopicTags && typeof config.retainTopicTags === "object"
+        ? {
+            enabled: config.retainTopicTags.enabled !== false,
+            maxTags:
+              typeof config.retainTopicTags.maxTags === "number" &&
+              config.retainTopicTags.maxTags >= 1
+                ? config.retainTopicTags.maxTags
+                : undefined,
+          }
+        : undefined,
+    remember:
+      config.remember && typeof config.remember === "object"
+        ? {
+            enabled: config.remember.enabled !== false,
+            tags: Array.isArray(config.remember.tags)
+              ? config.remember.tags.filter((t: unknown): t is string => typeof t === "string")
+              : undefined,
+            timeoutMs:
+              typeof config.remember.timeoutMs === "number" && config.remember.timeoutMs > 0
+                ? config.remember.timeoutMs
+                : undefined,
+          }
+        : undefined,
     turnMiddleAgeTurns:
       Number.isInteger(config.turnMiddleAgeTurns) && config.turnMiddleAgeTurns! >= 1
         ? config.turnMiddleAgeTurns
@@ -3119,6 +3145,44 @@ export default function (api: MoltbotPluginAPI) {
       on: (event, handler) => onScoped(event, handler as any),
       getOptions: () => lifecycle.config?.injectFolder,
       log,
+    });
+    // "Remember ..." saves at once, outside the retain pipeline (P0 pipeline O7).
+    registerRememberTrigger({
+      on: (event, handler) => onScoped(event, handler as any),
+      getOptions: () => (lifecycle.config || pluginConfig).remember,
+      cleanText: (text) =>
+        stripRuntimeEnvelope(stripInlineTimestampPrefix(stripMetadataEnvelopes(text))),
+      log,
+      resolveTarget: async (ctx) => {
+        const config = lifecycle.config || pluginConfig;
+        const sessionKey: string | undefined = ctx?.sessionKey;
+        if (!sessionKey || isActiveMemoryChildSession(sessionKey)) return null;
+        const ignore = compileSessionPatterns(config.ignoreSessionPatterns ?? []);
+        if (ignore.length > 0 && matchesSessionPattern(sessionKey, ignore)) return null;
+        const { resolvedCtx, skipReason } = resolveAndCacheIdentity({
+          sessionKey,
+          ctx,
+          pluginConfig: config,
+        });
+        if (skipReason) return null;
+        const clientGlobal = (global as any).__hindsightClient;
+        if (!clientGlobal) return null;
+        await clientGlobal.waitForReady();
+        const client = await clientGlobal.getClientForContext(resolvedCtx);
+        if (!client) return null;
+        const identity = resolveSessionIdentity(resolvedCtx);
+        return {
+          bankId: client.bankId,
+          documentBase: getSessionDocumentBase(resolvedCtx),
+          baseTags: config.retainTags ?? [],
+          metadata: {
+            source: config.retainSource || "openclaw",
+            ...(identity?.sessionKey ? { session_key: identity.sessionKey } : {}),
+            ...(identity?.agentId ? { agent_id: identity.agentId } : {}),
+          },
+          retain: (req, signal) => client.retain(req, undefined, signal),
+        };
+      },
     });
 
     // Auto-recall: Inject relevant memories before agent processes the message
@@ -3897,6 +3961,15 @@ ${memoriesFormatted}
             : lifecycle.asyncRetainOperationIdCapability;
         if (!retainLifecycleIsCurrent()) return;
         const retainNow = Date.now();
+        // Feature register L12 (12-22): the drained ranges' ledger topics, on a document of
+        // their own so they tag only these turns (retain-topic-tags.ts).
+        const rangeTopicTags = topicTagsForRanges(
+          markerSessionKey,
+          drainedRanges,
+          (lifecycle.config || pluginConfig).retainTopicTags
+        );
+        const rangeSuffix =
+          rangeTopicTags.length > 0 ? rangeDocumentSuffix(drainedRanges) : undefined;
         const retainRequest = buildRetainRequest(
           transcript,
           messageCount,
@@ -3908,9 +3981,10 @@ ${memoriesFormatted}
             windowTurns: retainFullWindow
               ? (pluginConfig.retainEveryNTurns ?? 1) + (pluginConfig.retainOverlapTurns ?? 0)
               : undefined,
-            tags: inlineRetainTags,
+            tags: rangeSuffix ? [...inlineRetainTags, ...rangeTopicTags] : inlineRetainTags,
             appendSupported: lifecycle.supportsUpdateModeAppend,
             operationId: createAsyncRetainOperationId(),
+            ...(rangeSuffix ? { documentSuffix: rangeSuffix } : {}),
           }
         );
 
@@ -4266,6 +4340,12 @@ export function buildRetainRequest(
     appendSupported?: boolean;
     /** Stable UUID allocated before the initial asynchronous retain request. */
     operationId?: string;
+    /**
+     * Own document for this retain: `<session document>:<suffix>`, written in replace mode.
+     * Used for topic-tagged range retains (retain-topic-tags.ts): an append that states tags
+     * would re-tag every memory of the session document.
+     */
+    documentSuffix?: string;
   }
 ): RetainRequest {
   const resolvedCtx = resolveSessionIdentity(effectiveCtx);
@@ -4278,14 +4358,17 @@ export function buildRetainRequest(
   // the API can append. On legacy APIs without append support, every retain on
   // the same id would silently overwrite prior turns (behavior pre-#932), so
   // fall back to per-turn ids there.
-  const useSessionScopedDoc = options?.appendSupported === true;
+  const ownDocument = options?.documentSuffix ? `${documentBase}:${options.documentSuffix}` : null;
+  const useSessionScopedDoc = !ownDocument && options?.appendSupported === true;
   // The fallback id carries a per-process boot token because `turnIndex` comes
   // from an in-memory counter: without it, a host restart replays
   // `…:turn:000001` onto the previous cycle's document and `update_mode:
   // 'replace'` deletes what was there. (#3686)
-  const documentId = useSessionScopedDoc
-    ? documentBase
-    : `${documentBase}:${documentKind}:${getDocumentIdBootToken()}:${String(turnIndex).padStart(6, "0")}`;
+  const documentId = ownDocument
+    ? ownDocument
+    : useSessionScopedDoc
+      ? documentBase
+      : `${documentBase}:${documentKind}:${getDocumentIdBootToken()}:${String(turnIndex).padStart(6, "0")}`;
   const provider = effectiveCtx?.messageProvider || parsedSession.provider;
   const channelId = sanitizeChannelId(effectiveCtx?.channelId, provider) || parsedSession.channel;
   const channelType = effectiveCtx?.messageProvider;

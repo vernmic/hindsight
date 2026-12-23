@@ -616,6 +616,25 @@
           "keyedMaxAgeHours": { "type": "number", "description": "Keyed per-session files older than this are deleted unread. Default 6." }
         }
       },
+      "retainTopicTags": {
+        "type": "object",
+        "description": "Durable retains are tagged with their seq ranges' ledger topics (topic:<slug>, model-written only) and written to a document of their own (<session document>:range:<first>-<last>, replace mode), because an append that states tags re-tags every memory of the session document. Retains with no ledger topics keep the session-append path. Default on.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": true },
+          "maxTags": { "type": "number", "description": "Most topic tags on one retain. Default 12." }
+        }
+      },
+      "remember": {
+        "type": "object",
+        "description": "A user message that is an explicit request to remember something ('remember that ...', 'please remember ...', 'Fizban, remember ...', 'don't forget ...') is saved to Hindsight at once, outside the retain pipeline, on a document keyed by session and text, and the agent is told it was saved (an informational note). Questions ('remember when ...?') are not saved. Default on.",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": { "type": "boolean", "default": true },
+          "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags besides the configured retain tags. Default ['remember']." },
+          "timeoutMs": { "type": "number", "description": "How long to wait for the server to accept the save. Default 8000." }
+        }
+      },
       "turnNote": {
         "type": "object",
         "description": "turn_note tool: the model keeps one note per turn (repeat calls replace it, 2 KB cap, clipped with a notice); turn_middle redaction prints the newest note of a redacted span in its tombstone, and a copy is kept in an existing session ledger. Default off.",
@@ -921,6 +940,14 @@
     "injectFolder": {
       "label": "Inject Folder",
       "placeholder": "{ enabled: false }"
+    },
+    "retainTopicTags": {
+      "label": "Retain Topic Tags",
+      "placeholder": "{ enabled: true }"
+    },
+    "remember": {
+      "label": "Remember Trigger",
+      "placeholder": "{ enabled: true }"
     },
     "turnNote": {
       "label": "Turn Note Tool",

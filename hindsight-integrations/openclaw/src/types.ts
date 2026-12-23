@@ -175,6 +175,12 @@ export interface PluginConfig {
   // Inject folder mailbox and heartbeat file, delivered into the next prompt. Default off.
   injectFolder?: import("./inject-folder.js").InjectFolderOptions;
   turnNote?: import("./turn-note.js").TurnNoteOptions;
+  // Durable retains tagged with their ranges' ledger topics, each on its own document.
+  // Default on (feature register L12).
+  retainTopicTags?: import("./retain-topic-tags.js").RetainTopicTagsOptions;
+  // "Remember ..." from the user is saved to Hindsight at once, outside the retain pipeline.
+  // Default on.
+  remember?: import("./remember-trigger.js").RememberOptions;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
   embedPackagePath?: string; // Local path to hindsight package (e.g. '/path/to/hindsight')
