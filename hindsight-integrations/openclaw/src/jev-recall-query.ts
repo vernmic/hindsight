@@ -127,9 +127,16 @@ export async function getTopicDerivations(sessionKey: string | undefined): Promi
 
 export type QueryCandidate = { key: string; text: string; source: "message" | "topic" | "reasoning" };
 
+// Measured 12-22 on jev-1.13 (OC2 smoke + 8 messages x 2 contexts): without saying what the memory holds,
+// Jev skipped "What did we decide about X?" whenever the recent turns looked routine (skip 0.60-0.83).
+// Naming the memory's contents and making skip the exception cut skip to 0.02-0.32 on messages that need
+// memory and kept it at 0.86-0.98 on ones that do not.
+export const RECALL_MEMORY_DESCRIPTION =
+  "The assistant has a long-term memory of its past conversations with this user: decisions, facts about the user's systems, earlier work and its history.";
 export const RECALL_QUERY_INSTRUCTIONS =
-  "Which search of the assistant's long-term memory would find what helps most with the current task right now? Choose skip when nothing from long-term memory would help with it.";
-export const SKIP_DESCRIPTION = "No search: nothing from long-term memory would help with the current task right now.";
+  RECALL_MEMORY_DESCRIPTION +
+  " Which search of that memory would find what helps most with the current task right now? Choose skip only when nothing from earlier conversations could help.";
+export const SKIP_DESCRIPTION = "No search: the current task needs nothing from earlier conversations.";
 const MAX_QUERY_OPTION_CHARS = 600;
 const MAX_DERIVATIONS = 6;
 
