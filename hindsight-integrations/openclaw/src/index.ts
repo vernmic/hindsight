@@ -205,7 +205,6 @@ import {
 import { resolveHostStateRoot, resolveRetainQueuePath } from "./host-paths.js";
 import { registerSuitRouter } from "./suit-router.js";
 import { injectDirFor, registerInjectFolder, writeInjectError } from "./inject-folder.js";
-import { registerStartupMandate } from "./startup-mandate.js";
 import { gatherRecallSources, parseRecallSources } from "./recall-sources.js";
 import {
   jevRecallGateActive,
@@ -2500,13 +2499,6 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
       config.recallTrigger === "every-build" || config.recallTrigger === "turn-and-reasoning"
         ? config.recallTrigger
         : undefined,
-    startupMandate:
-      config.startupMandate && typeof config.startupMandate === "object"
-        ? {
-            enabled: config.startupMandate.enabled !== false,
-            text: typeof config.startupMandate.text === "string" ? config.startupMandate.text : undefined,
-          }
-        : undefined,
     recallSources: parseRecallSources(config.recallSources),
     retainTopicTags:
       config.retainTopicTags && typeof config.retainTopicTags === "object"
@@ -3201,17 +3193,10 @@ export default function (api: MoltbotPluginAPI) {
       log,
       isPaused: (key) => isRecallPaused(hostStateRoot, key, lifecycle.config?.pressurePause).paused,
     });
-    // Startup mandate (feature register L4): grounding block on a session's first prompt.
     // Jev query candidates: the stored derivations of the two newest ledger topics (enrich track).
     setTopicDerivationsProvider(async (sessionKey) =>
       readTopicDerivations(sessionKey, 2).flatMap((topic) => topic.derivations)
     );
-
-    registerStartupMandate({
-      on: (event, handler) => onScoped(event, handler as any),
-      getOptions: () => lifecycle.config?.startupMandate,
-      log,
-    });
 
     // "Remember ..." saves at once, outside the retain pipeline (P0 pipeline O7).
     registerRememberTrigger({

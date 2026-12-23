@@ -697,21 +697,6 @@
           }
         }
       },
-      "startupMandate": {
-        "type": "object",
-        "description": "Startup mandate: a <startup_mandate> grounding block in the prepended context of the first prompt the plugin sees for each session in this gateway process (so long-running sessions get it again after a restart). text replaces the default body. Default on; enabled: false turns it off.",
-        "additionalProperties": false,
-        "properties": {
-          "enabled": {
-            "type": "boolean",
-            "default": true
-          },
-          "text": {
-            "type": "string",
-            "description": "Block body, without the tags. Default: read todos.md, NEXT_SESSION.md and gateway.md; verify everything."
-          }
-        }
-      },
       "recallSources": {
         "type": "object",
         "description": "Extra candidate sources for the Jev recall gate; they never inject by themselves. wisdom: derived principles (tag type:derived_principles) recalled with the turn's query, cached per query. thinSubjects: subjects of this session's thin live topics (few classified turns) probed in the bank, at most 2 hits. Each default on; enabled: false turns it off.",
@@ -1198,10 +1183,6 @@
     },
     "turnNote": {
       "label": "Turn Note Tool",
-      "placeholder": "{ enabled: true }"
-    },
-    "startupMandate": {
-      "label": "Startup Mandate",
       "placeholder": "{ enabled: true }"
     },
     "recallSources": {

@@ -191,8 +191,6 @@ export interface PluginConfig {
   // When auto-recall fires: "turn-and-reasoning" (default: a turn start, or new reasoning on a
   // rebuild) or "every-build" (every prompt build, the old behaviour).
   recallTrigger?: import("./jev-recall-query.js").RecallTrigger;
-  // Startup mandate block on each session's first prompt in this process. Default on.
-  startupMandate?: import("./startup-mandate.js").StartupMandateOptions;
   // Extra Jev-recall candidate sources: wisdom (derived principles) and thin-subject probes. Default on.
   recallSources?: import("./recall-sources.js").RecallSourcesOptions;
   // Durable retains tagged with their ranges' ledger topics, each on its own document.
