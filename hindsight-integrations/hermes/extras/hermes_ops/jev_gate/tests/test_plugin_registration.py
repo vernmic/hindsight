@@ -30,7 +30,13 @@ def test_real_loader_shadow_selection_and_write_refusal(monkeypatch, tmp_path):
             if question["type"] == "noul":
                 answers[key] = {"type": "noul", "noul": 0.95}
             else:
-                selected = "5" if key == "depth" else "already_covered" if key == "discovery" else "none"
+                selected = (
+                    "few_facts"
+                    if key == "depth"
+                    else "already_covered"
+                    if key == "discovery"
+                    else next(iter(question["criteria"]))
+                )
                 answers[key] = {
                     "type": "choice",
                     "choice": selected,

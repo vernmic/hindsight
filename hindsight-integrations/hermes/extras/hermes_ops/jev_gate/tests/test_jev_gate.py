@@ -49,7 +49,11 @@ def test_shared_first_pass_and_post_retrieval_use_current_task(monkeypatch, tmp_
             else:
                 options = question["criteria"]
                 selected = (
-                    "5" if key == "depth" else "none" if key in ("task", "target", "value") else "already_covered"
+                    "few_facts"
+                    if key == "depth"
+                    else "none"
+                    if key in ("task", "target", "value")
+                    else "already_covered"
                 )
                 answers[key] = {
                     "type": "choice",
@@ -73,7 +77,7 @@ def test_shared_first_pass_and_post_retrieval_use_current_task(monkeypatch, tmp_
         roster=[{"name": "debug", "trigger": "Use when debugging"}],
     )
     assert len(calls) == 1
-    assert {"skill_0", "seed_0", "seed_1"} <= calls[0][1].keys()
+    assert {"skill_0", "seed_forward", "seed_reverse", "depth", "discovery"} <= calls[0][1].keys()
     assert plan["feed"]["query"].startswith("fix current task")
     assert all(row["role"] != "tool" for row in calls[0][0]["recent_items"])
     selected = plan["select_results"](
@@ -117,7 +121,11 @@ def test_memory_selection_keeps_distinct_details_and_records_duplicate_provenanc
                 answers[key] = {"type": "noul", "noul": 0.95}
             else:
                 selected = (
-                    "5" if key == "depth" else "none" if key in ("task", "target", "value") else "already_covered"
+                    "few_facts"
+                    if key == "depth"
+                    else "none"
+                    if key in ("task", "target", "value")
+                    else "already_covered"
                 )
                 answers[key] = {
                     "type": "choice",
@@ -169,11 +177,7 @@ def test_uncapped_recall_sends_each_record_once_and_preserves_provider_provenanc
                 answers[key] = {"type": "noul", "noul": 0.95}
             else:
                 selected = (
-                    "uncapped"
-                    if key == "depth"
-                    else "none"
-                    if key in ("task", "target", "value")
-                    else "already_covered"
+                    "survey" if key == "depth" else "none" if key in ("task", "target", "value") else "already_covered"
                 )
                 answers[key] = {
                     "type": "choice",
@@ -205,7 +209,12 @@ def test_uncapped_recall_sends_each_record_once_and_preserves_provider_provenanc
     }
     plan["select_results"]([batch])
     assert len(calls[1]["candidates"]) == len(candidates)
-    provider = calls[1]["provider_results"][0]
+    assert "provider_results" not in calls[1] and "feed" not in calls[1]
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "state.db") as db:
+        metadata = json.loads(db.execute("SELECT metadata_json FROM jev_decisions WHERE phase='results'").fetchone()[0])
+    provider = metadata["provider_results"][0]
     assert "candidates" not in provider and provider["candidate_ids"] == [row["id"] for row in candidates]
     assert provider["query_provenance"] == provenance
     assert batch["candidates"] == candidates
@@ -298,35 +307,52 @@ def test_real_mutation_boundary_and_full_proposal_capture(monkeypatch, tmp_path,
 
 
 def test_hard_deadline_discards_late_response(monkeypatch, tmp_path):
+    import http.server
     import threading
     import time
+
     from agent import secret_scope
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(secret_scope, "get_secret", lambda name: "test-key")
-    release = threading.Event()
 
-    class Response:
-        def __enter__(self):
-            return self
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
 
-        def __exit__(self, *args):
+        def log_message(self, *args):
             pass
 
-        def read(self, *args):
-            release.wait(3)
-            return b'{"answers":{"p":{"type":"noul","noul":1}},"model":"typesafe/jev-1.13"}'
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            time.sleep(1.0)
+            payload = b'{"model":"typesafe/jev-1.13-20260917","answers":{"p":{"type":"noul","noul":1}}}'
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:
+                pass
 
-    monkeypatch.setattr(client.urllib.request, "urlopen", lambda *args, **kwargs: Response())
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
     cfg = deepcopy(constants.DEFAULTS)
-    cfg["judge_timeout_seconds"] = 0.05
+    cfg["endpoint"] = f"http://127.0.0.1:{httpd.server_address[1]}/api/alpha/decisions"
+    cfg["judge_timeout_seconds"] = 0.1
     started = time.monotonic()
     try:
-        with pytest.raises(client.Unavailable, match="deadline"):
+        with pytest.raises(client.Unavailable, match="timeout|deadline"):
             client.decide({}, {"p": {"type": "noul", "instructions": "test"}}, cfg)
-        assert time.monotonic() - started < 2
+        assert time.monotonic() - started < 0.9
     finally:
-        release.set()
+        client._close_connections()
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(2)
 
 
 def test_forked_or_compressed_sessions_do_not_count_as_independent(monkeypatch, tmp_path):

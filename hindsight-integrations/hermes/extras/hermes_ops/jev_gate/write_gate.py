@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from . import client, ledger
-from .constants import POLICY_VERSION, QUESTIONS, config
+from .constants import POLICY_VERSION, QUESTION_SET_VERSION, QUESTIONS, THRESHOLD_STATUS, config
 from .selector import noul
 
 
@@ -180,7 +180,7 @@ def judge_write(*, proposal, session_id=None, cfg=None, **kwargs):
             gate.update(disposition="gate_refuse_evidence", reason="Missing measurable dimension or check")
         else:
             questions = {
-                f"{i}_{key}": noul("Judge only skills[" + str(i) + "]. " + QUESTIONS[key])
+                f"{i}_{key}": noul("Judge only `skills[" + str(i) + "]`. " + QUESTIONS[key])
                 for i, name in enumerate(skills)
                 for key in (
                     "new_information",
@@ -208,8 +208,37 @@ def judge_write(*, proposal, session_id=None, cfg=None, **kwargs):
     except Exception as exc:
         gate.update(disposition="gate_error", reason="Skill judgment failed: " + type(exc).__name__)
     try:
+        result_dict = result if isinstance(result, dict) else {}
+        metadata = {
+            "kind": "jev_calibration_v1",
+            "turn": turn_ref,
+            "session_id": session_id,
+            "phase": "write",
+            "policy_version": POLICY_VERSION,
+            "question_set": {
+                "version": QUESTION_SET_VERSION,
+                "hash": ledger.question_hash(questions),
+            },
+            "models": {
+                "requested": result_dict.get("requested_model") or cfg["model"],
+                "resolved": result_dict.get("resolved_model"),
+            },
+            "thresholds": {
+                "write_gate": dict(cfg["write_gate"]),
+                "status": THRESHOLD_STATUS,
+            },
+            "budgets": {
+                key: cfg[key]
+                for key in (
+                    "judge_timeout_seconds",
+                    "max_state_chars",
+                    "max_memory_chars",
+                    "recall_max_tokens",
+                )
+            },
+        }
         gate["gate_call_ref"] = ledger.record(
-            session_id, turn_ref, "write", state, questions, result, mode=mode, outcome=gate
+            session_id, turn_ref, "write", state, questions, result, mode=mode, outcome=gate, metadata=metadata
         )
     except Exception:
         gate.update(disposition="gate_error", reason="Decision record could not be persisted")

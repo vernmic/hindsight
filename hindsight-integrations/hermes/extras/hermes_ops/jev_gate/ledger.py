@@ -6,18 +6,28 @@ import sqlite3
 import time
 
 
-def record(session_id, turn_ref, phase, state, questions, result, *, mode, outcome=None):
+def question_hash(questions):
+    text = json.dumps(questions, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def record(session_id, turn_ref, phase, state, questions, result, *, mode, outcome=None, metadata=None):
     from hermes_constants import get_hermes_home
 
     path = get_hermes_home() / "state.db"
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path, timeout=2) as conn:
+        # Serialize schema inspection and first-use migration across processes.
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS jev_decisions (id INTEGER PRIMARY KEY, ts REAL, session_id TEXT, turn_ref TEXT, turn_msg_id INTEGER, phase TEXT, mode TEXT, state_hash TEXT, state_json TEXT, questions_json TEXT, result_json TEXT, outcome_json TEXT, UNIQUE(turn_ref,phase))"
+            "CREATE TABLE IF NOT EXISTS jev_decisions (id INTEGER PRIMARY KEY, ts REAL, session_id TEXT, turn_ref TEXT, turn_msg_id INTEGER, phase TEXT, mode TEXT, state_hash TEXT, state_json TEXT, questions_json TEXT, result_json TEXT, outcome_json TEXT, metadata_json TEXT, UNIQUE(turn_ref,phase))"
         )
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(jev_decisions)")}
+        if "metadata_json" not in columns:
+            conn.execute("ALTER TABLE jev_decisions ADD COLUMN metadata_json TEXT")
         state_text = json.dumps(state, ensure_ascii=True, sort_keys=True)
         conn.execute(
-            "INSERT INTO jev_decisions(ts,session_id,turn_ref,phase,mode,state_hash,state_json,questions_json,result_json,outcome_json) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(turn_ref,phase) DO UPDATE SET state_hash=excluded.state_hash,state_json=excluded.state_json,questions_json=excluded.questions_json,result_json=excluded.result_json,outcome_json=excluded.outcome_json",
+            "INSERT INTO jev_decisions(ts,session_id,turn_ref,phase,mode,state_hash,state_json,questions_json,result_json,outcome_json,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(turn_ref,phase) DO UPDATE SET state_hash=excluded.state_hash,state_json=excluded.state_json,questions_json=excluded.questions_json,result_json=excluded.result_json,outcome_json=excluded.outcome_json,metadata_json=excluded.metadata_json",
             (
                 time.time(),
                 session_id,
@@ -29,6 +39,7 @@ def record(session_id, turn_ref, phase, state, questions, result, *, mode, outco
                 json.dumps(questions, ensure_ascii=True),
                 json.dumps(result, ensure_ascii=True),
                 json.dumps(outcome, ensure_ascii=True),
+                json.dumps(metadata, ensure_ascii=True),
             ),
         )
         row = conn.execute("SELECT id FROM jev_decisions WHERE turn_ref=? AND phase=?", (turn_ref, phase)).fetchone()

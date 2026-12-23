@@ -9,20 +9,31 @@ def test_feed_row_records_stage_timings_on_success(monkeypatch):
     from jev_gate import ledger
 
     recorded = {}
-    monkeypatch.setattr(ledger, "record", lambda *a, **k: recorded.update(args=a, kwargs=k) or recorded.update({"n": recorded.get("n", 0) + 1}))
+    monkeypatch.setattr(
+        ledger,
+        "record",
+        lambda *a, **k: recorded.update(args=a, kwargs=k) or recorded.update({"n": recorded.get("n", 0) + 1}),
+    )
     monkeypatch.setattr(
         selector,
         "recent_items",
         lambda *a, **k: [{"role": "user", "text": "task", "message_id": 1}],
     )
     monkeypatch.setattr(selector, "skill_roster", lambda: [])
+
     def fake_decide(state, questions, cfg, timeout=None):
-        return {
-            "answers": {
-                key: ({"noul": 0.0} if q["type"] == "noul" else {"choice": "none"})
-                for key, q in questions.items()
+        answers = {}
+        for key, question in questions.items():
+            if question["type"] == "noul":
+                answers[key] = {"type": "noul", "noul": 0.0}
+                continue
+            selected = "few_facts" if key == "depth" else "nothing_evident" if key == "discovery" else "current_task"
+            answers[key] = {
+                "type": "choice",
+                "choice": selected,
+                "probabilities": {name: float(name == selected) for name in question["criteria"]},
             }
-        }
+        return {"answers": answers}
 
     monkeypatch.setattr(jev_client, "decide", fake_decide)
     from jev_gate.constants import config
@@ -47,7 +58,9 @@ def test_feed_row_records_stage_timings_on_unavailable(monkeypatch):
     from jev_gate import ledger
 
     recorded = {}
-    monkeypatch.setattr(ledger, "record", lambda *a, **k: recorded.update(args=a) or recorded.update({"n": recorded.get("n", 0) + 1}))
+    monkeypatch.setattr(
+        ledger, "record", lambda *a, **k: recorded.update(args=a) or recorded.update({"n": recorded.get("n", 0) + 1})
+    )
     monkeypatch.setattr(
         selector,
         "recent_items",
