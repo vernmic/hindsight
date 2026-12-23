@@ -10,7 +10,7 @@
  * (longest, fewest wildcards; `*` matches one key segment), then "*". Missing files are no-ops.
  *
  * Only sessions of the configured agents are routed, and never subagent sessions (a delegate
- * gets its suit at spawn, or none). Default off.
+ * gets its suit at spawn, or none). Default on (`enabled: false` turns it off).
  */
 import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -160,8 +160,8 @@ export function registerSuitRouter(params: {
 }): void {
   const lastLogged = new Map<string, string>();
   const route = async (event: any, ctx: HookCtx) => {
-    const options = params.getOptions();
-    if (options?.enabled !== true) return undefined;
+    const options = params.getOptions() ?? {};
+    if (options?.enabled === false) return undefined;
     const sessionKey =
       ctx?.sessionKey || (typeof event?.sessionKey === "string" ? event.sessionKey : "");
     if (!isRoutedSession(sessionKey, options)) return undefined;

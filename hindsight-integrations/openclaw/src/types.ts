@@ -170,11 +170,15 @@ export interface PluginConfig {
   // each turn's first model call, last two turns per session. Default: false.
   promptCapture?: boolean;
   // Suit router: per-desk AGENTS.md/SOUL.md, tools.json and MODEL.md from a session-key
-  // registry. Default off.
+  // registry. Default on.
   suitRouter?: import("./suit-router.js").SuitRouterOptions;
-  // Inject folder mailbox and heartbeat file, delivered into the next prompt. Default off.
+  // Inject folder mailbox and heartbeat file, delivered into the next prompt. Default on.
   injectFolder?: import("./inject-folder.js").InjectFolderOptions;
   turnNote?: import("./turn-note.js").TurnNoteOptions;
+  // Startup mandate block on each session's first prompt in this process. Default on.
+  startupMandate?: import("./startup-mandate.js").StartupMandateOptions;
+  // Extra Jev-recall candidate sources: wisdom (derived principles) and thin-subject probes. Default on.
+  recallSources?: import("./recall-sources.js").RecallSourcesOptions;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
   embedPackagePath?: string; // Local path to hindsight package (e.g. '/path/to/hindsight')

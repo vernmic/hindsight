@@ -157,15 +157,19 @@ async function loadTools(turnNote: Record<string, unknown> | undefined) {
 const textOf = (r: { content: Array<{ text: string }> }) => r.content.map((c) => c.text).join("");
 
 describe("turn_note tool wired through the plugin entry", () => {
-  it("is offered only when enabled, with its prompt guidance", async () => {
-    const off = await loadTools(undefined);
+  it("is offered by default, withheld only when disabled, with its prompt guidance", async () => {
+    const off = await loadTools({ enabled: false });
     expect(off.entry?.factory({ sessionKey: DESK, runId: "r1" })).toBeNull();
     await service?.stop();
     service = undefined;
-    const on = await loadTools({ enabled: true });
-    expect(on.entry?.promptGuidance).toContain("turn_note");
-    const tools = on.entry!.factory({ sessionKey: DESK, runId: "r1" })!;
-    expect(tools.map((t) => t.name)).toEqual(["turn_note"]);
+    for (const config of [undefined, {}]) {
+      const on = await loadTools(config);
+      expect(on.entry?.promptGuidance).toContain("turn_note");
+      const tools = on.entry!.factory({ sessionKey: DESK, runId: "r1" })!;
+      expect(tools.map((t) => t.name)).toEqual(["turn_note"]);
+      await service?.stop();
+      service = undefined;
+    }
   });
 
   it("declares every registered tool name in the manifest's contracts.tools", async () => {

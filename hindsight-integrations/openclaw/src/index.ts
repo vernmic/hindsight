@@ -197,6 +197,8 @@ import {
 import { resolveHostStateRoot, resolveRetainQueuePath } from "./host-paths.js";
 import { registerSuitRouter } from "./suit-router.js";
 import { injectDirFor, registerInjectFolder, writeInjectError } from "./inject-folder.js";
+import { registerStartupMandate } from "./startup-mandate.js";
+import { parseRecallSources } from "./recall-sources.js";
 import {
   lifecycleAuthorityFor,
   lifecycleScope as sharedLifecycleScope,
@@ -2436,7 +2438,7 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
     suitRouter:
       config.suitRouter && typeof config.suitRouter === "object"
         ? {
-            enabled: config.suitRouter.enabled === true,
+            enabled: config.suitRouter.enabled !== false,
             dir: typeof config.suitRouter.dir === "string" ? config.suitRouter.dir : undefined,
             agents: Array.isArray(config.suitRouter.agents)
               ? config.suitRouter.agents.filter((a: unknown) => typeof a === "string")
@@ -2446,7 +2448,7 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
     injectFolder:
       config.injectFolder && typeof config.injectFolder === "object"
         ? {
-            enabled: config.injectFolder.enabled === true,
+            enabled: config.injectFolder.enabled !== false,
             dir: typeof config.injectFolder.dir === "string" ? config.injectFolder.dir : undefined,
             heartbeatFile:
               typeof config.injectFolder.heartbeatFile === "string"
@@ -2461,8 +2463,16 @@ export function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
         : undefined,
     turnNote:
       config.turnNote && typeof config.turnNote === "object"
-        ? { enabled: config.turnNote.enabled === true }
+        ? { enabled: config.turnNote.enabled !== false }
         : undefined,
+    startupMandate:
+      config.startupMandate && typeof config.startupMandate === "object"
+        ? {
+            enabled: config.startupMandate.enabled !== false,
+            text: typeof config.startupMandate.text === "string" ? config.startupMandate.text : undefined,
+          }
+        : undefined,
+    recallSources: parseRecallSources(config.recallSources),
     turnMiddleAgeTurns:
       Number.isInteger(config.turnMiddleAgeTurns) && config.turnMiddleAgeTurns! >= 1
         ? config.turnMiddleAgeTurns
@@ -3110,7 +3120,7 @@ export default function (api: MoltbotPluginAPI) {
       log,
       onError: (source, error, workspaceDir) => {
         const options = lifecycle.config?.injectFolder;
-        const dir = options?.enabled === true ? injectDirFor(options, workspaceDir) : undefined;
+        const dir = options?.enabled !== false ? injectDirFor(options, workspaceDir) : undefined;
         if (dir) void writeInjectError(dir, source, error);
       },
     });
@@ -3118,6 +3128,12 @@ export default function (api: MoltbotPluginAPI) {
     registerInjectFolder({
       on: (event, handler) => onScoped(event, handler as any),
       getOptions: () => lifecycle.config?.injectFolder,
+      log,
+    });
+    // Startup mandate (feature register L4): grounding block on a session's first prompt.
+    registerStartupMandate({
+      on: (event, handler) => onScoped(event, handler as any),
+      getOptions: () => lifecycle.config?.startupMandate,
       log,
     });
 
@@ -4197,7 +4213,7 @@ ${memoriesFormatted}
     // turn_note (feature register L7): one note per turn, kept through turn_middle redaction.
     api.registerTool?.(
       (toolCtx) => {
-        if ((lifecycle.config || pluginConfig)?.turnNote?.enabled !== true) return null;
+        if ((lifecycle.config || pluginConfig)?.turnNote?.enabled === false) return null;
         const key = toolCtx.sessionKey;
         const ledgerFile =
           hostStateRoot && key && ledgerEligible(key) ? ledgerPathUnder(hostStateRoot, key) : null;

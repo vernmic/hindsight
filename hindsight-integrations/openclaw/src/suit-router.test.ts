@@ -142,14 +142,19 @@ describe("suit router wired through the plugin entry", () => {
     ).toEqual([]);
   });
 
-  it("is off by default and when disabled", async () => {
+  it("is on by default (no block, or a block without enabled) and off only when disabled", async () => {
     const ws = workspace();
-    for (const config of [undefined, { enabled: false }]) {
+    for (const [config, routed] of [
+      [undefined, true],
+      [{}, true],
+      [{ enabled: false }, false],
+    ] as const) {
       const { fire } = await loadPlugin(config);
       const ctx = { agentId: "main", sessionKey: DESK, workspaceDir: ws };
       const prompt = await fire("before_prompt_build", promptEvent, ctx);
-      expect(prompt.some((r) => r.appendSystemContext?.includes("<suit"))).toBe(false);
-      expect(await fire("before_model_resolve", { prompt: "hi" }, ctx)).toEqual([]);
+      expect(prompt.some((r) => r.appendSystemContext?.includes("<suit"))).toBe(routed);
+      const modelCtx = { ...ctx, sessionKey: "agent:main:telegram:group:-100500:topic:192" };
+      expect((await fire("before_model_resolve", { prompt: "hi" }, modelCtx)).length > 0).toBe(routed);
       await service?.stop();
       service = undefined;
     }
